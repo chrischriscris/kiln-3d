@@ -1,0 +1,364 @@
+/// The pencil. What it draws goes into one drawing until someone puts it down. A stroke shows at once as ink over the
+/// picture, and becomes a shape when the hand lets go.
+namespace kiln
+
+pub const ROW_DRAWS: u32 = 51
+pub const ROW_CLOSED: u32 = 52
+pub const ROW_PENCIL_COLOR: u32 = 53
+pub const ROW_PENCIL_WIDE: u32 = 54
+
+/// A hand that rests this long wants a clean shape, and one that goes this far after that doesn't, in points.
+const REST_ON_SHAPE: u64 = 520_000_000
+const CHANGED_MIND: f64 = 26.0
+/// Ends that are this near to each other join, in points.
+const NEAR_END: f64 = 13.0
+
+/// What a drag draws.
+const DRAWS: [str; 4] = ["Freehand", "Lines", "Boxes", "Ovals"]
+
+pub struct Pencil {
+    held: bool = false
+    /// How the next line looks.
+    color: math.Vec3 = v3(0.0123, 0.0123, 0.0137)
+    thick: f32 = 0.5
+    draws: u64 = 0
+    filled: bool = true
+    /// The thing that all of it goes into, or none before the first line.
+    into: str = ""
+    /// The model that was open when it was picked up, and whether the line in hand is on one of its sides.
+    model: str = ""
+    carves: bool = false
+    /// The line in hand, on its paper, and where that is.
+    line: Vec<Pt> = []
+    paper: math.Transform = math.Transform.IDENTITY
+    /// What it was meant to be, once the hand rested.
+    neat: Option<Neat> = .None
+    rested: Pt = pt(0.0, 0.0)
+    moved: u64 = 0
+    /// Whether corners are being set one by one, and the first one's place on the screen has to be hit to close them.
+    corners: bool = false
+    /// Whether there is ink that the picture has by now.
+    wet: bool = false
+}
+
+pub fn Showing.pick_up(mut s: Showing, yes: bool, now: u64) needs { Window } {
+    let into: str = if s.touch is .Some(t) { t.name.clone() } else { "" }
+    if yes == s.pencil.held { return }
+    if yes {
+        if s.playing is .Some(_) {
+            s.playing = .None
+            s.tell_time()
+        }
+        s.pencil.into = if !into.is_empty() && drawing_of(s.plain, into) is .Some(_) { into.clone() } else { "" }
+        s.pencil.model = if s.has_parts_out() { into.clone() } else { "" }
+        s.let_go()
+        s.close_dial()
+        s.pencil.held = true
+        Window.pencil(1)
+        s.show_card(now)
+        return
+    }
+    s.lay_down()
+    if object_index(s.plain, s.pencil.into) is .Some(_) { s.take(s.pencil.into) } else if object_index(s.plain, s.pencil.model) is .Some(_) {
+        s.take(s.pencil.model)
+        s.step_inside(true, false)
+        s.show_card(now)
+    }
+}
+
+/// Puts the pencil away, and whatever it was drawing.
+pub fn Showing.lay_down(mut s: Showing) needs { Window } {
+    s.pencil.held = false
+    s.pencil.line.clear()
+    s.pencil.corners = false
+    s.pencil.neat = .None
+    Window.pencil(0)
+    Window.ink([], 0.0, 0.0, 0.0, 0.0, 0)
+    Window.dots([], [])
+    s.hide_card()
+}
+
+/// What hands do while the pencil is in one. Gives whether it was about that.
+pub fn Showing.write_with(mut s: Showing, e: Deed, a: Args, now: u64) -> bool needs { Gpu, Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    if e.kind == PRESS { s.press = .Some(e) } else if e.kind == DRAG {
+        // A hand that sets corners is never quite still.
+        if s.pencil.corners { return true }
+        if s.pull is .None {
+            let at = s.press ?? e
+            let p = s.params(s.view(now), s.width, s.height)
+            let q = Pull { how: .Look, x: at.x, y: at.y, p, without: p }
+            s.grasp_ink(mut q, at, now)?
+            s.hide_card()
+            s.pull = .Some(move q)
+        }
+        if s.pull.take() is .Some(q) {
+            let q = move q
+            s.pull_ink(q, e, now)
+            s.pull = .Some(move q)
+        }
+    } else if e.kind == RELEASE {
+        s.press = .None
+        if s.pull is .None {
+            s.tap_ink(e, a, now)?
+            return true
+        }
+        s.pull = .None
+        s.dry_ink(a, now)?
+    } else if e.kind == TAP {
+        s.press = .None
+        s.tap_ink(e, a, now)?
+        s.show_card(now)
+    } else if e.kind == GO_TO {
+        let _ = s.close_corners(false, a, now)?
+        s.show_card(now)
+    } else if e.kind == BACK {
+        if s.pull is .Some(_) {
+            s.pull = .None
+            s.press = .None
+            s.pencil.line.clear()
+            s.pencil.neat = .None
+            Window.ink([], 0.0, 0.0, 0.0, 0.0, 0)
+        } else if s.close_corners(false, a, now)? { s.show_card(now) } else { s.pick_up(false, now) }
+    } else if e.kind == UNDO && s.pencil.corners {
+        s.pencil.line.truncate(std.num.max(s.pencil.line.len(), 1) - 1)
+        if s.pencil.line.len() == 0 {
+            s.pencil.corners = false
+            Window.ink([], 0.0, 0.0, 0.0, 0.0, 0)
+            Window.dots([], [])
+        } else { s.show_ink(s.params(s.view(now), s.width, s.height)) }
+    } else { return false }
+    true
+}
+
+/// The paper under a pointer: the drawing that the pencil goes on with, or a new sheet that faces whoever looks.
+priv fn Showing.paper_at(mut s: Showing, p: Params, x: f32, y: f32, now: u64) -> math.Transform needs { Gpu, std.sys.Fs, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    s.pencil.carves = false
+    if object_index(s.plain, s.pencil.model) is .Some(i) && s.side_under(p, i, x, y, now)? is .Some(t) {
+        s.pencil.carves = true
+        return t
+    }
+    if object_index(s.plain, s.pencil.into) is .Some(i) && i < s.scene.objects.len() {
+        let past = s.scene.past.len()
+        return s.stage.spot(s.scene, past, i)?.sized(s.scene.objects[i].scale)
+    }
+    s.pencil.into = ""
+    if p.frontal() { return math.Transform.from_translation(s.front_spot(p, x, y, true, now).0) }
+    let v = s.view(now)
+    let at = if s.hit(x, y, now)? is .Some(f) && f.p.sub(v.position).length() < v.look_at.sub(v.position).length() * 4.0 { f.p } else { meets(p, x, y, v.look_at, v.position.sub(v.look_at).normalize_or_zero()) ?? v.look_at }
+    // A little before what is there, and never lying in it.
+    let turn = std.f32.round(std.f32.atan2(-p.cam_fwd.x, p.cam_fwd.y) * 12.0 / std.f32.PI) * std.f32.PI / 12.0
+    let spin = math.Quat.from_rotation_z(turn)
+    math.Transform.from_scale_rotation_translation(math.Vec3.ONE, spin, at.add(spin.mul_vec3(math.Vec3.NEG_Y).scale(0.004 * v.look_at.sub(v.position).length())))
+}
+
+/// How wide the line is on this paper, in its metres. The slider's middle is some points on the screen.
+pub fn Showing.pencil_wide(s: Showing, p: Params) -> f64 { point_on(p, s.density, s.height, s.pencil.paper) * std.f64.exp2((s.pencil.thick.to_f64() - 0.5) * 6.0) * 5.0 }
+
+/// Takes the pencil to the paper.
+pub fn Showing.grasp_ink(mut s: Showing, mut q: Pull, e: Deed, now: u64) needs { Gpu, Window, std.sys.Fs, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    q.how = .Ink
+    s.pencil.paper = s.paper_at(q.p, e.x, e.y, now)?
+    s.pencil.neat = .None
+    s.pencil.moved = now
+    s.pencil.line.clear()
+    if to_paper(q.p, e.x, e.y, s.pencil.paper) is .Some(at) { s.pencil.line.push(at) }
+}
+
+/// The simple shape between where a drag began and where it is.
+priv fn Pencil.stretched(k: Pencil, even: bool) -> Neat {
+    let (a, b) = (k.line[0], k.line[k.line.len() - 1])
+    let d = b.less(a)
+    if k.draws == 1 {
+        if even {
+            let angle = std.f64.round(std.f64.atan2(d.y, d.x) * 12.0 / std.f64.PI) * std.f64.PI / 12.0
+            let (sin, cos) = std.f64.sin_cos(angle)
+            b = a.plus(pt(cos, sin).by(d.x * cos + d.y * sin))
+        }
+        return .Line { a, b }
+    }
+    if even {
+        let m = std.f64.max(d.x.abs(), d.y.abs())
+        d = pt(if d.x < 0.0 { -m } else { m }, if d.y < 0.0 { -m } else { m })
+    }
+    let (mid, size) = (a.plus(d.by(0.5)), pt(d.x.abs(), d.y.abs()))
+    if k.draws == 2 { .Box { mid, size } } else { .Oval { mid, size } }
+}
+
+pub fn Showing.pull_ink(mut s: Showing, q: Pull, e: Deed, now: u64) needs { Window } {
+    let Option.Some(at) = to_paper(q.p, e.x, e.y, s.pencil.paper) else { return }
+    if s.pencil.line.len() == 0 { s.pencil.line.push(at) }
+    if s.pencil.draws > 0 {
+        s.pencil.line = [s.pencil.line[0], at]
+        s.pencil.neat = .Some(s.pencil.stretched(e.held & 1 == 1))
+    } else {
+        let point = point_on(q.p, s.density, s.height, s.pencil.paper)
+        // A hand trembles, and what it rested for should stay then.
+        if s.pencil.neat is .Some(_) && at.less(s.pencil.rested).long() < CHANGED_MIND * point { return }
+        s.pencil.neat = .None
+        let last = s.pencil.line[s.pencil.line.len() - 1]
+        if at.less(last).long() < 0.4 * point { return }
+        s.pencil.line.push(at)
+        if at.less(s.pencil.rested).long() > 2.5 * point {
+            s.pencil.moved = now
+            s.pencil.rested = at
+        }
+    }
+    s.show_ink(q.p)
+}
+
+/// Whether the hand has rested on a line for long enough to have a clean shape instead.
+pub fn Showing.rest_on_ink(mut s: Showing, now: u64) needs { Window } {
+    let .Some(q) = s.pull else { return }
+    if q.how != .Ink || s.pencil.draws > 0 || s.pencil.neat is .Some(_) || s.pencil.line.len() < 5 || now < s.pencil.moved + REST_ON_SHAPE { return }
+    let p = q.p
+    let point = point_on(p, s.density, s.height, s.pencil.paper)
+    if ink_length(s.pencil.line) < 24.0 * point { return }
+    s.pencil.neat = meant(s.pencil.line, goes_around(s.pencil.line, NEAR_END * 1.6 * point), point)
+    // Once is enough, until it moves on.
+    s.pencil.moved = now
+    s.pencil.rested = s.pencil.line[s.pencil.line.len() - 1]
+    s.show_ink(p)
+}
+
+/// Shows the line in hand over the picture.
+pub fn Showing.show_ink(mut s: Showing, p: Params) needs { Window } {
+    let k = s.pencil
+    let line: Vec<Pt> = [q for q in k.line]
+    let closed = false
+    let point = point_on(p, s.density, s.height, k.paper)
+    if k.neat is .Some(n) {
+        let t = n.line()
+        line = t.spots(point * 0.3)
+        closed = t.closed
+    } else if !k.corners { closed = goes_around(k.line, NEAR_END * point) }
+    let out: Vec<f32> = []
+    for q in line { if off_paper(p, q, k.paper) is .Some(a) {
+        out.push(a.0)
+        out.push(a.1)
+    } }
+    let c = k.color
+    Window.ink(out, c.x, c.y, c.z, (s.pencil_wide(p) / point).to_f32(), (if closed { 1 } else { 0 }) | (if closed && k.filled { 2 } else { 0 }))
+    if k.corners {
+        let spots: Vec<f32> = []
+        for i in 0..out.len() / 2 { for x in [out[i * 2], out[i * 2 + 1], if i == 0 && line.len() > 2 { DOT_PICKED.to_f32() } else { DOT_POINT.to_f32() }] { spots.push(x) } }
+        Window.dots(spots, [])
+    }
+}
+
+/// Makes a shape of the line in hand.
+pub fn Showing.dry_ink(mut s: Showing, a: Args, now: u64) needs { Gpu, Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    let p = s.params(s.view(now), s.width, s.height)
+    let point = point_on(p, s.density, s.height, s.pencil.paper)
+    let line = std.mem.take(mut s.pencil.line)
+    let neat = s.pencil.neat.take()
+    let corners = s.pencil.corners
+    s.pencil.corners = false
+    if corners { Window.dots([], []) }
+    let long = ink_length(line)
+    if line.len() < 2 || long < point * 3.0 {
+        Window.ink([], 0.0, 0.0, 0.0, 0.0, 0)
+        return
+    }
+    let closed = goes_around(line, NEAR_END * point)
+    if s.pencil.carves {
+        s.carve(p, line, neat, closed, point, a, now)?
+        return
+    }
+    let kind: str = "path"
+    let word: str = "line"
+    let trace = if neat is .Some(n) {
+        match n {
+            .Box { .. } => {
+                kind = "rect"
+                word = "box"
+            }
+            .Oval { .. } => {
+                kind = "ellipse"
+                word = "oval"
+            }
+            _ => {}
+        }
+        n.line()
+    } else { smoothed(line, closed, point) }
+    if trace.closed && kind == "path" { word = "shape" }
+    let (lo, hi) = box_of([trace.spots(point * 0.2)])
+    let mid = lo.toward(hi, 0.5)
+    let size = hi.less(lo)
+    let grown = std.f64.max(size.long(), point * 4.0)
+    let places = places_for(math.Vec3.ONE.scale(grown.to_f32())) + 1
+    // Where it is on the paper, or where its own paper is.
+    let fresh = s.pencil.into.is_empty()
+    let at = if fresh { pt(0.0, 0.0) } else { pt(tidy(mid.x, places), tidy(mid.y, places)) }
+    let own = if fresh { mid } else { at }
+    let ink = quote(hex_of(s.pencil.color))
+    let wide = number(precise(s.pencil_wide(p)))
+    let paint = if trace.closed && s.pencil.filled { "\"fill\": $ink" } else { "\"stroke\": $ink, \"width\": $wide" }
+    let form = if kind == "path" { "\"path\": ${quote(write_path(rounded_off([trace.through(slid(own.by(-1.0)))], places)))}" } else { "\"size\": ${listed_text([tidy(size.x, places), tidy(size.y, places)])}" }
+    let place = if at == pt(0.0, 0.0) { "" } else { ", \"position\": ${listed_text([at.x, at.y])}" }
+    let make: Vec<Change> = []
+    let into = s.pencil.into.clone()
+    if fresh {
+        into = free_name(names_of(s.plain), "drawing")
+        let mesh = free_name(keys_of(child(s.plain, "meshes")), "drawing")
+        let where = s.pencil.paper.transform_point3(v3(mid.x.to_f32(), 0.0, mid.y.to_f32()))
+        make.push(change(["meshes", mesh.clone()], "{\"drawing\": [\n      {\"name\": ${quote(word)}, \"shape\": ${quote(kind)}, $form$place, $paint}\n    ]}"))
+        let turn = s.pencil.paper.x_axis
+        let degrees = std.f32.round(std.f32.atan2(turn.y, turn.x) * 180.0 / std.f32.PI).to_f64()
+        let spin = if degrees == 0.0 { "" } else { ", \"rotation\": [0, 0, ${number(degrees)}]" }
+        make.push(change(["objects", into.clone()], "{\"name\": ${quote(into)}, \"shape\": ${quote(mesh)}, \"position\": ${listed_text([tidy(where.x.to_f64(), places), tidy(where.y.to_f64(), places + 1), tidy(where.z.to_f64(), places)])}$spin}"))
+    } else {
+        let .Some(d) = drawing_of(s.plain, into) else { return }
+        let (mesh, more) = own_mesh(s.written, s.plain, into, d.0)
+        for c in more { make.push(Change { path: c.path.clone(), text: c.text.clone(), at: c.at }) }
+        let names: Vec<str> = [if d.1.at_view(i) is .Some(o) { text(o, .Null, "name") } else { "" } for i in 0..d.1.len()]
+        let new = free_name(names, word)
+        make.push(change(["meshes", mesh, "drawing", new.clone()], "{\"name\": ${quote(new)}, \"shape\": ${quote(kind)}, $form$place, $paint}"))
+    }
+    if s.make("Draw ${said(word)}", into, make, a, now) { s.pencil.into = into } else { Window.ink([], 0.0, 0.0, 0.0, 0.0, 0) }
+    s.pencil.wet = true
+    s.show_card(now)
+}
+
+/// Sets a corner where the pencil taps. On the first one the line closes.
+pub fn Showing.tap_ink(mut s: Showing, e: Deed, a: Args, now: u64) needs { Gpu, Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    let p = s.params(s.view(now), s.width, s.height)
+    if !s.pencil.corners {
+        s.pencil.paper = s.paper_at(p, e.x, e.y, now)?
+        s.pencil.line.clear()
+        s.pencil.neat = .None
+        s.pencil.corners = true
+    }
+    let .Some(at) = to_paper(p, e.x, e.y, s.pencil.paper) else { return }
+    let point = point_on(p, s.density, s.height, s.pencil.paper)
+    let n = s.pencil.line.len()
+    if n > 2 && at.less(s.pencil.line[0]).long() < NEAR_END * point {
+        s.close_corners(true, a, now)?
+        return
+    }
+    if n == 0 || at.less(s.pencil.line[n - 1]).long() > 3.0 * point { s.pencil.line.push(at) }
+    s.show_ink(p)
+}
+
+/// Is done with a line of corners. Gives whether there was one.
+pub fn Showing.close_corners(mut s: Showing, closed: bool, a: Args, now: u64) -> bool needs { Gpu, Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    if !s.pencil.corners { return false }
+    if s.pencil.line.len() > 1 { s.pencil.neat = .Some(.Corners { points: s.pencil.line.clone(), closed }) }
+    s.dry_ink(a, now)?
+    true
+}
+
+/// What the card says while the pencil is in hand.
+pub fn Showing.pencil_card(s: Showing) -> str {
+    let k = s.pencil
+    let ways: Vec<str> = [d.clone() for d in DRAWS]
+    if !k.model.is_empty() { return card_text("Pencil", said(k.model), if k.corners { "Click the first point to close it, or press Return" } else { "Draw on one of its sides, then pull that out or push it in" }, [pick_row(ROW_DRAWS, "Draws", ways, k.draws), slide(ROW_PENCIL_WIDE, "Thin", "Thick", k.thick, "")], "none", false) }
+    let rows: Vec<str> = [pick_row(ROW_DRAWS, "Draws", ways, k.draws), pick_row(ROW_CLOSED, "Closed shapes", ["Filled", "Outline"], if k.filled { 0 } else { 1 }), color_row(ROW_PENCIL_COLOR, "Colour", hex_of(k.color)), slide(ROW_PENCIL_WIDE, "Thin", "Thick", k.thick, "")]
+    let note = if k.corners { "Click the first point to close it, or press Return" } else if k.draws == 0 { "Hold still at the end for a clean shape. Click to set corners" } else { "With shift, all sides are even" }
+    card_text("Pencil", if k.into.is_empty() { "" } else { said(k.into) }, note, rows, "none", false)
+}
+
+pub fn Showing.set_pencil(mut s: Showing, e: Deed, now: u64) needs { Window } {
+    if e.held == ROW_DRAWS { s.pencil.draws = std.num.min(e.x.to_u64(), DRAWS.len() - 1) } else if e.held == ROW_CLOSED { s.pencil.filled = e.x < 0.5 } else if e.held == ROW_PENCIL_COLOR { s.pencil.color = v3(e.x, e.y, e.dx) } else if e.held == ROW_PENCIL_WIDE { s.pencil.thick = std.f32.clamp(e.x, 0.0, 1.0) } else { return }
+    if s.pencil.corners { s.show_ink(s.params(s.view(now), s.width, s.height)) }
+    s.show_card(now)
+}

@@ -1,0 +1,287 @@
+/// The points of a line, for hands: which there are, and what becomes of the line when one is dragged, added, taken out,
+/// or made round or sharp. Nothing here knows about a window or a scene.
+namespace kiln
+
+/// A point that the line goes through, by which line it is on, or one of the two handles that shape the curves beside it.
+@derive(Copy, Eq)
+pub enum Nub {
+    Point { trace: u64, i: u64 }
+    /// Where the line goes from that point, and where it comes from.
+    Ahead { trace: u64, i: u64 }
+    Behind { trace: u64, i: u64 }
+}
+
+/// Whether the last point of a line is the first one again.
+priv fn Trace.returns(t: Trace) -> bool { t.closed && t.curves.len() > 1 && t.end().less(t.start).long() < 1.0e-9 }
+
+/// How many points a line goes through.
+pub fn Trace.points(t: Trace) -> u64 { if t.returns() { t.curves.len() } else { t.curves.len() + 1 } }
+
+pub fn Trace.point(t: Trace, i: u64) -> Pt { if i == 0 { t.start } else { t.curves[i - 1].to } }
+
+/// The curves before and after a point, if it has them.
+priv fn Trace.beside(t: Trace, i: u64) -> (Option<u64>, Option<u64>) {
+    let before: Option<u64> = if i > 0 { .Some(i - 1) } else if t.returns() { .Some(t.curves.len() - 1) } else { .None }
+    let after: Option<u64> = if i < t.curves.len() { .Some(i) } else { .None }
+    (before, after)
+}
+
+/// The two handles of a point. Straight stretches have none.
+pub fn Trace.handles(t: Trace, i: u64) -> (Option<Pt>, Option<Pt>) {
+    let (before, after) = t.beside(i)
+    let p = t.point(i)
+    let back: Option<Pt> = if before is .Some(k) && !t.curves[k].straight && t.curves[k].b.less(p).long() > 1.0e-9 { .Some(t.curves[k].b) } else { .None }
+    let on: Option<Pt> = if after is .Some(k) && !t.curves[k].straight && t.curves[k].a.less(p).long() > 1.0e-9 { .Some(t.curves[k].a) } else { .None }
+    (back, on)
+}
+
+/// Whether the line goes through a point without a corner.
+pub fn Trace.is_round(t: Trace, i: u64) -> bool {
+    let p = t.point(i)
+    let (back, ahead) = t.handles(i)
+    if back is .Some(b) && ahead is .Some(a) { p.less(b).unit().along(a.less(p).unit()) > 0.995 } else { false }
+}
+
+/// Moves a point, along with its handles.
+priv fn Trace.push_point(mut t: Trace, i: u64, by: Pt) {
+    let (before, after) = t.beside(i)
+    let to = t.point(i).plus(by)
+    if before is .Some(k) {
+        t.curves[k].b = if t.curves[k].straight { to } else { t.curves[k].b.plus(by) }
+        t.curves[k].to = to
+    }
+    if after is .Some(k) { t.curves[k].a = t.curves[k].a.plus(by) }
+    if i == 0 { t.start = to }
+}
+
+/// Puts one handle of a point at `to`. The other one stays in line with it if it was, unless `alone`.
+priv fn Trace.push_handle(mut t: Trace, i: u64, ahead: bool, to: Pt, alone: bool) {
+    let round = t.is_round(i)
+    let (before, after) = t.beside(i)
+    let p = t.point(i)
+    if (if ahead { after } else { before }) is .Some(k) { if ahead { t.curves[k].a = to } else { t.curves[k].b = to } }
+    if !round || alone { return }
+    let way = p.less(to).unit()
+    if way == pt(0.0, 0.0) { return }
+    if (if ahead { before } else { after }) is .Some(k) {
+        let other = if ahead { t.curves[k].b } else { t.curves[k].a }
+        let new = p.plus(way.by(other.less(p).long()))
+        if ahead { t.curves[k].b = new } else { t.curves[k].a = new }
+    }
+}
+
+/// Moves whatever a hand has by that much.
+pub fn dragged(all: [Trace], what: Nub, by: Pt, alone: bool) -> Vec<Trace> {
+    let out: Vec<Trace> = [t.through(Flat {}) for t in all]
+    match what {
+        .Point { trace, i } => out[trace].push_point(i, by)
+        .Ahead { trace, i } => { if all[trace].handles(i).1 is .Some(h) { out[trace].push_handle(i, true, h.plus(by), alone) } }
+        .Behind { trace, i } => { if all[trace].handles(i).0 is .Some(h) { out[trace].push_handle(i, false, h.plus(by), alone) } }
+    }
+    out
+}
+
+/// Where a point, or a handle, is.
+pub fn knot_at(all: [Trace], what: Nub) -> Option<Pt> {
+    match what {
+        .Point { trace, i } => if trace < all.len() && i < all[trace].points() { .Some(all[trace].point(i)) } else { .None }
+        .Ahead { trace, i } => if trace < all.len() && i < all[trace].points() { all[trace].handles(i).1 } else { .None }
+        .Behind { trace, i } => if trace < all.len() && i < all[trace].points() { all[trace].handles(i).0 } else { .None }
+    }
+}
+
+/// Where a line comes nearest to `p`: which line, which of its curves, how far along that, and how near.
+pub fn nearest_on(all: [Trace], p: Pt) -> Option<(u64, u64, f64, f64)> {
+    let best: Option<(u64, u64, f64, f64)> = .None
+    let near: f64 = 1.0e300
+    for q in 0..all.len() {
+        let from_ = all[q].start
+        for k in 0..all[q].curves.len() {
+            let c = all[q].curves[k]
+            for i in 0u64..33 {
+                let t = i.to_f64() / 32.0
+                let d = (if c.straight { from_.toward(c.to, t) } else { c.at(from_, t) }).less(p).long()
+                if d < near {
+                    near = d
+                    best = .Some((q, k, t, d))
+                }
+            }
+            from_ = c.to
+        }
+    }
+    let .Some(b) = best else { return .None }
+    // Nearer, between those steps.
+    let c = all[b.0].curves[b.1]
+    let a = all[b.0].point(b.1)
+    let (lo, hi) = (std.f64.max(b.2 - 1.0 / 32.0, 0.0), std.f64.min(b.2 + 1.0 / 32.0, 1.0))
+    for _ in 0u64..24 {
+        let (u, v) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0)
+        let du = (if c.straight { a.toward(c.to, u) } else { c.at(a, u) }).less(p).long()
+        let dv = (if c.straight { a.toward(c.to, v) } else { c.at(a, v) }).less(p).long()
+        if du < dv { hi = v } else { lo = u }
+    }
+    let t = (lo + hi) * 0.5
+    .Some((b.0, b.1, t, (if c.straight { a.toward(c.to, t) } else { c.at(a, t) }).less(p).long()))
+}
+
+/// Adds a point on a curve, which stays as it is.
+pub fn split_at(all: [Trace], trace: u64, k: u64, t: f64) -> Vec<Trace> {
+    let out: Vec<Trace> = [x.through(Flat {}) for x in all]
+    let c = all[trace].curves[k]
+    let p = all[trace].point(k)
+    let (one, two) = if c.straight {
+        let m = p.toward(c.to, t)
+        (Curved { a: p, b: m, to: m, straight: true }, Curved { a: m, b: c.to, to: c.to, straight: true })
+    } else {
+        let (a, b, d) = (p.toward(c.a, t), c.a.toward(c.b, t), c.b.toward(c.to, t))
+        let (e, f) = (a.toward(b, t), b.toward(d, t))
+        let m = e.toward(f, t)
+        (Curved { a, b: e, to: m }, Curved { a: f, b: d, to: c.to })
+    }
+    out[trace].curves[k] = two
+    out[trace].curves.insert(k, one) catch { std.NotFound { .. } => {} }
+    out
+}
+
+/// Stands for the point that a shape turns around, which isn't on its line.
+pub fn the_middle() -> Nub { .Point { trace: std.u64.MAX, i: 0 } }
+
+/// Takes a point out. The curves beside it become one. None if too little would be left.
+pub fn without_point(all: [Trace], trace: u64, i: u64) -> Option<Vec<Trace>> {
+    let t = all[trace]
+    let left = t.points() - 1
+    if left < (if t.closed { 3 } else { 2 }) {
+        if all.len() < 2 { return .None }
+        return .Some([all[k].through(Flat {}) for k in 0..all.len() if k != trace])
+    }
+    let out: Vec<Trace> = [x.through(Flat {}) for x in all]
+    let (before, after) = t.beside(i)
+    if before is .Some(a) && after is .Some(b) {
+        let one = t.curves[a]
+        let two = t.curves[b]
+        // As much further as there is to go now.
+        let p = t.point(if i > 0 { i - 1 } else { t.points() - 1 })
+        let k = if one.straight || two.straight { 1.0 } else { 1.6 }
+        let new = Curved { a: if one.straight { p } else { p.plus(one.a.less(p).by(k)) }, b: if two.straight { two.to } else { two.to.plus(two.b.less(two.to).by(k)) }, to: two.to, straight: one.straight && two.straight }
+        if i == 0 {
+            // It starts at the next one then.
+            out[trace].start = t.curves[0].to
+            let _ = out[trace].curves.remove(0) catch { std.NotFound { .. } => return .None }
+            let last = out[trace].curves.len() - 1
+            out[trace].curves[last] = new
+        } else {
+            out[trace].curves[b] = new
+            let _ = out[trace].curves.remove(a) catch { std.NotFound { .. } => return .None }
+        }
+    } else if after is .Some(_) {
+        out[trace].start = t.curves[0].to
+        let _ = out[trace].curves.remove(0) catch { std.NotFound { .. } => return .None }
+    } else { out[trace].curves.truncate(t.curves.len() - 1) }
+    .Some(out)
+}
+
+/// Makes a corner round, or something round a corner.
+pub fn turned_over(all: [Trace], trace: u64, i: u64) -> Vec<Trace> {
+    let out: Vec<Trace> = [x.through(Flat {}) for x in all]
+    let t = all[trace]
+    let (before, after) = t.beside(i)
+    let p = t.point(i)
+    if t.is_round(i) {
+        if before is .Some(k) { out[trace].curves[k].b = p }
+        if after is .Some(k) { out[trace].curves[k].a = p }
+        return out
+    }
+    let n = t.points()
+    let a = if before is .Some(_) { t.point(if i > 0 { i - 1 } else { n - 1 }) } else { p }
+    let b = if after is .Some(k) { t.curves[k].to } else { p }
+    let way = b.less(a).unit()
+    if before is .Some(k) {
+        let c = t.curves[k]
+        out[trace].curves[k] = Curved { a: if c.straight { a.toward(p, 1.0 / 3.0) } else { c.a }, b: p.less(way.by(p.less(a).long() / 3.0)), to: p }
+    }
+    if after is .Some(k) {
+        let c = t.curves[k]
+        out[trace].curves[k] = Curved { a: p.plus(way.by(b.less(p).long() / 3.0)), b: if c.straight { b.toward(p, 1.0 / 3.0) } else { c.b }, to: b }
+    }
+    out
+}
+
+/// Shapes that turn into each other are all written as curves. Those that are straight edges in truth are that again,
+/// and stay straight when a hand moves one of their ends.
+pub fn with_edges(all: [Trace]) -> Vec<Trace> {
+    let out: Vec<Trace> = [t.through(Flat {}) for t in all]
+    for t in 0..out.len() {
+        let from_ = out[t].start
+        for k in 0..out[t].curves.len() {
+            let c = out[t].curves[k]
+            let off = std.f64.max(c.a.less(from_.toward(c.to, 1.0 / 3.0)).long(), c.b.less(from_.toward(c.to, 2.0 / 3.0)).long())
+            if !c.straight && off < c.to.less(from_).long() * 0.002 { out[t].curves[k] = Curved { a: from_, b: c.to, to: c.to, straight: true } }
+            from_ = c.to
+        }
+    }
+    out
+}
+
+/// Rounds all numbers, for a file that people read.
+pub fn rounded_off(all: [Trace], places: u32) -> Vec<Trace> {
+    let out: Vec<Trace> = [t.through(Flat {}) for t in all]
+    for t in 0..out.len() {
+        out[t].start = pt(tidy(out[t].start.x, places), tidy(out[t].start.y, places))
+        for k in 0..out[t].curves.len() {
+            let c = out[t].curves[k]
+            out[t].curves[k] = Curved { a: pt(tidy(c.a.x, places), tidy(c.a.y, places)), b: pt(tidy(c.b.x, places), tidy(c.b.y, places)), to: pt(tidy(c.to.x, places), tidy(c.to.y, places)), straight: c.straight }
+        }
+    }
+    out
+}
+
+/// Whether a point is in the area that lines enclose, or in an odd number of them.
+pub fn encloses(lines: [Vec<Pt>], odd: bool, p: Pt) -> bool {
+    let wound: i64 = 0
+    let crossed: u64 = 0
+    for l in lines { for i in 0..l.len() {
+        let (a, b) = (l[i], l[(i + 1) % l.len()])
+        if (a.y > p.y) == (b.y > p.y) { continue }
+        if a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x) > p.x {
+            wound += if b.y > a.y { 1 } else { -1 }
+            crossed += 1
+        }
+    } }
+    if odd { crossed % 2 == 1 } else { wound != 0 }
+}
+
+/// How far a point is from the nearest of some closed lines.
+pub fn off_lines(lines: [Vec<Pt>], p: Pt) -> f64 {
+    let near: f64 = 1.0e300
+    for l in lines { for i in 0..l.len() { near = std.f64.min(near, p.off(l[i], l[(i + 1) % l.len()])) } }
+    near
+}
+
+/// Marks the spots of a grid that lines enclose. `to` leads from the lines to the grid, whose spots are 1 apart.
+pub fn stamp(mut on: Vec<bool>, w: u64, h: u64, lines: [Vec<Pt>], odd: bool, to: Flat) {
+    let edges: Vec<(Pt, Pt)> = []
+    for l in lines { for i in 0..l.len() {
+        let (a, b) = (to.at(l[i]), to.at(l[(i + 1) % l.len()]))
+        if a.y != b.y { edges.push((a, b)) }
+    } }
+    let rows: Vec<Vec<(f64, i64)>> = [[] for _ in 0..h]
+    for e in edges {
+        let (lo, hi) = (std.f64.min(e.0.y, e.1.y), std.f64.max(e.0.y, e.1.y))
+        let y = std.f64.max(std.f64.ceil(lo - 0.5), 0.0).to_u64()
+        while y < h && y.to_f64() + 0.5 < hi {
+            rows[y].push((e.0.x + (y.to_f64() + 0.5 - e.0.y) / (e.1.y - e.0.y) * (e.1.x - e.0.x), if e.1.y > e.0.y { 1 } else { -1 }))
+            y += 1
+        }
+    }
+    for y in 0..h {
+        rows[y].sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+        let wound: i64 = 0
+        for i in 1..std.num.max(rows[y].len(), 1) {
+            wound += rows[y][i - 1].1
+            if if odd { i % 2 == 0 } else { wound == 0 } { continue }
+            let x = std.f64.clamp(std.f64.ceil(rows[y][i - 1].0 - 0.5), 0.0, w.to_f64()).to_u64()
+            let end = std.f64.clamp(std.f64.ceil(rows[y][i].0 - 0.5), 0.0, w.to_f64()).to_u64()
+            for k in x..end { on[y * w + k] = true }
+        }
+    }
+}

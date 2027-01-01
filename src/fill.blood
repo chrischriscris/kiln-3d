@@ -1,0 +1,410 @@
+/// Fills outlines with triangles. A line sweeps upwards over all their edges, and between two places where something
+/// starts, ends or crosses, what is inside is a row of strips.
+namespace kiln
+
+/// Closed outlines that belong together. `odd`: inside is where an odd number of them are, instead of any that don't cancel out.
+pub struct Region { lines: Vec<Vec<Pt>>, odd: bool = false }
+
+/// `a` and `b` are its lower and upper end. `m` and `n` are which way the outline faces at them.
+@derive(Copy)
+priv struct Side { a: Pt, b: Pt, m: Pt, n: Pt, up: i32, of_: u32 }
+
+/// A strip between two sides, from one height to another.
+@derive(Copy)
+pub struct Strip { low: f64, high: f64, l0: f64, r0: f64, l1: f64, r1: f64, ends: [Pt; 4], left: u32, right: u32 }
+
+/// `edges`: where the outline of all of it goes, for walls. Each has two points, what is inside on its left, and the way it faces at both.
+pub struct Filled { verts: Vec<Pt> = [], tris: Vec<Corners> = [], edges: Vec<(Pt, Pt, Pt, Pt)> = [] }
+
+@inline(always)
+priv fn Side.x_at(s: Side, y: f64) -> f64 { if y <= s.a.y { s.a.x } else if y >= s.b.y { s.b.x } else { s.a.x + (s.b.x - s.a.x) * ((y - s.a.y) / (s.b.y - s.a.y)) } }
+
+/// Coordinates are rounded to this share of the size of it all, so that the same place is the same number.
+const PLACES: f64 = 67_108_864.0
+
+/// Which way an outline faces at each of its points: evenly around curves, and straight out at corners.
+priv fn facing_out(p: [Pt]) -> Vec<(Pt, Pt)> {
+    let n = p.len()
+    let own: Vec<Pt> = []
+    for i in 0..n {
+        let d = p[(i + 1) % n].less(p[i])
+        own.push(pt(d.y, -d.x).by(1.0 / std.f64.max(d.long(), 1.0e-300)))
+    }
+    // For the stretch from each point on: how it faces at its start and at its end.
+    let out: Vec<(Pt, Pt)> = []
+    for i in 0..n {
+        let before = own[(i + n - 1) % n]
+        let after = own[(i + 1) % n]
+        let a = if own[i].along(before) > 0.86 { own[i].plus(before) } else { own[i] }
+        let b = if own[i].along(after) > 0.86 { own[i].plus(after) } else { own[i] }
+        out.push((a.by(1.0 / std.f64.max(a.long(), 1.0e-300)), b.by(1.0 / std.f64.max(b.long(), 1.0e-300))))
+    }
+    move out
+}
+
+/// Where two sides cross, away from their ends.
+priv fn met_at(s: Side, t: Side) -> Option<Pt> {
+    if std.f64.max(s.a.x, s.b.x) < std.f64.min(t.a.x, t.b.x) || std.f64.max(t.a.x, t.b.x) < std.f64.min(s.a.x, s.b.x) { return .None }
+    let d = s.b.less(s.a)
+    let e = t.b.less(t.a)
+    let k = d.across(e)
+    if k == 0.0 { return .None }
+    let w = t.a.less(s.a)
+    let u = w.across(e) / k
+    let v = w.across(d) / k
+    if u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 { return .None }
+    .Some(pt(std.f64.round(s.a.x + d.x * u), std.f64.round(s.a.y + d.y * u)))
+}
+
+/// Cuts sides where they meet others, so that afterwards they only touch at their ends.
+priv fn parted(sides: Vec<Side>) -> Vec<Side> {
+    let order: Vec<u32> = [i.to_u32() for i in 0..sides.len()]
+    order.sort_by { i, k => if sides[i.to_u64()].a.y < sides[k.to_u64()].a.y { .Less } else if sides[i.to_u64()].a.y > sides[k.to_u64()].a.y { .Greater } else { .Equal } }
+    let cuts: Vec<(u32, Pt)> = []
+    let live: Vec<u32> = []
+    for i in order {
+        let s = sides[i.to_u64()]
+        let kept: u64 = 0
+        for k in 0..live.len() {
+            let j = live[k]
+            let t = sides[j.to_u64()]
+            if t.b.y <= s.a.y { continue }
+            live[kept] = j
+            kept += 1
+            if met_at(s, t) is .Some(p) {
+                if p != s.a && p != s.b && p.y >= s.a.y && p.y <= s.b.y { cuts.push((i, p)) }
+                if p != t.a && p != t.b && p.y >= t.a.y && p.y <= t.b.y { cuts.push((j, p)) }
+            }
+        }
+        live.truncate(kept)
+        live.push(i)
+    }
+    if cuts.len() == 0 { return sides.clone() }
+    cuts.sort_by { x, y => if x.0 != y.0 { if x.0 < y.0 { .Less } else { .Greater } } else if x.1.y != y.1.y { if x.1.y < y.1.y { .Less } else { .Greater } } else { .Equal } }
+    let out: Vec<Side> = []
+    let c: u64 = 0
+    for i in 0..sides.len() {
+        let s = sides[i]
+        let long = s.b.less(s.a)
+        let all = std.f64.max(long.along(long), 1.0)
+        while c < cuts.len() && cuts[c].0.to_u64() == i {
+            let p = cuts[c].1
+            c += 1
+            // What is level has no part in this. It only shows as the end of other sides.
+            if p.y <= s.a.y || p.y >= s.b.y {
+                if p.y <= s.a.y { s.a = pt(p.x, s.a.y) } else { s.b = pt(p.x, s.b.y) }
+                continue
+            }
+            let m = s.m.toward(s.n, std.f64.clamp(p.less(s.a).along(long) / all, 0.0, 1.0))
+            out.push(Side { b: p, n: m, ..s })
+            s.a = p
+            s.m = m
+        }
+        out.push(s)
+    }
+    move out
+}
+
+/// The strips that are inside `shape` and all of `within`, and outside of all of `without`. Also returns how coordinates were rounded.
+priv fn strips(shape: Region, within: [Region], without: [Region], lines: [f64]) -> (Vec<Strip>, Pt, f64) {
+    let lo = pt(1.0e300, 1.0e300)
+    let hi = pt(-1.0e300, -1.0e300)
+    for l in shape.lines { for p in l {
+        lo = pt(std.f64.min(lo.x, p.x), std.f64.min(lo.y, p.y))
+        hi = pt(std.f64.max(hi.x, p.x), std.f64.max(hi.y, p.y))
+    } }
+    let size = std.f64.max(hi.x - lo.x, hi.y - lo.y)
+    let out: Vec<Strip> = []
+    if !(size > 0.0) { return (move out, lo, 1.0) }
+    let unit = size / PLACES
+    let sides: Vec<Side> = []
+    let regions = 1 + within.len() + without.len()
+    let odd: Vec<bool> = [shape.odd]
+    for r in within { odd.push(r.odd) }
+    for r in without { odd.push(r.odd) }
+    for k in 0..regions {
+        let r = if k == 0 { shape } else if k <= within.len() { within[k - 1] } else { without[k - 1 - within.len()] }
+        for l in r.lines {
+            if l.len() < 3 { continue }
+            let near: Vec<Pt> = [pt(std.f64.round((p.x - lo.x) / unit), std.f64.round((p.y - lo.y) / unit)) for p in l]
+            let faces = facing_out(l)
+            for i in 0..l.len() {
+                let a = near[i]
+                let b = near[(i + 1) % l.len()]
+                if a.y == b.y { continue }
+                if a.y < b.y { sides.push(Side { a, b, m: faces[i].0, n: faces[i].1, up: 1, of_: k.to_u32() }) } else { sides.push(Side { a: b, b: a, m: faces[i].1, n: faces[i].0, up: -1, of_: k.to_u32() }) }
+            }
+        }
+    }
+    sides = parted(sides)
+    sides.sort_by { s, t => if s.a.y < t.a.y { .Less } else if s.a.y > t.a.y { .Greater } else { .Equal } }
+    let stops: Vec<f64> = Vec.with_capacity<f64>(sides.len() * 2)
+    for s in sides {
+        stops.push(s.a.y)
+        stops.push(s.b.y)
+    }
+    for y in lines { stops.push(std.f64.round((y - lo.y) / unit)) }
+    stops.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let live: Vec<(f64, u32)> = []
+    let open: Vec<Strip> = []
+    let next: u64 = 0
+    let count: Vec<i32> = Vec.filled(regions, 0)
+    for q in 1..stops.len() {
+        let y0 = stops[q - 1]
+        let y1 = stops[q]
+        if y0 == y1 { continue }
+        let kept: u64 = 0
+        for k in 0..live.len() { if sides[live[k].1.to_u64()].b.y > y0 {
+            live[kept] = live[k]
+            kept += 1
+        } }
+        live.truncate(kept)
+        while next < sides.len() && sides[next].a.y <= y0 {
+            if sides[next].b.y > y0 { live.push((0.0, next.to_u32())) }
+            next += 1
+        }
+        let mid = (y0 + y1) * 0.5
+        for k in 0..live.len() {
+            let v = (sides[live[k].1.to_u64()].x_at(mid), live[k].1)
+            // They are nearly in order from the last time.
+            let i = k
+            while i > 0 && live[i - 1].0 > v.0 {
+                live[i] = live[i - 1]
+                i -= 1
+            }
+            live[i] = v
+        }
+        for k in 0..regions { count[k] = 0 }
+        let was = false
+        let from_: u32 = 0
+        let spans: Vec<(u32, u32)> = []
+        for k in 0..live.len() {
+            let s = sides[live[k].1.to_u64()]
+            count[s.of_.to_u64()] += s.up
+            let is = true
+            for r in 0..regions {
+                let n = count[r]
+                let has = if odd[r] { n % 2 != 0 } else { n != 0 }
+                if has == (r > within.len()) { is = false }
+            }
+            if is == was { continue }
+            if is {
+                // Two that only touch are one.
+                if spans.len() > 0 && live[k].0 - sides[spans[spans.len() - 1].1.to_u64()].x_at(mid) < 0.75 {
+                    from_ = spans[spans.len() - 1].0
+                    spans.truncate(spans.len() - 1)
+                } else { from_ = live[k].1 }
+            } else if live[k].0 - sides[from_.to_u64()].x_at(mid) > 0.0 { spans.push((from_, live[k].1)) }
+            was = is
+        }
+        let still: Vec<Strip> = []
+        let cut = false
+        for y in lines { if std.f64.round((y - lo.y) / unit) == y0 { cut = true } }
+        for p in spans {
+            let old: Option<Strip> = .None
+            for o in open { if o.left == p.0 && o.right == p.1 && o.high == y0 { old = .Some(o) } }
+            let l = sides[p.0.to_u64()]
+            let r = sides[p.1.to_u64()]
+            if !cut && old is .Some(o) { still.push(Strip { high: y1, l1: l.x_at(y1), r1: r.x_at(y1), ..o }) } else {
+                still.push(Strip { low: y0, high: y1, l0: l.x_at(y0), r0: r.x_at(y0), l1: l.x_at(y1), r1: r.x_at(y1), ends: [l.m, l.n, r.m, r.n], left: p.0, right: p.1 })
+            }
+        }
+        for o in open {
+            let goes_on = false
+            for s in still { if s.left == o.left && s.right == o.right && s.low == o.low { goes_on = true } }
+            if !goes_on { out.push(o) }
+        }
+        open = move still
+    }
+    for o in open { out.push(o) }
+    // The way they face is known at the ends of the sides, and strips may start further up.
+    for i in 0..out.len() {
+        let s = out[i]
+        let l = sides[s.left.to_u64()]
+        let r = sides[s.right.to_u64()]
+        out[i].ends = [l.faces(s.low), l.faces(s.high), r.faces(s.low), r.faces(s.high)]
+    }
+    (move out, lo, unit)
+}
+
+priv fn Side.faces(s: Side, y: f64) -> Pt {
+    let p = s.m.toward(s.n, std.f64.clamp((y - s.a.y) / (s.b.y - s.a.y), 0.0, 1.0))
+    p.by(1.0 / std.f64.max(p.long(), 1.0e-300))
+}
+/// The same for a single line without any dents, such as a circle or a card. They are most of what there is, and need no more than
+/// two triangles less than they have corners. None if it has dents, crosses itself or goes round twice.
+priv fn round_one(line: [Pt]) -> Option<Filled> {
+    let own: Vec<Pt> = []
+    for p in line { if own.is_empty() || own[own.len() - 1].x != p.x || own[own.len() - 1].y != p.y { own.push(p) } }
+    while own.len() > 1 && own[0].x == own[own.len() - 1].x && own[0].y == own[own.len() - 1].y { let _ = own.pop() catch { std.NotFound => break } }
+    let n = own.len()
+    if n < 3 { return .None }
+    let way: f64 = 0.0
+    // Going once around, it turns from left to right and back only once.
+    let turns: u64 = 0
+    let last: f64 = 0.0
+    let first: f64 = 0.0
+    for i in 0..n {
+        let (a, b, c) = (own[i], own[(i + 1) % n], own[(i + 2) % n])
+        let bend = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
+        if bend != 0.0 {
+            if way * bend < 0.0 { return .None }
+            way = bend
+        } else if (b.x - a.x) * (c.x - b.x) + (b.y - a.y) * (c.y - b.y) < 0.0 { return .None }
+        let to = b.x - a.x
+        if to != 0.0 {
+            if last == 0.0 { first = to } else if last * to < 0.0 { turns += 1 }
+            last = to
+        }
+    }
+    if last * first < 0.0 { turns += 1 }
+    if way == 0.0 || turns != 2 { return .None }
+    let out = Filled {}
+    // From one side to the other, so that none of them is a long splinter.
+    let (lo, hi) = (0u64, n - 1)
+    let left = true
+    while hi - lo > 1 {
+        let (a, b, c) = if left { (lo, lo + 1, hi) } else { (lo, hi - 1, hi) }
+        if left { lo += 1 } else { hi -= 1 }
+        left = !left
+        out.tris.push(if way > 0.0 { Corners { a: a.to_u32(), b: b.to_u32(), c: c.to_u32() } } else { Corners { a: a.to_u32(), b: c.to_u32(), c: b.to_u32() } })
+    }
+    out.verts = move own
+    .Some(move out)
+}
+
+
+/// Fills a shape. With `step`, triangles are no larger than that and share their corners, so that it can bend.
+/// `walls`: whether to find the outline of the result as well.
+pub fn filled(shape: Region, within: [Region], without: [Region], step: Option<f64>, walls: bool) -> Filled {
+    if step is .None && !walls && within.is_empty() && without.is_empty() && shape.lines.len() == 1 {
+        if round_one(shape.lines[0]) is .Some(f) { return f }
+    }
+    let levels: Vec<f64> = []
+    if step is .Some(h) {
+        let lo = 1.0e300
+        let hi = -1.0e300
+        for l in shape.lines { for p in l {
+            lo = std.f64.min(lo, p.y)
+            hi = std.f64.max(hi, p.y)
+        } }
+        let y = std.f64.floor(lo / h) * h
+        while y < hi {
+            if y > lo { levels.push(y) }
+            y += h
+        }
+    }
+    let (all, lo, unit) = strips(shape, within, without, levels)
+    let out = Filled {}
+    if step is .None {
+        for s in all {
+            let at = out.verts.len().to_u32()
+            out.verts.push(pt(lo.x + s.l0 * unit, lo.y + s.low * unit))
+            out.verts.push(pt(lo.x + s.r0 * unit, lo.y + s.low * unit))
+            out.verts.push(pt(lo.x + s.r1 * unit, lo.y + s.high * unit))
+            out.verts.push(pt(lo.x + s.l1 * unit, lo.y + s.high * unit))
+            if s.r0 > s.l0 { out.tris.push(Corners { a: at, b: at + 1, c: at + 2 }) }
+            if s.r1 > s.l1 { out.tris.push(Corners { a: at, b: at + 2, c: at + 3 }) }
+        }
+    }
+    if step is .None && !walls { return move out }
+    // Every level has the corners of what is above and below it.
+    let rows: Vec<(f64, f64)> = []
+    for s in all { for p in [(s.low, s.l0), (s.low, s.r0), (s.high, s.l1), (s.high, s.r1)] { rows.push(p) } }
+    if step is .Some(h) {
+        let wide = std.f64.max(std.f64.round(h / unit), 1.0)
+        for s in all { for e in [(s.low, s.l0, s.r0), (s.high, s.l1, s.r1)] {
+            let x = std.f64.ceil(e.1 / wide) * wide
+            while x < e.2 {
+                rows.push((e.0, x))
+                x += wide
+            }
+        } }
+    }
+    rows.sort_by { a, b => if a.0 != b.0 { if a.0 < b.0 { .Less } else { .Greater } } else if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { .Equal } }
+    let spots: Vec<(f64, f64)> = []
+    for r in rows { if spots.len() == 0 || spots[spots.len() - 1] != r { spots.push(r) } }
+    if step is .Some(_) {
+        for r in spots { out.verts.push(pt(lo.x + r.1 * unit, lo.y + r.0 * unit)) }
+        for s in all {
+            let below = row_of(spots, s.low, s.l0, s.r0)
+            let above = row_of(spots, s.high, s.l1, s.r1)
+            let i = below.0
+            let k = above.0
+            // Goes to the right along both, always on the side that is behind.
+            while i + 1 < below.1 || k + 1 < above.1 {
+                let lower = if i + 1 >= below.1 { false } else if k + 1 >= above.1 { true } else { (spots[i + 1].1 - s.l0) * (s.r1 - s.l1) <= (spots[k + 1].1 - s.l1) * (s.r0 - s.l0) }
+                if lower {
+                    out.tris.push(Corners { a: i.to_u32(), b: (i + 1).to_u32(), c: k.to_u32() })
+                    i += 1
+                } else {
+                    out.tris.push(Corners { a: i.to_u32(), b: (k + 1).to_u32(), c: k.to_u32() })
+                    k += 1
+                }
+            }
+        }
+    }
+    if !walls { return move out }
+    for s in all {
+        let place = [pt(lo.x + s.l0 * unit, lo.y + s.low * unit), pt(lo.x + s.l1 * unit, lo.y + s.high * unit), pt(lo.x + s.r0 * unit, lo.y + s.low * unit), pt(lo.x + s.r1 * unit, lo.y + s.high * unit)]
+        out.edges.push((place[1], place[0], outward(s.ends[1], place[1], place[0]), outward(s.ends[0], place[1], place[0])))
+        out.edges.push((place[2], place[3], outward(s.ends[2], place[2], place[3]), outward(s.ends[3], place[2], place[3])))
+    }
+    // Level edges are where a strip has no other one across from it.
+    let level: Vec<(f64, f64, f64, i32)> = []
+    for s in all {
+        level.push((s.low, s.l0, s.r0, 1))
+        level.push((s.high, s.l1, s.r1, -1))
+    }
+    level.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let i: u64 = 0
+    while i < level.len() {
+        let j = i
+        while j < level.len() && level[j].0 == level[i].0 { j += 1 }
+        let xs: Vec<f64> = []
+        for k in i..j {
+            xs.push(level[k].1)
+            xs.push(level[k].2)
+        }
+        xs.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        for k in 1..xs.len() {
+            if xs[k] == xs[k - 1] { continue }
+            let mid = (xs[k] + xs[k - 1]) * 0.5
+            let side: i32 = 0
+            for w in i..j { if level[w].1 < mid && level[w].2 > mid { side += level[w].3 } }
+            if side == 0 { continue }
+            let p = pt(lo.x + xs[k - 1] * unit, lo.y + level[i].0 * unit)
+            let q = pt(lo.x + xs[k] * unit, p.y)
+            let n = pt(0.0, if side > 0 { -1.0 } else { 1.0 })
+            if side > 0 { out.edges.push((p, q, n, n)) } else { out.edges.push((q, p, n, n)) }
+        }
+        i = j
+    }
+    move out
+}
+
+/// The outline may go either way around, but a wall always faces away from what is inside.
+priv fn outward(n: Pt, a: Pt, b: Pt) -> Pt {
+    let d = b.less(a)
+    if n.x * d.y - n.y * d.x < 0.0 { n.by(-1.0) } else { n }
+}
+
+/// The first and the one after the last of the spots at a level between two others.
+priv fn row_of(spots: [(f64, f64)], y: f64, l: f64, r: f64) -> (u64, u64) {
+    let lo: u64 = 0
+    let hi = spots.len()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if spots[m].0 < y || (spots[m].0 == y && spots[m].1 < l) { lo = m + 1 } else { hi = m }
+    }
+    let end = lo
+    while end < spots.len() && spots[end].0 == y && spots[end].1 <= r { end += 1 }
+    (lo, end)
+}
+
+/// Twice the area that some triangles cover.
+pub fn Filled.covers(f: Filled) -> f64 {
+    let sum: f64 = 0.0
+    for t in f.tris { sum += f.verts[t.b.to_u64()].less(f.verts[t.a.to_u64()]).across(f.verts[t.c.to_u64()].less(f.verts[t.a.to_u64()])) }
+    sum * 0.5
+}

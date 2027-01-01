@@ -1,0 +1,17 @@
+{
+  "render": {"width": 960, "height": 540, "samples": 128},
+  "environment": {"color": "#cfd8e3", "top_color": "#7fa3d1", "strength": 0.6},
+  "materials": {
+    "floor": {"color": "#b8b2a7", "roughness": 0.7},
+    "clay": {"color": "#c4512d", "roughness": 0.5},
+    "steel": {"color": "#d9d9de", "metallic": 1, "roughness": 0.2},
+    "glass": {"color": "#ffffff", "transmission": 1, "roughness": 0}
+  },
+  "objects": [
+    {"name": "floor", "shape": "plane", "material": "floor", "scale": 20},
+    {"name": "crate", "shape": "box", "material": "clay", "anchor": "bottom", "position": [-1.1, 0.2, 0], "rotation": [0, 0, 25]},
+    {"name": "ball", "shape": "sphere", "material": "steel", "anchor": "bottom", "position": [0.2, 0.3, 0]},
+    {"name": "marble", "shape": "sphere", "material": "glass", "anchor": "bottom", "position": [0.75, -0.6, 0], "scale": 0.5}
+  ],
+  "lights": [{"type": "sun", "power": 3, "direction": [-0.5, 0.6, -1], "angle": 2}]
+}

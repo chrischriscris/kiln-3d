@@ -1,0 +1,137 @@
+/// Drawing around something in the picture, to say "this here" to the agent. It hears which things are inside, and where.
+namespace kiln
+
+/// Places that are looked at inside a circle, along each side of it.
+const SPOTS: u32 = 48
+
+/// What was circled.
+pub struct Circle {
+    /// The line, as it lies in the scene.
+    ring: Vec<math.Vec3>
+    /// The things inside, the most of it first.
+    names: Vec<str>
+    /// All of it, for the agent.
+    told: str
+}
+
+/// Whether a place is inside a line that goes around.
+pub fn is_inside_line(line: [(f32, f32)], x: f32, y: f32) -> bool {
+    let odd = false
+    let j = std.num.max(line.len(), 1) - 1
+    for i in 0..line.len() {
+        let (a, b) = (line[i], line[j])
+        if (a.1 > y) != (b.1 > y) && x < (b.0 - a.0) * (y - a.1) / (b.1 - a.1) + a.0 { odd = !odd }
+        j = i
+    }
+    odd
+}
+
+/// Gets ready to draw one, or gives up on that. An earlier one goes.
+pub fn Showing.set_circling(mut s: Showing, yes: bool) needs { Window } {
+    if s.pencil.held { s.lay_down() }
+    s.circling = yes
+    s.loop_.clear()
+    s.circle = .None
+    s.recircled = true
+    Window.pencil(if yes { 2 } else { 0 })
+    Window.ink([], 0.0, 0.0, 0.0, 0.0, 0)
+}
+
+/// What hands do while they can draw one. Gives whether it was about that.
+pub fn Showing.draw_circle(mut s: Showing, e: Deed, now: u64) -> bool needs { Gpu, Window } fails { GpuError } {
+    if e.kind == PRESS {
+        s.loop_ = [(e.x, e.y)]
+        s.hide_card()
+    } else if e.kind == DRAG {
+        s.loop_.push((e.x, e.y))
+        s.show_loop()
+    } else if e.kind == RELEASE || e.kind == TAP {
+        let line = s.loop_.clone()
+        // A tap is about what is right there.
+        if e.kind == TAP || line.len() < 5 {
+            let (rx, ry) = (16.0 * s.density / s.width.to_f32(), 16.0 * s.density / s.height.to_f32())
+            line = [(e.x + rx * std.f32.cos(k.to_f32() * 0.2618), e.y + ry * std.f32.sin(k.to_f32() * 0.2618)) for k in 0u64..24]
+        }
+        s.circling = false
+        s.loop_.clear()
+        Window.pencil(0)
+        s.circle = s.circled(line, now)?
+        s.recircled = true
+        s.show_circle(now)
+    } else if e.kind == BACK { s.set_circling(false) } else { return e.kind == GO_TO }
+    true
+}
+
+priv fn Showing.show_loop(s: Showing) needs { Window } {
+    let out: Vec<f32> = []
+    for q in s.loop_ {
+        out.push(q.0)
+        out.push(q.1)
+    }
+    Window.ink(out, 1.0, 1.0, 1.0, 3.0, 0)
+}
+
+/// Draws it where it is now, seen from here.
+pub fn Showing.show_circle(s: Showing, now: u64) needs { Window } {
+    let .Some(c) = s.circle else { return }
+    let p = s.params(s.view(now), s.width, s.height)
+    let out: Vec<f32> = []
+    for q in c.ring {
+        let .Some(at) = place_of(p, q) else {
+            Window.ink([], 0.0, 0.0, 0.0, 0.0, 0)
+            return
+        }
+        out.push(at.0)
+        out.push(at.1)
+    }
+    Window.ink(out, 1.0, 1.0, 1.0, 3.0, 1)
+}
+
+/// Finds out what is inside.
+priv fn Showing.circled(s: Showing, line: [(f32, f32)], now: u64) -> Option<Circle> needs { Gpu } fails { GpuError } {
+    let (x0, y0, x1, y1): (f32, f32, f32, f32) = (1.0, 1.0, 0.0, 0.0)
+    for q in line {
+        x0 = std.f32.min(x0, q.0)
+        y0 = std.f32.min(y0, q.1)
+        x1 = std.f32.max(x1, q.0)
+        y1 = std.f32.max(y1, q.1)
+    }
+    if x1 <= x0 || y1 <= y0 { return .None }
+    let p = s.params(s.view(now), s.width, s.height)
+    let all = look(p.part_of(x0, y0, x1, y1, SPOTS, SPOTS))?
+    let found: Vec<(u64, u64, math.Vec3)> = []
+    let many: u64 = 0
+    for k in 0..all.len() {
+        let x = x0 + (x1 - x0) * ((k % SPOTS.to_u64()).to_f32() + 0.5) / SPOTS.to_f32()
+        let y = y0 + (y1 - y0) * ((k / SPOTS.to_u64()).to_f32() + 0.5) / SPOTS.to_f32()
+        if !is_inside_line(line, x, y) { continue }
+        many += 1
+        if all[k].object == NOTHING { continue }
+        let i = all[k].object.to_u64()
+        let there = false
+        for f in 0..found.len() { if found[f].0 == i {
+            found[f] = (i, found[f].1 + 1, found[f].2.add(all[k].p))
+            there = true
+        } }
+        if !there { found.push((i, 1, all[k].p)) }
+    }
+    if many == 0 { return .None }
+    // The ground is only what it is about when there is nothing else.
+    let front: Vec<(u64, u64, math.Vec3)> = [f for f in found if !s.surrounds(f.0, now) && f.1 * 25 >= many]
+    let main: Vec<(u64, u64, math.Vec3)> = if front.len() > 0 { move front } else { found.clone() }
+    main.sort_by() { a, b => b.1.cmp(a.1) }
+    let v = s.view(now)
+    let middle = if main.len() > 0 { main[0].2.scale(1.0 / main[0].1.to_f32()) } else { v.look_at }
+    // The line lies on a pane through the middle of that, facing whoever drew it.
+    let facing = p.cam_fwd.normalize_or_zero()
+    let ring: Vec<math.Vec3> = []
+    let step = std.num.max(line.len() / 120, 1)
+    for i in 0..line.len() { if i % step == 0 && meets(p, line[i].0, line[i].1, middle, facing) is .Some(m) { ring.push(m) } }
+    let across: f32 = 0.0
+    for a in ring { across = std.f32.max(across, a.sub(middle).length() * 2.0) }
+    let names: Vec<str> = [s.world.things[f.0].name.clone() for f in main if f.0 < s.world.things.len()]
+    let at = "[${number(tidy(middle.x.to_f64(), 3))}, ${number(tidy(middle.y.to_f64(), 3))}, ${number(tidy(middle.z.to_f64(), 3))}]"
+    let shares: Vec<str> = ["${quote(s.world.things[f.0].name)} (${f.1 * 100 / many} %)" for f in main if f.0 < s.world.things.len()]
+    let told = if shares.is_empty() { "They circled an empty place in the picture, seen from ${v.as_shot()}." } else { "They circled a place in the picture. Inside is ${std.text.join(shares, ", ")}. The middle of it on ${quote(names[0])} is at $at, and the circle is about ${length_said(across)} across there. \"Here\" and \"this\" are about that." }
+    .Some(Circle { ring: move ring, names: move names, told })
+}

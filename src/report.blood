@@ -1,0 +1,587 @@
+/// Says in numbers what an image shows, so that an agent can check its work without looking.
+namespace kiln
+
+@derive(std.Json)
+pub struct BoundsReport { min: Vec<f64>, max: Vec<f64> }
+
+@derive(std.Json)
+pub struct ObjectReport {
+    name: str
+    /// visible, cropped, hidden, behind_glass or off_screen
+    status: str
+    /// Share of the image it covers.
+    coverage: f64
+    /// Pixels: left, top, right, bottom.
+    @std.Json(omit_empty: true)
+    screen: Vec<u32>
+    @std.Json(omit_empty: true)
+    hidden_by: Option<str>
+    /// Where an off-screen object is.
+    @std.Json(omit_empty: true)
+    direction: Option<str>
+    /// Left out of reports on several pictures.
+    @std.Json(omit_empty: true)
+    bounds: Option<BoundsReport>
+}
+
+@derive(std.Json)
+pub struct CameraReport {
+    position: Vec<f64>, look_at: Vec<f64>, fov: f64, focus_distance: f64
+    /// Metres from the bottom to the top, if it has no perspective.
+    @std.Json(omit_empty: true)
+    tall: Option<f64>
+}
+
+@derive(std.Json)
+pub struct ImageReport { exposure: f64, mean: f64, clipped: f64, black: f64, background: f64 }
+
+@derive(std.Json)
+pub struct Seconds { load: f64, gpu_start: f64, render: f64, save: f64, total: f64 }
+
+@derive(std.Json)
+pub struct Report {
+    ok: bool
+    image: str
+    width: u32
+    height: u32
+    /// Which part of the whole picture it is.
+    @std.Json(omit_empty: true)
+    crop: Vec<u32>
+    quality: str
+    @std.Json(omit_empty: true)
+    time: Option<f64>
+    samples: u32
+    noise: f64
+    @std.Json(omit_empty: true)
+    warnings: Vec<str>
+    camera: CameraReport
+    levels: ImageReport
+    objects: Vec<ObjectReport>
+    /// The titles of a film that are there at this moment.
+    @std.Json(omit_empty: true)
+    titles: Vec<TitleSeen> = []
+    triangles: u64
+    rays_per_second: u64
+    seconds: Seconds
+}
+
+/// One of several pictures.
+@derive(std.Json)
+pub struct ShotReport {
+    name: str
+    @std.Json(omit_empty: true)
+    time: Option<f64>
+    @std.Json(omit_empty: true)
+    image: Option<str>
+    /// Where it is on the sheet: left, top, width, height. `screen` counts from its corner.
+    @std.Json(omit_empty: true)
+    cell: Vec<u32>
+    camera: CameraReport
+    @std.Json(omit_empty: true)
+    crop: Vec<u32>
+    objects: Vec<ObjectReport>
+}
+
+@derive(std.Json)
+pub struct ShotsReport {
+    ok: bool
+    @std.Json(omit_empty: true)
+    image: Option<str>
+    width: u32
+    height: u32
+    quality: str
+    @std.Json(omit_empty: true)
+    warnings: Vec<str>
+    shots: Vec<ShotReport>
+    seconds: f64
+}
+
+/// Something that starts or stops being visible.
+@derive(std.Json)
+pub struct Event {
+    time: f64
+    object: str
+    status: str
+    @std.Json(omit_empty: true)
+    hidden_by: Option<str>
+    @std.Json(omit_empty: true)
+    direction: Option<str>
+}
+
+@derive(std.Json)
+pub struct MovieReport {
+    ok: bool
+    video: str
+    width: u32
+    height: u32
+    fps: f64
+    frames: u64
+    duration: f64
+    quality: str
+    samples: u32
+    /// `metalfx` if frames used what earlier ones found, `oidn` or `own` if each was smoothed by itself, or `none`.
+    denoiser: str
+    /// Of a film that is cut from several scenes.
+    @std.Json(omit_empty: true)
+    shots: Vec<CutReport> = []
+    /// What lies over it.
+    @std.Json(omit_empty: true)
+    titles: Vec<TitleReport> = []
+    /// What it sounds like, as `kiln listen` has it.
+    @std.Json(omit_empty: true)
+    sound: Vec<str> = []
+    @std.Json(omit_empty: true)
+    warnings: Vec<str>
+    /// How each object starts, then every change.
+    events: Vec<Event>
+    /// How much of it looks as it did last time, and was kept from then, in seconds.
+    @std.Json(omit_empty: true)
+    kept: Option<f64> = .None
+    seconds_per_frame: f64
+    seconds: f64
+}
+
+/// Enough digits to be useful, few enough to be cheap to read.
+pub fn short(x: f32) -> f64 { std.f64.round(x.to_f64() * 10000.0) / 10000.0 }
+/// Three digits that mean something, for numbers that may be tiny.
+pub fn precise(x: f64) -> f64 {
+    if x == 0.0 { return 0.0 }
+    let k = std.f64.pow(10.0, 2.0 - std.f64.floor(std.f64.log10(x.abs())))
+    if k > 1.0 { std.f64.round(x * k) / k } else { std.f64.round(x) }
+}
+pub fn point(v: math.Vec3) -> Vec<f64> { [short(v.x), short(v.y), short(v.z)] }
+pub fn bounds_report(b: Box3) -> BoundsReport { BoundsReport { min: point(b.min), max: point(b.max) } }
+
+/// Mean brightness, and the shares of pixels that are pure white and pure black.
+pub fn levels(px: [u8]) -> (f64, f64, f64) {
+    let sum: u64 = 0
+    let white: u64 = 0
+    let black: u64 = 0
+    let n: u64 = 0
+    for i in 0..px.len() / 4 {
+        // What isn't there is neither bright nor dark.
+        if px[i * 4 + 3] == 0 { continue }
+        n += 1
+        let r = px[i * 4].to_u64()
+        let g = px[i * 4 + 1].to_u64()
+        let b = px[i * 4 + 2].to_u64()
+        sum += r * 54 + g * 183 + b * 19
+        if r + g + b >= 762 { white += 1 }
+        if r + g + b <= 6 { black += 1 }
+    }
+    let k = 1.0 / std.num.max(n, 1).to_f64()
+    (sum.to_f64() * k / 65280.0, white.to_f64() * k, black.to_f64() * k)
+}
+
+@derive(Copy)
+priv struct Seen { pixels: u64 = 0, back: u64 = 0, x0: u32 = 0xffff_ffff, y0: u32 = 0xffff_ffff, x1: u32 = 0, y1: u32 = 0 }
+
+priv fn percent(x: f64) -> str { "${std.f64.round(x * 1000.0) / 10.0}%" }
+
+/// Which way to turn to see a box that isn't in view, or none if part of it should be.
+/// Only asked about things that cover no pixels, so a corner of the box in view doesn't count.
+priv fn direction(p: Params, b: Box3) -> Option<str> {
+    let left = true
+    let right = true
+    let above = true
+    let below = true
+    let behind = true
+    for i in 0u64..8 {
+        let d = b.corner(i).sub(p.cam_pos)
+        let z = d.dot(p.cam_fwd)
+        let x = d.dot(p.cam_right) / p.cam_right.dot(p.cam_right)
+        let y = d.dot(p.cam_up) / p.cam_up.dot(p.cam_up)
+        if z > 0.0 { behind = false }
+        if p.flat != 0 { z = 1.0 }
+        if x >= -z { left = false }
+        if x <= z { right = false }
+        if y <= z { above = false }
+        if y >= -z { below = false }
+    }
+    if behind { .Some("behind the camera") } else if left { .Some("left") } else if right { .Some("right") } else if above { .Some("above") } else if below { .Some("below") } else { beside(p, b.center()) }
+}
+
+/// Which side of the picture a point is past, or none if it is in it.
+priv fn beside(p: Params, at: math.Vec3) -> Option<str> {
+    let .Some(q) = project(p, at) else { return .Some("behind the camera") }
+    if q.0 < 0.0 { .Some("left") } else if q.0 >= p.width.to_f32() { .Some("right") } else if q.1 < 0.0 { .Some("above") } else if q.1 >= p.height.to_f32() { .Some("below") } else { .None }
+}
+
+/// The object seen most often where `b` ought to be.
+priv fn blocker(first: [First], p: Params, b: Box3, count: u64) -> Option<u64> {
+    let x0: f32 = p.width.to_f32() - 1.0
+    let y0: f32 = p.height.to_f32() - 1.0
+    let x1: f32 = 0.0
+    let y1: f32 = 0.0
+    for i in 0u64..8 {
+        let .Some(at) = project(p, b.corner(i)) else { continue }
+        x0 = std.f32.min(x0, at.0)
+        y0 = std.f32.min(y0, at.1)
+        x1 = std.f32.max(x1, at.0)
+        y1 = std.f32.max(y1, at.1)
+    }
+    let tally: Vec<u64> = Vec.filled(count, 0)
+    let left = std.f32.max(x0, 0.0).to_u64()
+    let right = std.f32.clamp(x1, 0.0, p.width.to_f32() - 1.0).to_u64()
+    for y in std.f32.max(y0, 0.0).to_u64()..std.f32.clamp(y1, 0.0, p.height.to_f32() - 1.0).to_u64() + 1 {
+        for x in left..right + 1 {
+            let o = first[y * p.width.to_u64() + x].object
+            if o != NOTHING { tally[o.to_u64()] += 1 }
+        }
+    }
+    let best: Option<u64> = .None
+    let most: u64 = 0
+    for i in 0..count {
+        if tally[i] > most {
+            most = tally[i]
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+/// Per-object visibility, and how much of the image is background.
+pub fn objects_report(w: World, s: Scene, p: Params, first: [First], mut warnings: Vec<str>) -> (Vec<ObjectReport>, f64) needs { std.tasks.Tasks } {
+    let seen: Vec<Seen> = Vec.filled(w.things.len(), Seen {})
+    let empty: u64 = 0
+    let wide = std.num.max(p.width.to_u64(), 1)
+    let rows = first.len() / wide
+    let bands: Vec<u64> = [b for b in 0..(rows + 63) / 64]
+    let counted = std.tasks.par_map(bands) { b =>
+        let seen: Vec<Seen> = Vec.filled(w.things.len(), Seen {})
+        let empty: u64 = 0
+        for y in b * 64..std.num.min(b * 64 + 64, rows) { for x in 0..wide {
+            let object = first[y * wide + x].object
+            if object == NOTHING {
+                empty += 1
+                continue
+            }
+            let k = object.to_u64()
+            let (q, at, row) = (seen[k], x.to_u32(), y.to_u32())
+            seen[k] = Seen {
+                pixels: q.pixels + 1, back: q.back + (first[y * wide + x].back & 1).to_u64()
+                x0: std.num.min(q.x0, at), y0: std.num.min(q.y0, row), x1: std.num.max(q.x1, at), y1: std.num.max(q.y1, row)
+            }
+        } }
+        (move seen, empty)
+    }
+    for c in counted {
+        empty += c.1
+        for k in 0..seen.len() {
+            let (a, b) = (seen[k], c.0[k])
+            seen[k] = Seen { pixels: a.pixels + b.pixels, back: a.back + b.back, x0: std.num.min(a.x0, b.x0), y0: std.num.min(a.y0, b.y0), x1: std.num.max(a.x1, b.x1), y1: std.num.max(a.y1, b.y1) }
+        }
+    }
+    let total = first.len().to_f64()
+    let out: Vec<ObjectReport> = []
+    for i in 0..w.things.len() {
+        let t = w.things[i]
+        let q = seen[i]
+        let status = "visible"
+        let hidden_by: Option<str> = .None
+        let away: Option<str> = .None
+        if t.bounds.min.x > t.bounds.max.x {
+            // A drawing that has nothing in it, or not yet.
+            status = "empty"
+        } else if q.pixels == 0 {
+            away = direction(p, t.bounds)
+            if away is .Some(d) {
+                status = "off_screen"
+                warnings.push("${quote(t.name)} is off screen (${d})")
+            } else {
+                status = "hidden"
+                if blocker(first, p, t.bounds, w.things.len()) is .Some(b) {
+                    let by = w.things[b].name.clone()
+                    if s.is_glass(b) { status = "behind_glass" } else {
+                        warnings.push("${quote(t.name)} is hidden behind ${quote(by)}")
+                    }
+                    hidden_by = .Some(by)
+                } else { warnings.push("${quote(t.name)} is too small to see") }
+            }
+        } else if !t.is_plane && (q.x0 == 0 || q.y0 == 0 || q.x1 + 1 == p.width || q.y1 + 1 == p.height) {
+            status = "cropped"
+        }
+        if q.back * 2 > first.len() && !s.is_glass(i) && !t.is_plane {
+            warnings.push("the camera seems to be inside ${quote(t.name)}")
+        }
+        out.push(ObjectReport {
+            name: t.name.clone(), status, coverage: short((q.pixels.to_f64() / total).to_f32())
+            screen: if q.pixels > 0 { [q.x0, q.y0, q.x1, q.y1] } else { [] }
+            hidden_by, direction: away, bounds: .Some(bounds_report(t.bounds))
+        })
+    }
+    (move out, empty.to_f64() / total)
+}
+
+/// Mistakes that are visible in the scene itself, whatever the camera sees.
+pub fn placement_warnings(w: World, s: Scene, mut warnings: Vec<str>) {
+    if w.light_total <= 0.0 && s.sky is .None && luminance(s.env_top.add(s.env_bottom)) <= 0.0 {
+        let sun = false
+        for l in s.lights { if l is .Sun { irradiance, .. } && luminance(irradiance) > 0.0 { sun = true } }
+        if !sun { warnings.push("nothing lights this scene: add to `lights`, or raise `environment.strength`") }
+    }
+    for k in sinking(w) {
+        warnings.push("${quote(w.things[k.object].name)} sinks ${short(k.depth)} m into ${quote(w.things[k.floor].name)}; \"anchor\": \"bottom\" stands it on top")
+    }
+}
+
+/// Hands and feet that stay away from what they reach for.
+pub fn reach_warnings(w: World, mut warnings: Vec<str>) {
+    for t in w.things { for m in t.misses { warnings.push("${m.bone} of ${quote(t.name)} stays ${number(short(m.by))} m away from what it reaches for: $TOO_FAR") } }
+}
+
+const TOO_FAR: str = "the limb is too short, so bring them nearer, or let more bones reach with `joints`"
+
+/// What went wrong while building a model out of parts.
+pub fn Model.built_warnings(m: Model, name: str, mut warnings: Vec<str>) {
+    if m.drawn is .Some(d) {
+        for n in d.notes { warnings.push("${quote(name)}: $n") }
+        for c in m.clips { for n in c.notes { warnings.push("${quote(name)}: $n") } }
+    }
+    let .Some(b) = m.built else { return }
+    for n in b.notes { warnings.push("${quote(name)}: $n") }
+    for c in m.clips { for n in c.notes { warnings.push("${quote(name)}: $n") } }
+    if b.loose.len() < 2 { return }
+    let others: Vec<str> = []
+    for i in 1..std.num.min(b.loose.len(), 5) { others.push(std.text.join(b.loose[i], " with ")) }
+    if b.loose.len() > 5 { others.push("${b.loose.len() - 5} more") }
+    warnings.push("${quote(name)} is ${b.loose.len()} pieces that don't touch. Apart from the largest: ${std.text.join(others, "; ")}")
+}
+
+pub fn Stage.model_warnings(st: Stage, s: Scene, mut warnings: Vec<str>) {
+    let seen: Vec<u64> = []
+    for o in s.objects {
+        let .File(f) = o.shape else { continue }
+        let .Some(k) = s.files[f].model else { continue }
+        let known = false
+        for x in seen { if x == k { known = true } }
+        if known { continue }
+        seen.push(k)
+        st.library.models[k].built_warnings(s.files[f].name, mut warnings)
+    }
+}
+
+/// An object partly below a level plane, or inside a table top.
+@derive(Copy, std.Json)
+pub struct Sink { object: u64, floor: u64, depth: f32 }
+
+/// Whether a box stands level.
+priv fn Thing.is_level(f: Thing) -> bool {
+    if !f.is_box || f.marks.len() != 8 { return false }
+    let m = f.marks
+    for c in m { if std.f32.min((c.z - f.bounds.min.z).abs(), (c.z - f.bounds.max.z).abs()) > 0.001 { return false } }
+    m[1].sub(m[0]).z.abs() <= 0.001 && m[2].sub(m[0]).z.abs() <= 0.001
+}
+
+/// Whether all of another thing is above or below the top of a level box.
+priv fn Thing.carries(f: Thing, b: Box3) -> bool {
+    let m = f.marks
+    let (o, u, v) = (m[0], m[1].sub(m[0]), m[2].sub(m[0]))
+    for x in [b.min.x, b.max.x] { for y in [b.min.y, b.max.y] {
+        let d = v3(x, y, o.z).sub(o)
+        let (p, q) = (d.dot(u) / std.f32.max(u.dot(u), 1.0e-12), d.dot(v) / std.f32.max(v.dot(v), 1.0e-12))
+        if p < 0.0 || p > 1.0 || q < 0.0 || q > 1.0 { return false }
+    } }
+    true
+}
+
+pub fn sinking(w: World) -> Vec<Sink> {
+    let out: Vec<Sink> = []
+    // From left to right, so that each only meets those around it. There can be thousands.
+    let row: Vec<(f32, u64)> = [(w.things[j].bounds.min.x, j) for j in 0..w.things.len() if !w.things[j].is_plane]
+    row.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) } }
+    let widest: f32 = 0.0
+    for r in row { widest = std.f32.max(widest, w.things[r.1].bounds.max.x - r.0) }
+    for i in 0..w.things.len() {
+        let f = w.things[i]
+        let table = f.is_box && !empty_box(f.bounds)
+        if table && !f.is_level() || !table && (!f.is_plane || f.bounds.max.z - f.bounds.min.z > 0.001) { continue }
+        let z = f.bounds.max.z
+        let (lo, hi) = (0u64, row.len())
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if row[mid].0 < f.bounds.min.x - widest { lo = mid + 1 } else { hi = mid }
+        }
+        let near: Vec<u64> = []
+        while lo < row.len() && row[lo].0 < f.bounds.max.x {
+            let b = w.things[row[lo].1].bounds
+            if b.min.y < f.bounds.max.y && b.max.y > f.bounds.min.y && b.min.z < z && b.max.z > z { near.push(row[lo].1) }
+            lo += 1
+        }
+        near.sort()
+        for j in near {
+            let t = w.things[j]
+            if i == j { continue }
+            let b = t.bounds
+            if table && (empty_box(b) || b.min.z < f.bounds.min.z - (b.max.z - b.min.z) * 0.5 || (z - b.min.z) * 2.0 > b.max.z - b.min.z || !f.carries(b)) { continue }
+            let over = b.min.x < f.bounds.max.x && b.max.x > f.bounds.min.x && b.min.y < f.bounds.max.y && b.max.y > f.bounds.min.y
+            let deep = z - b.min.z
+            // Feet dip a little in any walk.
+            let slack: f32 = if t.bends { 0.04 } else { 0.01 }
+            if over && deep > 0.001 && b.max.z > z && deep > (b.max.z - b.min.z) * slack { out.push(Sink { object: j, floor: i, depth: deep }) }
+        }
+    }
+    move out
+}
+
+/// Follows an animation frame by frame.
+pub struct Watch {
+    events: Vec<Event> = []
+    /// Each object's status in the frame before.
+    last: Vec<str> = []
+    sinks: Vec<(Sink, f64, f64)> = []
+    /// The object, the bone and how far, then from when to when.
+    misses: Vec<(u64, str, f32, f64, f64)> = []
+}
+
+/// What a frame has to say. That is all there is to know about it once its picture is gone.
+@derive(std.Json)
+pub struct Told {
+    /// Which one it is of its stretch.
+    frame: u64 = 0
+    seen: Vec<Turned> = []
+    sinks: Vec<Sink> = []
+    misses: Vec<Missed> = []
+}
+/// An object that isn't seen as it was before.
+@derive(std.Json)
+pub struct Turned { which: u64, plane: bool, name: str, status: str, hidden_by: Option<str>, direction: Option<str> }
+@derive(std.Json)
+pub struct Missed { which: u64, bone: str, by: f32 }
+
+/// Notes what a frame shows. With `all` it gives every object and not only those that are news.
+pub fn Watch.see(mut k: Watch, w: World, time: f64, objects: [ObjectReport], all: bool) -> Told {
+    let t = Told { sinks: sinking(w) }
+    for i in 0..objects.len() {
+        let o = objects[i]
+        if all || i >= k.last.len() || k.last[i] != o.status { t.seen.push(Turned { which: i, plane: w.things[i].is_plane, name: o.name.clone(), status: o.status.clone(), hidden_by: o.hidden_by.clone(), direction: o.direction.clone() }) }
+    }
+    for i in 0..w.things.len() { for m in w.things[i].misses { t.misses.push(Missed { which: i, bone: m.bone.clone(), by: m.by }) } }
+    k.hear(t, time)
+    move t
+}
+
+/// The same for a frame that someone has seen before.
+pub fn Watch.hear(mut k: Watch, t: Told, time: f64) {
+    for o in t.seen {
+        while k.last.len() <= o.which { k.last.push("") }
+        if k.last[o.which] != o.status && !o.plane && k.events.len() < 200 {
+            k.events.push(Event { time: short(time.to_f32()), object: o.name.clone(), status: o.status.clone(), hidden_by: o.hidden_by.clone(), direction: o.direction.clone() })
+        }
+        k.last[o.which] = o.status.clone()
+    }
+    for s in t.sinks {
+        let known = false
+        for i in 0..k.sinks.len() {
+            let (old, from_, _) = k.sinks[i]
+            if old.object == s.object && old.floor == s.floor {
+                known = true
+                k.sinks[i] = (if s.depth > old.depth { s } else { old }, from_, time)
+            }
+        }
+        if !known { k.sinks.push((s, time, time)) }
+    }
+    for m in t.misses {
+        let known = false
+        for q in 0..k.misses.len() {
+            let (object, bone, by, from_, _) = k.misses[q].clone()
+            if object == m.which && bone == m.bone {
+                known = true
+                k.misses[q] = (object, bone, most(by, m.by), from_, time)
+            }
+        }
+        if !known { k.misses.push((m.which, m.bone.clone(), m.by, time, time)) }
+    }
+}
+
+/// Whether there is anything to warn of.
+pub fn Watch.is_calm(k: Watch) -> bool { k.sinks.is_empty() && k.misses.is_empty() }
+
+pub fn Watch.warnings(k: Watch, w: World, mut warnings: Vec<str>) {
+    for i in 0..k.sinks.len() {
+        let (s, from_, to) = k.sinks[i]
+        warnings.push("${quote(w.things[s.object].name)} sinks up to ${short(s.depth)} m into ${quote(w.things[s.floor].name)} between ${number(short(from_.to_f32()))}s and ${number(short(to.to_f32()))}s")
+    }
+    for i in 0..k.misses.len() {
+        let (object, bone, by, from_, to) = k.misses[i].clone()
+        warnings.push("$bone of ${quote(w.things[object].name)} stays up to ${number(short(by))} m away from what it reaches for, between ${number(short(from_.to_f32()))}s and ${number(short(to.to_f32()))}s: $TOO_FAR")
+    }
+}
+
+/// One time that two things hit each other.
+@derive(std.Json)
+pub struct HitReport { time: f64, speed: f64, at: Vec<f64> }
+@derive(std.Json)
+pub struct MeetReport {
+    objects: Vec<str>
+    /// The first ones, and the hardest.
+    hits: Vec<HitReport>
+    @std.Json(omit_empty: true)
+    more: Option<u64>
+}
+@derive(std.Json)
+pub struct RestReport {
+    object: str
+    /// When it lies still, all of its copies. Left out if something of it still moves at the end.
+    @std.Json(omit_empty: true)
+    rests: Option<f64>
+    /// How many fell out of the scene.
+    @std.Json(omit_empty: true)
+    lost: Option<u64>
+    /// Where it is at the end.
+    bounds: BoundsReport
+}
+@derive(std.Json)
+pub struct PhysicsReport { hits: Vec<MeetReport>, ends: Vec<RestReport> }
+
+/// More than this many pairs, or hits of one, nobody reads.
+const MOST_PAIRS: u64 = 24
+const MOST_HITS: u64 = 4
+
+/// What hit what, and where everything is at the end. `w` is the world at that time.
+pub fn Fall.told(f: Fall, w: World) -> PhysicsReport {
+    let out = PhysicsReport { hits: [], ends: [] }
+    let pairs: Vec<(u64, u64)> = []
+    let all: Vec<Vec<HitReport>> = []
+    for b in f.bumps {
+        let at = pairs.len()
+        for i in 0..pairs.len() { if pairs[i] == (b.a, b.b) || pairs[i] == (b.b, b.a) { at = i } }
+        if at == pairs.len() {
+            if at == MOST_PAIRS { continue }
+            pairs.push((b.a, b.b))
+            all.push([])
+        }
+        let now = HitReport { time: short(b.time.to_f32()), speed: precise(b.speed.to_f64()), at: point(b.at) }
+        let last = all[at].len()
+        // Corners that come down one after the other are one hit.
+        if last > 0 && now.time - all[at][last - 1].time < 0.1 { if now.speed > all[at][last - 1].speed { all[at][last - 1] = move now } } else { all[at].push(move now) }
+    }
+    for i in 0..pairs.len() {
+        // Whatever fell comes first, then what it fell on.
+        let falls = false
+        for r in f.rests { if r.object == pairs[i].0 { falls = true } }
+        if !falls { pairs[i] = (pairs[i].1, pairs[i].0) }
+        let many = all[i].len()
+        let hard: u64 = 0
+        for k in 0..many { if all[i][k].speed > all[i][hard].speed { hard = k } }
+        let kept: Vec<HitReport> = []
+        for k in 0..many { if k < MOST_HITS || k == hard { kept.push(HitReport { time: all[i][k].time, speed: all[i][k].speed, at: all[i][k].at.clone() }) } }
+        let more = many - kept.len()
+        out.hits.push(MeetReport { objects: [w.things[pairs[i].0].name.clone(), w.things[pairs[i].1].name.clone()], hits: move kept, more: if more > 0 { .Some(more) } else { .None } })
+    }
+    for r in f.rests { out.ends.push(RestReport { object: w.things[r.object].name.clone(), rests: if r.time is .Some(t) { .Some(short(t.to_f32())) } else { .None }, lost: if r.lost > 0 { .Some(r.lost) } else { .None }, bounds: bounds_report(w.things[r.object].bounds) }) }
+    move out
+}
+
+/// What went wrong with physics.
+pub fn Script.fall_warnings(s: Script, mut warnings: Vec<str>) {
+    if s.fall is .Some(f) { for n in f.notes { warnings.push(n.clone()) } }
+}
+
+/// Only for pictures with real light: a drawing on white paper is meant to be white.
+pub fn level_warnings(l: ImageReport, s: Scene, mut warnings: Vec<str>) {
+    if l.background > 0.9999 { warnings.push("the image shows only background") }
+    if s.look.is_drawn() { return }
+    if l.clipped > 0.1 { warnings.push("${percent(l.clipped)} of the image is pure white: lower the light, or set `render.exposure` to \"auto\"") }
+    if l.mean < 0.05 { warnings.push("the image is very dark: add light, or set `render.exposure` to \"auto\"") }
+}

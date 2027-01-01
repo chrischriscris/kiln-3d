@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Kiln
+Comment=3D scenes, pictures and films
+Exec=kiln app %f
+Icon=org.kiln.Kiln
+Terminal=false
+Categories=Graphics;3DGraphics;
+Keywords=3D;Render;Animation;Model;
+StartupWMClass=org.kiln.Kiln

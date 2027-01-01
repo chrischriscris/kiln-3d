@@ -1,0 +1,58 @@
+/// Choosing what an agent thinks with, from what its program tells.
+namespace kiln
+
+const CLAUDE_TELLS: str = r##"{"type":"system","subtype":"hello"}
+{"type":"control_response","response":{"subtype":"success","request_id":"2","response":{"applied":{"model":"claude-b-5","effort":"medium"}}}}
+{"type":"control_response","response":{"subtype":"success","request_id":"1","response":{"models":[{"value":"default","resolvedModel":"claude-a-5","displayName":"Default"},{"value":"a","resolvedModel":"claude-a-5","displayName":"A 5","description":"Hard things","supportedEffortLevels":["low","medium","high","xhigh","max"]},{"value":"claude-b-5","resolvedModel":"claude-b-5","displayName":"B 5","supportedEffortLevels":["low","medium","high"]},{"value":"claude-a-4","resolvedModel":"claude-a-4","displayName":"A 4","overflow":true}]}}}"##
+const CODEX_TELLS: str = r##"{"models":[{"slug":"x","visibility":"hide"},{"slug":"g-6","display_name":"G-6","description":"Best","visibility":"list","default_reasoning_level":"low","supported_reasoning_levels":[{"effort":"low"},{"effort":"max"},{"effort":"ultra"},{"effort":"persistent"}]},{"slug":"g-5","display_name":"G-5","description":"Legacy model","visibility":"list","default_reasoning_level":"medium","supported_reasoning_levels":[{"effort":"medium"}]}]}"##
+
+priv fn both_of(c: Chosen) -> (str, str) { (c.model.clone(), c.effort.clone()) }
+
+test "models: what the agents' programs tell is understood" {
+    let r = Roster { models: [claude_models(CLAUDE_TELLS), codex_models(CODEX_TELLS)] }
+    assert [m.name.clone() for m in r.models[0]] == ["A 5", "B 5", "A 4"] && [m.older for m in r.models[0]] == [false, false, true]
+    assert [m.first for m in r.models[0]] == [false, true, false] && r.models[0][1].usual == "medium" && r.models[0][0].usual == ""
+    // Only what makes it think more or less, and no models that aren't offered.
+    assert [m.id.clone() for m in r.models[1]] == ["g-6", "g-5"] && r.models[1][0].efforts == ["low", "max"] && r.models[1][0].first && r.models[1][1].older
+    assert claude_models("oh no").is_empty() && codex_models("oh no").is_empty() && codex_models("[]").is_empty()
+}
+
+test "models: what is shown is what the agent gets" {
+    let r = Roster { models: [claude_models(CLAUDE_TELLS), codex_models(CODEX_TELLS)] }
+    assert both_of(r.told(0, Chosen {})) == ("claude-b-5", "medium") && both_of(r.told(1, Chosen {})) == ("g-6", "low")
+    assert r.shown(0, Chosen {}).contains("\"title\": \"B 5, Medium\"")
+    // Another model goes on thinking as hard, as long as it can.
+    assert both_of(r.told(0, Chosen { model: "a" })) == ("a", "medium") && both_of(r.told(0, Chosen { model: "a", effort: "xhigh" })) == ("a", "xhigh")
+    assert both_of(r.told(0, Chosen { effort: "xhigh" })) == ("claude-b-5", "medium") && r.shown(0, Chosen { model: "a", effort: "xhigh" }).contains("\"title\": \"A 5, Extra High\"")
+    assert both_of(r.told(0, Chosen { model: "claude-a-4", effort: "high" })) == ("claude-a-4", "") && r.shown(0, Chosen { model: "claude-a-4" }).contains("\"title\": \"A 4\"")
+    // One that is gone makes room for what the agent takes by itself.
+    assert both_of(r.told(0, Chosen { model: "gone", effort: "low" })) == ("claude-b-5", "low")
+    // Without a list, nothing is made up.
+    assert both_of(Roster {}.told(0, Chosen {})) == ("", "") && Roster {}.shown(1, Chosen {}).contains("\"title\": \"\"")
+}
+
+test "models: the choice reaches the agent's program, and only if there is one" {
+    let think = Chosen { model: "m1", effort: "high" }
+    let (claude, codex) = (std.text.join(command_of(0, "/k", "/s", "/b", "", [], think), " "), std.text.join(command_of(1, "/k", "/s", "/b", "s1", [], think), " "))
+    assert claude.contains("--model m1 --effort high") && codex.contains("--model=m1 -c model_reasoning_effort=\"high\" s1 -")
+    for who in 0u64..2 { assert !std.text.join(command_of(who, "/k", "/s", "/b", "", [], Chosen {}), " ").contains("effort") }
+}
+
+test "models: a choice is there the next time" {
+    provide { std.sys.Host } {
+        let folder = "/tmp/kiln-models-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(folder)?
+        defer std.sys.Fs.remove_tree(folder)?
+        let d = Home { scenes: folder.clone(), memory: folder.clone(), examples: "", path: "$folder/s.json" }
+        d.find_models()
+        assert d.roster_is_old() && both_of(d.choices[0]) == ("", "")
+        d.choose(MODEL, "a")
+        d.talk.who = 1
+        d.choose(EFFORT, "max")
+        std.sys.Fs.write("$folder/Models.json", std.bytes.of_str(std.json.encode(Roster { models: [claude_models(CLAUDE_TELLS), codex_models(CODEX_TELLS)] })))?
+        assert d.read_roster() && !d.read_roster() && !d.roster_is_old()
+        let e = Home { scenes: folder.clone(), memory: folder.clone(), examples: "", path: "$folder/s.json" }
+        e.find_models()
+        assert both_of(e.roster.told(0, e.choices[0])) == ("a", "medium") && both_of(e.roster.told(1, e.choices[1])) == ("g-6", "max")
+    }
+}

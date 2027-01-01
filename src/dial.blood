@@ -1,0 +1,231 @@
+/// The sun in hand: a sundial over the picture, with the way of the sun on it. It shows every direction, also those behind
+/// the camera. What time it is and what the light is called is in `sun.blood`.
+namespace kiln
+
+/// What is wanted from the sun, by `held` of a `SUN`: to come or go, to be at one of `SUN_HEIGHTS`, haze, a softer or
+/// harder light, and a sky for a scene that has no sun.
+const SHOW_SUN: u32 = 0
+const SUN_AT: u32 = 1
+const SUN_HAZE: u32 = 2
+const SUN_SOFT: u32 = 3
+const PUT_SKY: u32 = 4
+
+/// How near one has to be to the sun, and to its way for it to stay on that, in points.
+const NEAR_SUN: f32 = 24.0
+const ON_WAY: f32 = 30.0
+/// The dial's middle in the picture, and its size in picture heights.
+const DIAL_X: f32 = 0.5
+const DIAL_Y: f32 = 0.47
+const DIAL_SIZE: f32 = 0.31
+/// The sun of a sky goes down to here, one of its own only to the horizon.
+const LOWEST: f64 = -18.0
+
+pub struct Dial {
+    day: Day
+    light: Option<u64> = .None
+    /// Whether anything was found to show, and what the window knows.
+    sun: Option<Sunshine> = .None
+    stale: bool = true
+    told: str = ""
+}
+
+/// Where the sun is in what is shown, whoever put it there.
+priv fn Showing.sun_shown(s: Showing) -> Option<(f64, f64)> {
+    for i in 0..s.scene.lights.len() { if s.scene.lights[i] is .Sun { direction, .. } { return .Some(sun_place(direction.scale(-1.0))) } }
+    .None
+}
+
+/// The middle of the dial, and how far the sun is from it. It hangs in front of the camera, wherever that is.
+priv fn dial_in(p: Params) -> (math.Vec3, f32) {
+    // Without perspective its size is in metres, so it has to be that much further away.
+    let k = if p.flat != 0 { p.cam_up.length() * 2.0 } else { 1.0 }
+    (eye_at(p, DIAL_X, DIAL_Y).add(way_to(p, DIAL_X, DIAL_Y).scale(k)), std.f32.min(std.f32.min(p.cam_up.length() * DIAL_SIZE * 2.0, p.cam_right.length() * 0.8), 0.5 * k))
+}
+
+/// Draws the dial, and says what time it is.
+pub fn Showing.draw_dial(mut s: Showing, now: u64) needs { Window } {
+    let .Some(d) = s.dial.take() else { return }
+    let d = move d
+    if d.stale {
+        d.stale = false
+        d.sun = sun_of(s.as_shown())
+        d.light = if d.sun is .Some(x) { x.light } else { .None }
+    }
+    let there = s.sun_shown()
+    let hidden = s.playing is .Some(_) || s.six is .Some(_)
+    if d.sun is .Some(x) && there is .Some(at) {
+        let was = d.day.at(d.day.past)
+        // The file has one place behind the point, and the day should stay the same day.
+        if (was.0 - at.0).abs() > 0.2 || (wrapped_turn(was.1 - at.1) * std.f64.cos(at.0 * std.f64.PI / 180.0)).abs() > 0.4 { d.day = day_with(at.0, at.1, d.day.past >= 0.0) }
+        let late = d.day.past >= 0.0
+        let name = light_called(at.0, late)
+        let names: Vec<str> = [light_called(h, late) for h in SUN_HEIGHTS]
+        let json = "{\"minutes\": ${d.day.minutes()}, \"up\": ${number(tidy(at.0, 1))}, \"name\": ${quote(name)}, \"names\": [${std.text.join([quote(n) for n in names], ", ")}], \"haze\": ${if x.light is .None { number(tidy(at_haze(x.haze), 3)) } else { "null" }}, \"soft\": ${number(tidy(at_softness(x.size), 3))}}"
+        let p = s.params(s.view(now), s.width, s.height)
+        let (middle, far) = dial_in(p)
+        let out: Vec<f32> = []
+        if !hidden {
+            for v in [sunward(at.0, at.1).scale(far), math.Vec3.ZERO] { put_place(p, middle.add(v), mut out) }
+            for i in 0u64..73 { put_place(p, middle.add(sunward(0.0, i.to_f64() * 5.0).scale(far)), mut out) }
+            for i in 0u64..37 {
+                let q = d.day.at(i.to_f64() * 5.0 - 90.0)
+                put_place(p, middle.add(sunward(q.0, q.1).scale(far)), mut out)
+            }
+        }
+        Window.sun(std.bytes.of_str(if json == d.told { "" } else { json }), out)
+        d.told = json
+    } else {
+        let photo = !child(child(s.plain, "environment"), "image").is_null()
+        let json = if photo { "{\"none\": \"The light comes from a photo\", \"offer\": \"Use a Sky Instead\"}" } else { "{\"none\": \"No sun in this scene\", \"offer\": \"Add a Sky\"}" }
+        if json != d.told { Window.sun(std.bytes.of_str(json), []) }
+        d.told = json
+    }
+    s.dial = .Some(move d)
+}
+
+priv fn put_place(p: Params, at: math.Vec3, mut out: Vec<f32>) {
+    let q = place_of(p, at) ?? (-9.0, -9.0)
+    out.push(q.0)
+    out.push(q.1)
+}
+
+pub fn Showing.close_dial(mut s: Showing) needs { Window } {
+    if s.dial is .None { return }
+    s.dial = .None
+    s.course.stale = true
+    Window.sun(std.bytes.of_str("{}"), [])
+}
+
+/// Does what someone wants from the sun.
+pub fn Showing.attend_sun(mut s: Showing, e: Deed, a: Args, now: u64) needs { Gpu, Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    if e.held == SHOW_SUN {
+        s.settle_trial(a, now, true)
+        if s.dial is .Some(_) { s.close_dial() } else {
+            let at = s.sun_shown() ?? (40.0, -120.0)
+            s.dial = .Some(Dial { day: likely_day(at.0, at.1) })
+            s.course.stale = true
+            s.draw_dial(now)
+        }
+        return
+    }
+    if e.held == PUT_SKY {
+        if s.make("Add a Sky", "", sky_put(), a, now) && s.dial is .Some(_) { s.dial = .Some(Dial { day: likely_day(35.0, -60.0) }) }
+        return
+    }
+    let .Some(d) = s.dial.take() else { return }
+    let d = move d
+    let sun = Sunshine { height: 0.0, turn: 0.0 }
+    let had = false
+    if d.sun is .Some(x) {
+        sun = Sunshine { height: x.height, turn: x.turn, light: x.light, haze: x.haze, size: x.size }
+        had = true
+    }
+    let make: Vec<Change> = []
+    let name: str = "Move the Sun"
+    if had && e.held == SUN_AT {
+        let day = d.day.when_at(SUN_HEIGHTS[std.num.min(e.x.to_u64(), 3)])
+        let to = day.at(day.past)
+        d.day = day
+        make = narrowed(sun_set(s.plain, s.sun_saved(sun), to.0, to.1), s.key_moment())
+    } else if had && e.held == SUN_HAZE {
+        name = "Haze"
+        make = [change(["environment", "sky", "haze"], number(haze_at(e.x.to_f64())))]
+    } else if had && e.held == SUN_SOFT {
+        name = "Soften the Light"
+        make = [change(if sun.light is .Some(i) { ["lights", "$i", "angle"] } else { ["environment", "sky", "sun_size"] }, number(softness_at(e.x.to_f64())))]
+    }
+    s.dial = .Some(move d)
+    if make.len() == 0 { return }
+    if e.held != SUN_AT && e.dy < 0.5 { s.try_out(name, "", move make, now) } else {
+        s.trial = .None
+        let _ = s.make(name, "", make, a, now)
+    }
+}
+
+/// The sun as it is at this moment and in the file, which is what changes start from.
+priv fn Showing.sun_saved(s: Showing, usual: Sunshine) -> Sunshine {
+    let doc = s.plain.clone()
+    if child(doc, "animate").is_object() {
+        let issues: Vec<Issue> = []
+        let saved = read_tracks(doc, s.job.script.root, mut issues)
+        let about_sky: Vec<Track> = [t.clone() for t in saved if t.path[0] == "environment"]
+        doc = patched(doc, patches_at(about_sky, s.time)) catch { Issue { .. } => s.plain.clone() }
+    }
+    let x = sun_of(doc) ?? Sunshine { height: usual.height, turn: usual.turn }
+    Sunshine { height: x.height, turn: x.turn, light: x.light, haze: x.haze, size: x.size }
+}
+
+/// Takes hold of the sun: the one on the dial, or the real one where that is in the picture.
+pub fn Showing.grasp_sun(mut s: Showing, mut q: Pull, x: f32, y: f32) -> bool needs { Window } {
+    if s.dial is .None { return false }
+    let .Some(at) = s.sun_shown() else { return false }
+    let (middle, far) = dial_in(q.p)
+    let way = sunward(at.0, at.1)
+    let spots = [middle.add(way.scale(far)), q.p.cam_pos.add(way.scale(1000.0))]
+    for i in 0u64..2 {
+        let .Some(f) = place_of(q.p, spots[i]) else { continue }
+        if s.points_off(f, x, y) > NEAR_SUN { continue }
+        let own: str = if s.dial is .Some(d) && d.light is .Some(k) { "lights.$k.direction" } else { "" }
+        if child(child(s.plain, "animate"), own).is_object() {
+            Window.note(std.bytes.of_str("This sun moves over time. Its keys are in Details."))
+            return false
+        }
+        q.how = .Sun
+        q.off_x = f.0 - x
+        q.off_y = f.1 - y
+        q.free = i == 1
+        q.real = i == 1
+        q.from_ = 0.0
+        return true
+    }
+    false
+}
+
+/// The direction on the dial under a pointer. The dial is a ball there, and the pointer stays on the side it was on.
+priv fn dial_way(p: Params, x: f32, y: f32, was: math.Vec3) -> math.Vec3 {
+    let (middle, far) = dial_in(p)
+    let d = way_to(p, x, y).normalize_or_zero()
+    let o = eye_at(p, x, y).sub(middle)
+    let b = o.dot(d)
+    let inside = b * b - o.dot(o) + far * far
+    if inside <= 0.0 { return o.add(d.scale(-b)).normalize_or_zero() }
+    let root = std.f32.sqrt(inside)
+    let near = o.add(d.scale(-b - root)).normalize_or_zero()
+    let back = o.add(d.scale(-b + root)).normalize_or_zero()
+    if near.dot(was) > back.dot(was) { near } else { back }
+}
+
+pub fn Showing.pull_sun(mut s: Showing, mut q: Pull, e: Deed, now: u64) {
+    let .Some(d) = s.dial.take() else { return }
+    let d = move d
+    let at = d.day.at(d.day.past)
+    let was = sunward(at.0, at.1)
+    let (x, y) = (e.x + q.off_x, e.y + q.off_y)
+    let low = if d.light is .Some(_) { 1.0 } else { LOWEST }
+    if !q.free {
+        let (middle, far) = dial_in(q.p)
+        let best: f32 = 1.0e9
+        let past = d.day.past
+        for i in 0u64..401 {
+            // Near where it is, since its way can cross itself in the picture.
+            let t = d.day.past + (i.to_f64() - 200.0) * 0.25
+            let h = d.day.at(t)
+            if h.0 < low { continue }
+            let .Some(f) = place_of(q.p, middle.add(sunward(h.0, h.1).scale(far))) else { continue }
+            let off = s.points_off(f, x, y) + (t - d.day.past).abs().to_f32() * 0.02
+            if off < best {
+                best = off
+                past = t
+            }
+        }
+        if best < ON_WAY { d.day = Day { noon: d.day.noon, top: d.day.top, past } } else { q.free = true }
+    }
+    if q.free {
+        let to = sun_place(if q.real { way_to(q.p, x, y) } else { dial_way(q.p, x, y, was) })
+        d.day = day_with(std.f64.max(to.0, low), to.1, d.day.past >= 0.0)
+    }
+    let to = d.day.at(d.day.past)
+    let sun = s.sun_saved(Sunshine { height: at.0, turn: at.1 })
+    s.dial = .Some(move d)
+    s.try_out("Move the Sun", "", narrowed(sun_set(s.plain, sun, to.0, to.1), s.key_moment()), now)
+}

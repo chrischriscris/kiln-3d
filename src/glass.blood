@@ -1,0 +1,53 @@
+/// How much light rough glass loses. The kernel's model follows light through one microfacet, and
+/// drops what would have hit a second one: a little at low roughness, most of it at 1. The kernel
+/// divides by the share that is kept.
+namespace kiln
+
+priv fn fresnel(c: f32, eta: f32) -> f32 {
+    let g2 = eta * eta - 1.0 + c * c
+    if g2 <= 0.0 { return 1.0 }
+    let g = std.f32.sqrt(g2)
+    let a = (g - c) / (g + c)
+    let b = (c * (g + c) - 1.0) / (c * (g - c) + 1.0)
+    0.5 * a * a * (1.0 + b * b)
+}
+
+priv fn lambda(z: f32, a: f32) -> f32 { 0.5 * (std.f32.sqrt(1.0 + a * a * std.f32.max(1.0 - z * z, 0.0) / (z * z)) - 1.0) }
+
+/// The share of light that leaves in any direction, for light at cosine `mu`. Same sampling as the kernel.
+priv fn kept(mu: f32, a: f32, eta: f32) -> f32 {
+    let n: u64 = 48
+    let wo = v3(std.f32.sqrt(1.0 - mu * mu), 0.0, mu)
+    let v = v3(a * wo.x, 0.0, wo.z).normalize_or_zero()
+    let lo = lambda(mu, a)
+    let sum: f32 = 0.0
+    for i in 0..n {
+        for j in 0..n {
+            let phi = std.f32.TAU * (i.to_f32() + 0.5) / n.to_f32()
+            let z = (1.0 - (j.to_f32() + 0.5) / n.to_f32()) * (1.0 + v.z) - v.z
+            let r = std.f32.sqrt(std.f32.max(1.0 - z * z, 0.0))
+            let h = v3(a * (r * std.f32.cos(phi) + v.x), a * r * std.f32.sin(phi), std.f32.max(z + v.z, 1.0e-6)).normalize_or_zero()
+            let c = wo.dot(h)
+            if c <= 0.0 { continue }
+            let f = fresnel(c, eta)
+            let up = 2.0 * c * h.z - mu
+            if up > 0.0 { sum += f * (1.0 + lo) / (1.0 + lo + lambda(up, a)) }
+            if f < 1.0 {
+                let e = 1.0 / eta
+                let down = (e * c - std.f32.sqrt(std.f32.max(1.0 - e * e * (1.0 - c * c), 0.0))) * h.z - e * mu
+                if down < 0.0 { sum += (1.0 - f) * (1.0 + lo) / (1.0 + lo + lambda(down, a)) }
+            }
+        }
+    }
+    sum / (n * n).to_f32()
+}
+
+/// Fills in `kept` for materials that need it: eight angles from outside, then eight from inside.
+pub fn balance_glass(mut m: GpuMaterial) {
+    if m.transmission <= 0.0 || m.roughness < 0.03 { return }
+    for i in 0u64..8 {
+        let mu = std.f32.max(i.to_f32() / 7.0, 0.02)
+        m.kept[i] = kept(mu, m.roughness * m.roughness, m.ior)
+        m.kept[i + 8] = kept(mu, m.roughness * m.roughness, 1.0 / m.ior)
+    }
+}

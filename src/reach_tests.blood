@@ -1,0 +1,180 @@
+namespace kiln
+
+const LIMBS: str = "\"bones\": {\"spine\": {\"at\": [0, 0, 1], \"to\": [0, 0, 1.5]}, \"left_arm\": {\"parent\": \"spine\", \"at\": [0.2, 0, 1.4], \"to\": [0.2, 0, 1.1], \"mirror\": \"x\"}, \"left_forearm\": {\"parent\": \"left_arm\", \"to\": [0.2, 0, 0.85], \"mirror\": \"x\"}, \"left_leg\": {\"at\": [0.1, 0, 1], \"to\": [0.1, 0, 0.5], \"mirror\": \"x\"}, \"left_shin\": {\"parent\": \"left_leg\", \"to\": [0.1, 0, 0.1], \"mirror\": \"x\"}, \"left_foot\": {\"parent\": \"left_shin\", \"to\": [0.1, -0.2, 0.05], \"mirror\": \"x\"}, \"tail_1\": {\"at\": [0, 0.1, 1], \"to\": [0, 0.4, 1]}, \"tail_2\": {\"parent\": \"tail_1\", \"to\": [0, 0.7, 1]}, \"tail_3\": {\"parent\": \"tail_2\", \"to\": [0, 1, 1]}, \"tail_4\": {\"parent\": \"tail_3\", \"to\": [0, 1.3, 1], \"joints\": 4}}"
+const BODY: str = "\"parts\": [{\"name\": \"all\", \"shape\": \"box\"}]"
+
+/// Bones alone. Nothing here needs a surface.
+priv fn skeleton(mesh: str, clip: str) -> Model fails { Issue } {
+    let issues: Vec<Issue> = []
+    let root = try { std.json.Value.parse(SCHEMA)? } catch { std.json.Bad { .. } => .Null }
+    let def = parse("{$mesh, \"clips\": {$clip}}")?
+    let m = rig_of(read_sticks(def, "m", mut issues), "m")
+    let clips = read_clips(m, def, root, "m", mut issues)
+    m.clips = move clips
+    if issues.len() > 0 { fail Issue { path: "", message: issues[0].text() } }
+    move m
+}
+
+priv fn mover(move bones: Vec<Bend>, clip: str) -> Object {
+    Object {
+        name: "a", shape: .File(0), material: 0, position: math.Vec3.ZERO, bottom: false, rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, shading: .Auto, count: [1, 1, 1], spacing: math.Vec3.ZERO
+        clip: clip.clone(), clip_start: 0.0, clip_speed: 1.0, clip_loop: true, blend: [], bones
+    }
+}
+priv fn bend_of(name: str) -> Bend { Bend { name: name.clone(), rotation: math.Quat.IDENTITY, position: math.Vec3.ZERO, scale: 1.0 } }
+
+/// Where a bone ends in a pose.
+priv fn end_of(m: Model, pose: [math.Transform], name: str) -> math.Vec3 {
+    let k = m.bone(name) ?? 0
+    pose[k].transform_point3(m.bones[k].tip ?? math.Vec3.ZERO)
+}
+priv fn start_of(m: Model, pose: [math.Transform], name: str) -> math.Vec3 { pose[m.bone(name) ?? 0].translation }
+
+priv fn dice(mut s: u64) -> f32 {
+    s = (s * 48271) % 2147483647
+    (s % 20001).to_f32() / 10000.0 - 1.0
+}
+
+test "reach: limbs get there, keep their length and bend the right way" (seed: u64) {
+    let m = skeleton(LIMBS, "")?
+    let s = seed * 7919 + 1
+    let way = v3(dice(mut s), dice(mut s), dice(mut s)).normalize_or_zero()
+    // The body leans and the whole figure turns, and the limbs still have to get there.
+    let lean = Bend { name: "spine", rotation: turn_of(v3(dice(mut s), dice(mut s), dice(mut s)).scale(40.0)), position: math.Vec3.ZERO, scale: 1.0 }
+    let whole_ = Bend { name: "m", rotation: turn_of(v3(0.0, 0.0, dice(mut s) * 180.0)), position: v3(dice(mut s), 0.0, 0.0), scale: 1.0 }
+    let o = mover([move lean, move whole_, bend_of("left_forearm"), bend_of("right_foot"), bend_of("tail_4")], "")
+    let before = m.pose(o, 0.0, [])
+    let goals: Vec<Option<math.Vec3>> = [.None, .None]
+    goals.push(.Some(start_of(m, before, "left_arm").add(way.scale(0.1 + 0.44 * dice(mut s).abs()))))
+    goals.push(.Some(start_of(m, before, "right_leg").add(way.scale(0.15 + 0.74 * dice(mut s).abs()))))
+    goals.push(.Some(start_of(m, before, "tail_1").add(way.scale(0.2 + 0.95 * dice(mut s).abs()))))
+    let pose = m.pose(o, 0.0, goals)
+    assert near_to(end_of(m, pose, "left_forearm"), goals[2] ?? math.Vec3.ZERO, 1.0e-4)
+    assert near_to(start_of(m, pose, "right_foot"), goals[3] ?? math.Vec3.ZERO, 1.0e-4)
+    assert near_to(end_of(m, pose, "tail_4"), goals[4] ?? math.Vec3.ZERO, 1.0e-3)
+    assert m.misses(o, goals, pose).len() == 0
+    for i in 0..m.bones.len() {
+        let up = m.bones[i].parent
+        if up == NOTHING { continue }
+        let was = m.rest[i].translation.sub(m.rest[up.to_u64()].translation).length()
+        assert (pose[i].translation.sub(pose[up.to_u64()].translation).length() - was).abs() < 1.0e-4
+    }
+    // A foot stays as level as it was, and nothing else moved.
+    let foot = m.bone("right_foot") ?? 0
+    assert near_to(pose[foot].transform_vector3(math.Vec3.NEG_Y), before[foot].transform_vector3(math.Vec3.NEG_Y), 1.0e-3)
+    for n in ["spine", "right_arm", "left_leg"] { assert near_to(start_of(m, pose, n), start_of(m, before, n), 1.0e-5) }
+}
+
+priv fn reaching(name: str, at: math.Vec3, bend: Option<math.Vec3>, much: f32) -> (Model, Vec<math.Transform>, Vec<Miss>) fails { Issue } {
+    let m = skeleton(LIMBS, "")?
+    let b = bend_of(name)
+    b.bend = bend
+    b.much = much
+    let o = mover([move b], "")
+    let pose = m.pose(o, 0.0, [.Some(at)])
+    let missed = m.misses(o, [.Some(at)], pose)
+    (move m, move pose, move missed)
+}
+
+test "reach: knees go forward and elbows back, unless told otherwise" {
+    let (m, a, _) = reaching("left_foot", v3(0.1, -0.2, 0.4), .None, 1.0)?
+    assert start_of(m, a, "left_shin").y < -0.3 && (start_of(m, a, "left_shin").x - 0.1).abs() < 1.0e-4
+    let (_, b, _) = reaching("left_foot", v3(0.1, -0.2, 0.4), .Some(math.Vec3.X), 1.0)?
+    assert start_of(m, b, "left_shin").x > 0.3
+    // Hands in front of the belly: elbows out or down, and behind the hands.
+    let (_, c, _) = reaching("right_forearm", v3(-0.1, -0.25, 1.2), .None, 1.0)?
+    let elbow = start_of(m, c, "right_forearm")
+    assert elbow.y > -0.15 && elbow.z < 1.3 && elbow.x < -0.15
+    // Half of the way there is between both, and nothing at all is the pose as it was.
+    let (_, d, _) = reaching("left_foot", v3(0.1, -0.2, 0.4), .None, 0.0)?
+    assert near_to(start_of(m, d, "left_foot"), v3(0.1, 0.0, 0.1), 1.0e-5)
+    let (_, e, _) = reaching("left_foot", v3(0.1, -0.2, 0.4), .None, 0.5)?
+    assert start_of(m, e, "left_foot").z > 0.12 && start_of(m, e, "left_foot").z < 0.38
+    // Too far: straight towards it, and the rest is reported.
+    let (_, f, short_) = reaching("left_forearm", v3(1.2, 0.0, 1.4), .None, 1.0)?
+    assert near_to(end_of(m, f, "left_forearm"), v3(0.75, 0.0, 1.4), 1.0e-3)
+    assert short_.len() == 1 && (short_[0].by - 0.45).abs() < 1.0e-3 && short_[0].bone == "left_forearm"
+}
+
+test "reach: a small step of the hand is a small step of the elbow" {
+    let last = math.Vec3.ZERO
+    for i in 0u64..721 {
+        // Around the shoulder in front of the body, from straight down over the front to straight up and back.
+        let a = i.to_f32() / 720.0 * std.f32.PI
+        let (m, p, _) = reaching("left_forearm", v3(0.2, -0.4 * std.f32.sin(a), 1.4 - 0.4 * std.f32.cos(a)), .None, 1.0)?
+        let elbow = start_of(m, p, "left_forearm")
+        if i > 0 { assert near_to(elbow, last, 0.006) }
+        last = elbow
+    }
+}
+
+test "reach: feet that step in a clip stay where they were put" {
+    let walk = "\"walk\": {\"m\": {\"position\": {\"0s\": [0, 0, -0.1], \"0.5s\": [0, 0, -0.05], \"1s\": [0, 0, -0.1]}}, \"left_shin\": {\"rotation\": {\"0s\": [50, 0, 0]}}, \"left_foot\": {\"reach\": {\"0s\": [0.1, -0.25, 0.1], \"0.5s\": {\"value\": [0.1, 0.25, 0.1], \"ease\": \"linear\"}, \"1s\": [0.1, -0.25, 0.1]}}}, \"far\": {\"left_foot\": {\"reach\": {\"0s\": [0.1, -2, 0.1]}}}"
+    let m = skeleton(LIMBS, walk)?
+    let o = mover([], "walk")
+    for i in 0u64..101 {
+        let t = i.to_f64() * 0.005
+        let pose = m.pose(o, t, [])
+        // The object goes forward one metre a second, which is -y.
+        assert near_to(start_of(m, pose, "left_foot"), v3(0.1, -0.25 + t.to_f32(), 0.1), 5.0e-4)
+        assert start_of(m, pose, "left_shin").y < start_of(m, pose, "left_foot").y.abs()
+    }
+    assert m.clips[0].notes.len() == 0
+    // Plain turns are all that is left of it, so any program can play them.
+    for c in m.clips[0].channels { assert c.what == .Turn || m.bones[c.bone].name == "m" }
+    assert m.clips[1].notes.len() == 1 && m.clips[1].notes[0].contains("left_foot stays up to 1.293")
+}
+
+test "reach: hands follow another object, on models of any kind" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("pole.glb", pole("", "rig:LeftArm"))?
+        let st = Stage {}
+        // The box stands on the floor, twice as wide as it is tall, and turns while it moves.
+        let text = "{\"materials\": {\"red\": {}}, \"meshes\": {\"m\": {$LIMBS, $BODY}, \"p\": {\"file\": \"pole.glb\"}}, \"objects\": [{\"name\": \"a\", \"shape\": \"m\", \"material\": \"red\", \"scale\": 2, \"rotation\": [0, 0, 90], \"position\": [1, 0, 0], \"bones\": {\"left_foot\": {\"reach\": \"crate\", \"grip\": [0.5, 0, 0]}}}, {\"name\": \"b\", \"shape\": \"p\", \"position\": [0, 5, 0], \"bones\": {\"flag\": {\"reach\": [0.5, 4, 1]}}}, {\"name\": \"crate\", \"shape\": \"box\", \"material\": \"red\", \"anchor\": \"bottom\", \"scale\": [0.4, 0.2, 0.2]}], \"animate\": {\"objects.crate.position\": {\"0s\": [2, 0.2, 1], \"1s\": [1.8, 0.1, 1.2]}, \"objects.crate.rotation\": {\"0s\": [0, 0, 0], \"1s\": [0, 0, 90]}, \"objects.b.bones.flag.joints\": {\"0s\": 2}}}"
+        let script = open_script(parse(text)?, ".", mut st.library)?
+        let w = st.pose(script.at(0.0))?
+        let early: Vec<str> = []
+        reach_warnings(w, mut early)
+        assert std.text.join(early, "\n") == ""
+        assert w.things[0].misses.len() == 0 && w.things[1].misses.len() == 0
+        let foot = st.library.models[script.models[0] ?? 0].bone("left_foot") ?? 0
+        assert near_to(w.things[0].marks[8 + foot], v3(2.2, 0.2, 1.1), 1.0e-3)
+        assert near_to(w.things[1].marks[8 + 2], v3(0.5, 4.0, 1.0), 1.0e-3)
+        let later = st.pose(script.at(1.0))?
+        assert near_to(later.things[0].marks[8 + foot], v3(1.8, 0.3, 1.3), 1.0e-3)
+        // Far away it is missed, and that is said once for a whole film.
+        let far = open_script(assign(parse(text)?, "objects.b.bones.flag.reach=[0, 5, 9]")?, ".", mut st.library)?
+        let seen = st.pose(far.at(0.0))?
+        let warnings: Vec<str> = []
+        reach_warnings(seen, mut warnings)
+        assert warnings.len() == 1 && warnings[0].contains("flag of \"b\" stays 7 m away")
+        // The distance is in the scene, whatever size the model is drawn at.
+        let half = open_script(assign(parse(text)?, "objects.b={\"name\": \"b\", \"shape\": \"p\", \"position\": [0, 5, 0], \"scale\": 0.5, \"bones\": {\"flag\": {\"reach\": [0, 5, 9]}}}")?, ".", mut st.library)?
+        let less: Vec<str> = []
+        reach_warnings(st.pose(half.at(0.0))?, mut less)
+        assert less.len() == 1 && less[0].contains("flag of \"b\" stays 8 m away")
+        let watch = Watch {}
+        let _ = watch.see(seen, 0.0, [], false)
+        let _ = watch.see(seen, 0.5, [], false)
+        let film: Vec<str> = []
+        watch.warnings(seen, mut film)
+        assert film.len() == 1 && film[0].contains("between 0s and 0.5s")
+    }
+}
+
+test "reach: mistakes are explained" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let one = "{\"materials\": {\"red\": {}}, \"meshes\": {\"m\": {$LIMBS, $BODY}}, \"objects\": [{\"name\": \"o\", \"shape\": \"m\", \"material\": \"red\", \"bones\": {@}}, {\"name\": \"ball\", \"shape\": \"sphere\", \"material\": \"red\"}]&}"
+        assert complaints(one.replace("@", "\"left_foot\": {\"reach\": \"bal\"}").replace("&", "")).contains("did you mean \"ball\"?")
+        assert complaints(one.replace("@", "\"left_foot\": {\"reach\": \"o\"}").replace("&", "")).contains("is the object itself")
+        assert complaints(one.replace("@", "\"left_foot\": {\"reach\": [0, 0, 0], \"grip\": [0, 0, 0]}").replace("&", "")).contains("is a point already")
+        assert complaints(one.replace("@", "\"left_foot\": {\"ik\": [0, 0, 0]}").replace("&", "")).contains("did you mean \"reach\"?")
+        assert complaints(one.replace("@", "\"left_foot\": {\"reach\": \"ball\", \"bend\": \"forward\"}").replace("&", "")).contains("\"front\"")
+        assert complaints(one.replace("@", "\"m\": {\"reach\": \"ball\"}").replace("&", "")).contains("nothing to reach with")
+        assert complaints(one.replace("@", "").replace("&", ", \"animate\": {\"objects.o.bones.left_foot.reach\": {\"0s\": \"boll\"}}")).contains("did you mean \"ball\"?")
+        assert complaints(one.replace("@", "").replace("&", ", \"animate\": {\"objects.o.bones.left_foot.reach\": {\"0s\": \"ball\", \"1s\": \"ball\"}}")) == "none"
+        assert grumbles("\"m\": {$LIMBS, $BODY, \"clips\": {\"go\": {\"left_foot\": {\"reach\": {\"0s\": \"ball\"}}}}}").contains("expected [x, y, z]")
+        assert grumbles("\"m\": {$LIMBS, $BODY, \"clips\": {\"go\": {\"m\": {\"reach\": {\"0s\": [0, 0, 0]}}}}}").contains("nothing to reach with")
+        assert grumbles("\"m\": {\"bones\": {\"a\": {\"at\": [0, 0, 0], \"bend\": \"sideways\"}}, $BODY}").contains("\"front\"")
+    }
+}

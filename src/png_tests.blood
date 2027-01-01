@@ -1,0 +1,29 @@
+namespace kiln
+
+/// Something of everything: flat, smooth, noisy and repeating.
+priv fn mixture(w: u64, h: u64, clear: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let seed: u32 = 7
+    for y in 0..h { for x in 0..w {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+        let n = (seed >> 24).to_u64()
+        let c = if y < h / 4 { 40 } else if y < h / 2 { (x + y) / 8 } else if y < h * 3 / 4 { n } else { (x % 16) * (y % 8) }
+        for k in 0u64..3 { out.push(((c + k * 9) & 255).to_u8()) }
+        out.push(if clear && x == 5 { 9 } else { 255 })
+    } }
+    move out
+}
+
+test "large pictures come out of a .png as they went in" {
+    provide { std.tasks.PoolTasks } {
+        for clear in [false, true] {
+            for size in [(1100u64, 700u64), (64, 40), (3000, 200)] {
+                let all = mixture(size.0, size.1, clear)
+                let png = png_of(size.0.to_u32(), size.1.to_u32(), all.clone())?
+                let back = image.decode(png, image.Caps { max_pixels: 1 << 28 })?
+                assert back.w.to_u64() == size.0 && back.h.to_u64() == size.1
+                assert back.pixels == all
+            }
+        }
+    }
+}

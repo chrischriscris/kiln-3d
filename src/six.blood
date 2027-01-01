@@ -1,0 +1,396 @@
+/// Six versions of a thing, to choose from by looking: other materials, other proportions, and for simple shapes other
+/// shapes. Or six that are close to one of them. The same scene and number always give the same six. Nothing here knows
+/// about a window.
+namespace kiln
+
+/// A version: what to call it, and what makes it of the scene as it is.
+pub struct Version { name: str, make: Vec<Change> }
+
+/// What has to be known about a thing to change it well.
+@derive(Copy)
+pub struct Stature {
+    /// How far its position is above its foot, and how large it is.
+    above: f32 = 0.0
+    size: math.Vec3 = math.Vec3.ONE
+    /// Whether it is a floor or a room, which keeps its shape.
+    ground: bool = false
+    /// Whether something stands on it, which would hang in the air or sink in.
+    carries: bool = false
+}
+
+/// Whether it has to keep its size and shape.
+priv fn Stature.stays(s: Stature) -> bool { s.ground || s.carries }
+
+/// Materials by family, so that no two of six are alike. "~" is a tenth of the thing's height.
+const LOOKS: [(str, str, str); 34] = [
+    ("deep", "cobalt", r##"{"color": "#1c3f94", "roughness": 0.12}"##), ("deep", "forest", r##"{"color": "#1f4a35", "roughness": 0.2}"##), ("deep", "plum", r##"{"color": "#5a2646", "roughness": 0.18}"##), ("deep", "black", r##"{"color": "#141416", "roughness": 0.08}"##), ("deep", "oxblood", r##"{"color": "#6b1a1c", "roughness": 0.14}"##),
+    ("light", "celadon", r##"{"color": "#9cc4ae", "roughness": 0.16}"##), ("light", "coral", r##"{"color": "#e27a5c", "roughness": 0.4}"##), ("light", "mustard", r##"{"color": "#d7a32a", "roughness": 0.35}"##), ("light", "ivory", r##"{"color": "#efe5d0", "roughness": 0.25}"##), ("light", "sky blue", r##"{"color": "#8fb9d8", "roughness": 0.3}"##),
+    ("metal", "gold", ""), ("metal", "copper", ""), ("metal", "brushed steel", ""), ("metal", "chrome", r##"{"color": "#e4e7ea", "metallic": 1, "roughness": 0.04}"##),
+    ("natural", "oak", ""), ("natural", "walnut", ""), ("natural", "marble", ""), ("natural", "granite", ""), ("natural", "terrazzo", ""),
+    ("pattern", "striped", r##"{"color": "#eee9dd", "roughness": 0.25, "layers": [{"name": "stripes", "pattern": "stripes", "size": ~, "rotation": [0, 90, 0], "color": "#24509a"}]}"##), ("pattern", "checked", r##"{"color": "#efe9dc", "roughness": 0.4, "layers": [{"name": "checks", "pattern": "checks", "size": ~, "color": "#b5432f"}]}"##), ("pattern", "speckled", r##"{"color": "#e7e1d3", "roughness": 0.3, "layers": [{"name": "spots", "pattern": "speckles", "size": ~, "cover": 0.35, "color": "#4a3c33"}]}"##),
+    ("other", "clear glass", r##"{"color": "#ffffff", "roughness": 0, "transmission": 1}"##), ("other", "green glass", r##"{"color": "#8fd0a4", "roughness": 0, "transmission": 1}"##), ("other", "leather", ""), ("other", "linen", ""),
+    ("floor", "oak", ""), ("floor", "planks", ""), ("floor", "tiles", ""), ("floor", "concrete", ""), ("floor", "marble", ""), ("floor", "terrazzo", ""), ("floor", "sand", ""), ("floor", "moss", ""),
+]
+
+/// More looks for all of the picture, after the ready-made ones. Six at a time.
+const DRAWN: [(str, str); 12] = [
+    ("Storybook", r##"{"style": "real", "line": 2.5, "line_color": "own", "wobble": 2}"##), ("Pencil", r##"{"style": "ink", "line_color": "#55555c", "paper_color": "#fbfaf6", "line": 2.5, "wobble": 3}"##), ("Blueprint", r##"{"style": "ink", "paper_color": "#1d4e89", "line_color": "#e8f1fa", "shadow_pattern": "none", "shadow_color": "#c4cbe0", "line": 2.5, "wobble": 0}"##),
+    ("Pop art", r##"{"style": "comic", "line": 7, "colors": 10, "pattern_size": 16}"##), ("Handheld", r##"{"style": "pixel", "pixel": 6, "colors": "game-boy", "dither": true}"##), ("Paper cut", r##"{"style": "flat", "line": 7, "line_color": "#ffffff"}"##),
+    ("Soft cel", r##"{"style": "cel", "steps": 3, "line": 2, "line_color": "own", "shadow_color": "#b7a9cf"}"##), ("Engraving", r##"{"style": "ink", "steps": 5, "pattern_size": 6, "line": 2, "paper_color": "#efe4cc", "line_color": "#3b2a1d", "wobble": 0}"##), ("Night comic", r##"{"style": "comic", "shadow_pattern": "none", "shadow_color": "#20204a", "line": 6}"##),
+    ("Sixteen colors", r##"{"style": "pixel", "colors": "sweetie-16", "dither": true}"##), ("Pixels in real light", r##"{"style": "real", "pixel": 4, "colors": 48}"##), ("Black and white", r##"{"style": "pixel", "shading": "steps", "steps": 6, "colors": "black-and-white", "dither": true}"##),
+]
+
+/// How a lamp can shine: its colour, how many times as bright, and how many times as large.
+const LAMPS: [(str, str, f64, f64); 9] = [("Candle", "#ff9a3d", 0.35, 1.0), ("Warm", "#ffc27a", 1.0, 1.0), ("Daylight", "#e3edff", 1.6, 1.0), ("Moonlight", "#9dbbff", 0.4, 1.0), ("Rose", "#ff8f9f", 0.9, 1.0), ("Amber, small", "#ffab45", 1.5, 0.6), ("Bright, white", "#ffffff", 3.0, 1.0), ("Soft, large", "#fff0dc", 0.5, 1.8), ("Teal", "#6fe0d2", 0.8, 1.0)]
+
+/// Proportions, across and up.
+const BUILDS: [(str, f64, f64); 7] = [("", 1.0, 1.0), ("tall", 0.84, 1.35), ("wide", 1.32, 0.8), ("slim", 0.7, 1.05), ("large", 1.28, 1.28), ("small", 0.74, 0.74), ("low", 1.1, 0.62)]
+
+/// Other shapes for the plain ones, as a part of their size.
+const FORMS: [(str, str, str); 7] = [
+    ("box", "rounded", "\"round\": 0.16"), ("box", "tapered", "\"round\": 0.03, \"top\": 0.6"), ("box", "twisted", "\"round\": 0.03, \"twist\": 45"),
+    ("cylinder", "rounded", "\"round\": 0.18"), ("cylinder", "tapered", "\"round\": 0.03, \"top\": 0.6"), ("cylinder", "flared", "\"round\": 0.03, \"top\": 1.5"),
+    ("cone", "blunt", "\"round\": 0.05, \"top\": 0.35"),
+]
+
+/// Outlines for something turned on a wheel: how wide it is at the foot, a quarter up, and so on, next to what it was.
+const PROFILES: [(str, [f64; 5]); 5] = [("round", [0.8, 1.35, 1.45, 1.1, 0.8]), ("flared", [0.95, 0.8, 0.72, 0.95, 1.6]), ("gourd", [1.0, 1.35, 0.78, 1.2, 0.85]), ("straight", [1.2, 1.0, 0.9, 1.0, 1.25]), ("slender", [0.8, 0.75, 0.8, 0.75, 0.8])]
+
+/// A number below `n` that is always the same for the same seed and turn.
+priv fn thrown(seed: u64, turn: u64, n: u64) -> u64 {
+    let x = seed.wrapping_add(turn.wrapping_mul(0x9e3779b97f4a7c15))
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb)
+    (x ^ (x >> 31)) % std.num.max(n, 1)
+}
+
+/// 0 to `n` in some order.
+priv fn shuffled(n: u64, seed: u64, turn: u64) -> Vec<u64> {
+    let v: Vec<u64> = [i for i in 0..n]
+    for i in 1..std.num.max(n, 1) {
+        let k = thrown(seed, turn + i, i + 1)
+        let x = v[i]
+        v[i] = v[k]
+        v[k] = x
+    }
+    v
+}
+
+/// "Tall, cobalt", or whichever of the two there is.
+priv fn named_both(a: str, b: str) -> str { said(if a.is_empty() { b.clone() } else if b.is_empty() { a.clone() } else { "$a, $b" }) }
+
+/// Makes a thing wider and taller, while its foot stays where it is.
+pub fn stretched(doc: std.json.Value, name: str, across: f64, up: f64, above: f32) -> Vec<Change> {
+    let o = object_of(doc, name)
+    let turn = as_list(child(o, "rotation"), 0.0)
+    // Lying down, up isn't up any more.
+    let upright = turn[0] == 0.0 && turn[1] == 0.0 && track_of(doc, name, "rotation") is .None
+    let (a, b) = if upright { (across, up) } else { (std.f64.cbrt(across * across * up), std.f64.cbrt(across * across * up)) }
+    let out = altered(doc, name, "scale", 1.0) { v => if v.len() == 1 && a == b { [precise(v[0] * a)] } else if v.len() == 1 { [precise(v[0] * a), precise(v[0] * a), precise(v[0] * b)] } else { [precise(v[0] * a), precise(v[1] * a), precise(v[2] * b)] } }
+    if text(o, .Null, "anchor") != "bottom" && text(o, .Null, "on").is_empty() {
+        let rise = above * (b.to_f32() - 1.0)
+        for c in moved_by(doc, name, v3(0.0, 0.0, rise), 4) { out.push(c.clone()) }
+    }
+    out
+}
+
+/// The parts of the mesh that a thing has the shape of, and the mesh's name, if it is made of parts.
+priv fn parts_of(doc: std.json.Value, name: str) -> Option<(str, std.json.Value)> {
+    let mesh = text(object_of(doc, name), .Null, "shape")
+    let parts = child(child(child(doc, "meshes"), mesh), "parts")
+    if parts.len() == 0 { .None } else { .Some((mesh, parts)) }
+}
+
+/// Makes changes to the parts of a thing's mesh. If others have that shape too, this one gets its own.
+priv fn reshaped(scene: str, doc: std.json.Value, name: str, mesh: str, make: [Change]) -> Vec<Change> fails { Issue } {
+    let n: u64 = 0
+    let all = child(doc, "objects")
+    for i in 0..all.len() { if all.at_view(i) is .Some(o) && text(o, .Null, "shape") == mesh { n += 1 } }
+    if n < 2 {
+        let out: Vec<Change> = []
+        for c in make {
+            let path: Vec<str> = ["meshes", mesh.clone()]
+            for k in c.path { path.push(k.clone()) }
+            out.push(Change { path: move path, text: c.text.clone() })
+        }
+        return out
+    }
+    let new = free_name(keys_of(child(doc, "meshes")), "$name shape")
+    let own = edited(written_at(scene, ["meshes", mesh.clone()]) ?? "{}", make)?.0
+    [change(["meshes", new.clone()], own), change(["objects", name.clone(), "shape"], quote(new))]
+}
+
+/// Gives another material to those parts of a thing that show the thing's own, or what most of them wear. Nothing where
+/// the thing's own already shows by itself.
+pub fn redressed(scene: str, doc: std.json.Value, name: str, material: str) -> Vec<Change> fails { Issue } {
+    let .Some(m) = parts_of(doc, name) else { return [] }
+    let mine = text(object_of(doc, name), .Null, "material")
+    let worn: Vec<str> = []
+    let bare = false
+    for i in 0..m.1.len() {
+        let .Some(p) = m.1.at_view(i) else { continue }
+        let w = text(p, .Null, "material")
+        if w.is_empty() && text(p, .Null, "op").is_empty() { bare = true }
+        worn.push(w)
+    }
+    if bare && !mine.is_empty() { return [] }
+    let most = if position_of(worn, mine) is .Some(_) { mine.clone() } else { "" }
+    let best: u64 = 0
+    for w in worn {
+        let n: u64 = 0
+        for x in worn { if x == w { n += 1 } }
+        if (most.is_empty() || most != mine) && !w.is_empty() && n > best {
+            best = n
+            most = w.clone()
+        }
+    }
+    if most.is_empty() { return [] }
+    let names = listed_names(m.1)
+    let make: Vec<Change> = [change(["parts", names[i].clone(), "material"], quote(material)) for i in 0..names.len() if worn[i] == most]
+    reshaped(scene, doc, name, m.0, make)?
+}
+
+/// Puts one of `LOOKS` on a thing: as its material, or on those of its parts that hide that.
+priv fn clad(scene: str, doc: std.json.Value, name: str, look: (str, str, str), tall: f32) -> Vec<Change> fails { Issue } {
+    let written = if look.2.is_empty() { "{\"like\": ${quote(look.1)}}" } else { look.2.replace("~", number(precise((tall * 0.1).to_f64()))) }
+    let (material, make) = material_for(doc, look.1, written)
+    let of_parts = redressed(scene, doc, name, material)?
+    for c in of_parts { make.push(c.clone()) }
+    if of_parts.is_empty() || !text(object_of(doc, name), .Null, "material").is_empty() { make.push(change(["objects", name.clone(), "material"], quote(material))) }
+    make
+}
+
+/// Other shapes that this thing can have, by name.
+priv fn forms_of(scene: str, doc: std.json.Value, name: str) -> Vec<(str, Vec<Change>)> fails { Issue } {
+    let out: Vec<(str, Vec<Change>)> = []
+    if track_of(doc, name, "shape") is .Some(_) { return out }
+    let shape = text(object_of(doc, name), .Null, "shape")
+    let meshes = keys_of(child(doc, "meshes"))
+    for f in FORMS { if f.0 == shape {
+        let mesh = free_name(meshes, "${f.1} ${f.0}")
+        // A cone comes to a point only until it has a top.
+        out.push((f.1.clone(), [change(["meshes", mesh.clone()], "{\"parts\": [{\"name\": \"body\", \"shape\": ${quote(f.0)}, ${f.2}}]}"), change(["objects", name.clone(), "shape"], quote(mesh))]))
+    } }
+    if is_lettering(doc, name) && drawing_of(doc, name) is .Some(d) {
+        for f in other_fonts(d.1) { out.push((said(f), in_font(scene, doc, name, d.1, f))) }
+        return out
+    }
+    let .Some(m) = parts_of(doc, name) else { return out }
+    let names = listed_names(m.1)
+    let turned: Option<u64> = .None
+    let solids: u64 = 0
+    let soft: Vec<Change> = []
+    for i in 0..m.1.len() {
+        let .Some(p) = m.1.at_view(i) else { continue }
+        let kind = text(p, .Null, "shape")
+        if text(p, .Null, "op") != "paint" { solids += 1 }
+        if kind == "lathe" { turned = .Some(i) }
+        if kind == "box" || kind == "cylinder" {
+            let size = as_list(child(p.to_owned(), "size"), 1.0)
+            let least = size[0]
+            for x in size { least = std.f64.min(least, x) }
+            if (child(p.to_owned(), "round").as_f64() ?? 0.0) < least * 0.15 { soft.push(change(["parts", names[i].clone(), "round"], number(precise(least * 0.22)))) }
+        }
+    }
+    if soft.len() > 0 { out.push(("softer", reshaped(scene, doc, name, m.0, soft)?)) }
+    // Anything that hangs from it would come loose.
+    if turned is .Some(i) && solids == 1 && m.1.at_view(i) is .Some(p) {
+        let points = child(p.to_owned(), "outline")
+        let all: Vec<Vec<f64>> = [if points.at_view(k) is .Some(q) { as_list(q.to_owned(), 0.0) } else { [0.0, 0.0] } for k in 0..points.len()]
+        let (low, high) = (all[0][1], all[0][1])
+        for q in all {
+            low = std.f64.min(low, q[1])
+            high = std.f64.max(high, q[1])
+        }
+        if high > low { for f in PROFILES {
+            let rows: Vec<str> = []
+            for q in all {
+                let t = (q[1] - low) / (high - low) * 4.0
+                let k = std.num.min(t.to_u64(), 3)
+                let s = t - k.to_f64()
+                let eased = s * s * (3.0 - 2.0 * s)
+                rows.push(listed_text([precise(q[0] * (f.1[k] + (f.1[k + 1] - f.1[k]) * eased)), q[1]]))
+            }
+            out.push((f.0.clone(), reshaped(scene, doc, name, m.0, [change(["parts", names[i].clone(), "outline"], "[${std.text.join(rows, ", ")}]")])?))
+        } }
+    }
+    out
+}
+
+/// Whether a thing gives light by itself.
+pub fn is_lamp(doc: std.json.Value, name: str) -> bool { if paintwork(doc, name) is .Some(w) { w.glow > 0.0 } else { false } }
+
+/// What a version comes down to, however many steps it took.
+priv fn version(name: str, scene: str, now: str) -> Version { Version { name: name.clone(), make: way_back(scene, now) } }
+
+/// The text after more changes, and what it means.
+priv fn onward(text: str, make: [Change]) -> (str, std.json.Value) fails { Issue } {
+    let now = edited(text, make)?.0
+    let doc = parse(now)?
+    (now, doc)
+}
+
+/// Six that have little in common.
+pub fn six_of(scene: str, name: str, stand: Stature, turn: u64) -> Vec<Version> fails { Issue } {
+    let doc = parse(scene)?
+    let seed = std.hash.fnv1a(std.bytes.of_str(name)) ^ turn.wrapping_mul(7919)
+    let out: Vec<Version> = []
+    if is_lamp(doc, name) {
+        let .Some(w) = paintwork(doc, name) else { return out }
+        for k in shuffled(LAMPS.len(), seed, 100)[..6] {
+            let l = LAMPS[k]
+            let (a, now) = onward(scene, painted(scene, doc, name, [("emission", quote(l.1)), ("emission_strength", number(precise(w.glow.to_f64() * l.2)))])?)?
+            out.push(version(l.0, scene, if l.3 == 1.0 { a } else { edited(a, stretched(now, name, l.3, l.3, stand.above))?.0 }))
+        }
+        return out
+    }
+    if drawing_of(doc, name) is .Some(d) && text(object_of(doc, name), .Null, "material").is_empty() { return six_letterings(scene, doc, name, d.1, seed)? }
+    let families: Vec<str> = if stand.ground { ["floor", "floor", "floor", "floor", "floor", "floor"] } else { ["deep", "light", "metal", "natural", "pattern", "other"] }
+    let order = shuffled(6, seed, 200)
+    let builds = shuffled(BUILDS.len(), seed, 300)
+    let forms: Vec<(str, Vec<Change>)> = if stand.stays() { [] } else { forms_of(scene, doc, name)? }
+    let kinds = shuffled(forms.len(), seed, 400)
+    let whole = !text(object_of(doc, name), .Null, "material").is_empty() || parts_of(doc, name) is .Some(_) || keys_of(child(child(doc, "meshes"), text(object_of(doc, name), .Null, "shape"))).len() > 0
+    let worn = text(object_of(doc, name), .Null, "material")
+    for i in 0u64..6 {
+        let family = families[order[i]].clone()
+        let some: Vec<u64> = [k for k in 0..LOOKS.len() if LOOKS[k].0 == family && LOOKS[k].1 != worn]
+        let pick = shuffled(some.len(), seed, 500 + if stand.ground { 0 } else { order[i] * 50 })
+        let look = LOOKS[some[pick[if stand.ground { i } else { 0 }]]]
+        // Every other one gets another shape, if there are any, and the rest other proportions.
+        let how: str = ""
+        let text = scene.clone()
+        if !stand.stays() {
+            if i % 2 == 0 && i / 2 < forms.len() {
+                how = forms[kinds[i / 2]].0.clone()
+                text = edited(text, forms[kinds[i / 2]].1)?.0
+            } else {
+                let b = BUILDS[builds[i]]
+                how = b.0.clone()
+                text = edited(text, stretched(doc, name, b.1, b.2, stand.above))?.0
+            }
+        }
+        let now = parse(text)?
+        if whole { text = edited(text, clad(text, now, name, look, stand.size.z)?)?.0 }
+        out.push(version(named_both(how, if whole { look.1 } else { "" }), scene, text))
+    }
+    out
+}
+
+const TWEAKS: [(str, u64); 14] = [("lighter", 0), ("darker", 0), ("warmer", 1), ("cooler", 1), ("paler", 2), ("stronger", 2), ("glossier", 3), ("more matte", 3), ("taller", 4), ("lower", 4), ("wider", 5), ("slimmer", 5), ("larger", 6), ("smaller", 6)]
+
+/// One small step away. None where that would change nothing.
+priv fn tweaked(scene: str, doc: std.json.Value, name: str, what: str, stand: Stature) -> Option<str> fails { Issue } {
+    let builds: [(str, f64, f64); 6] = [("taller", 0.97, 1.2), ("lower", 1.03, 0.8), ("wider", 1.2, 0.98), ("slimmer", 0.82, 1.02), ("larger", 1.18, 1.18), ("smaller", 0.84, 0.84)]
+    for b in builds { if b.0 == what { return if stand.stays() { .None } else { .Some(edited(scene, stretched(doc, name, b.1, b.2, stand.above))?.0) } } }
+    let .Some(w) = paintwork(doc, name) else { return .None }
+    let c = w.color
+    let grey = (c.x + c.y + c.z) / 3.0
+    let fields: Vec<(str, str)> = []
+    if what == "glossier" || what == "more matte" {
+        let to = if what == "glossier" { w.roughness * 0.35 } else { std.f32.min(w.roughness * 1.6 + 0.15, 1.0) }
+        if w.glow > 0.0 || (to - w.roughness).abs() < 0.03 { return .None }
+        fields.push((w.roughness_field.clone(), number(tidy((to / std.f32.max(w.per, 1.0e-3)).to_f64(), 3))))
+    } else if w.glow > 0.0 && (what == "lighter" || what == "darker") {
+        fields.push(("emission_strength", number(precise((w.glow * (if what == "lighter" { 2.0 } else { 0.45 })).to_f64()))))
+    } else {
+        let to = if what == "lighter" { c.lerp(math.Vec3.ONE, 0.18).scale(1.2) } else if what == "darker" { c.scale(0.45) } else if what == "warmer" { v3(c.x * 1.25 + 0.02, c.y, c.z * 0.6) } else if what == "cooler" { v3(c.x * 0.65, c.y, c.z * 1.35 + 0.03) } else if what == "paler" { c.lerp(v3(grey, grey, grey), 0.55) } else { v3(grey, grey, grey).lerp(c, 1.6) }
+        let hex = hex_of(to)
+        // White gets no whiter, and grey no greyer.
+        let d = (hex_color(hex) ?? c).sub(c)
+        if d.length() < 0.02 { return .None }
+        fields.push((w.color_field.clone(), quote(hex)))
+    }
+    .Some(edited(scene, painted(scene, doc, name, fields)?)?.0)
+}
+
+/// One of them again, and five that are a small step away from it.
+pub fn six_near(scene: str, name: str, like: Version, stand: Stature, turn: u64) -> Vec<Version> fails { Issue } {
+    let (base, doc) = onward(scene, like.make)?
+    let seed = std.hash.fnv1a(std.bytes.of_str("$name ${like.name}")) ^ turn.wrapping_mul(7919)
+    let out: Vec<Version> = [Version { name: like.name.clone(), make: way_back(scene, base) }]
+    let used: Vec<u64> = []
+    // First one of each kind, and then whatever else there is.
+    for again in 0u64..2 { for k in shuffled(TWEAKS.len(), seed, 600) {
+        let t = TWEAKS[k]
+        if out.len() == 6 || again == 0 && listed(used, t.1) || again == 1 && listed(used, 100 + k) { continue }
+        if tweaked(base, doc, name, t.0, stand)? is .Some(text) {
+            used.push(t.1)
+            used.push(100 + k)
+            out.push(version(said(t.0), scene, text))
+        }
+    } }
+    out
+}
+
+// ---- Looks for all of the picture.
+
+priv fn look_as(name: str, written: str) -> Version { Version { name: name.clone(), make: [change(["look"], written)] } }
+
+/// Six looks, others on every turn. The one that the scene has stays as it is, with everything someone set about it.
+pub fn looks_of(doc: std.json.Value, turn: u64) -> Vec<Version> {
+    let page = turn % (1 + DRAWN.len() / 6)
+    if page > 0 { return [look_as(DRAWN[(page - 1) * 6 + i].0, DRAWN[(page - 1) * 6 + i].1) for i in 0u64..6] }
+    let own = child(doc, "look")
+    let now = read_look(own).style
+    let slow = child(own, "drawings")
+    let out: Vec<Version> = []
+    for x in STYLES {
+        let v = look_as(said(x), "{\"style\": ${quote(x)}${if slow.is_null() { "" } else { ", \"drawings\": ${slow.encode()}" }}}")
+        // Real light needs no look at all.
+        if x == now { v.make = [] } else if x == "real" && slow.is_null() { v.make = [Change { path: ["look"], text: .None }] }
+        out.push(move v)
+    }
+    out
+}
+
+/// That one again, and five that are a small step away from it.
+pub fn looks_near(doc: std.json.Value, like: Version, turn: u64) -> Vec<Version> {
+    let base: std.json.Value = if like.make.len() == 0 { child(doc, "look") } else if like.make[0].text is .Some(t) { parse(t) catch { Issue { .. } => .Null } } else { .Null }
+    let l = read_look(base)
+    // What it is called, and what is different: fields with their values, of which nothing takes one away.
+    let steps: Vec<(str, Vec<(str, str)>)> = []
+    let art = l.pixel > 0
+    if l.has_lines() {
+        steps.push(("Thinner lines", [("line", number(precise((l.line * 0.5).to_f64()))), ("inner_line", "")]))
+        if !art || l.line < 2.0 { steps.push(("Thicker lines", [("line", number(precise((l.line * 1.8).to_f64()))), ("inner_line", "")])) }
+        steps.push(if l.own_ink { ("Dark lines", [("line_color", quote("#1b1820"))]) } else { ("Lines in their own color", [("line_color", quote("own"))]) })
+        steps.push(("No lines", [("line", "0"), ("inner_line", "")]))
+        if !art { steps.push(if l.wobble > 0.0 { ("Steady lines", [("wobble", "0")]) } else { ("Lines by hand", [("wobble", "3")]) }) }
+        if !art && l.inner > 0.0 { steps.push(("Outlines only", [("inner_line", "0")])) }
+    } else {
+        let wide = if art { "1" } else { "3" }
+        steps.push(("With lines", [("line", wide.clone())]))
+        steps.push(("With soft lines", [("line", wide), ("line_color", quote("own"))]))
+        if !art { steps.push(("With lines by hand", [("line", "3"), ("wobble", "3")])) }
+    }
+    if !art { steps.push(("Large pixels", [("pixel", "4")])) }
+    if l.shading == STEPS || l.shading == PAPER {
+        steps.push(if l.steps < 8 { ("More steps", [("steps", "${l.steps + 1}")]) } else { ("Fewer steps", [("steps", "4")]) })
+        if l.pattern == 0 {
+            steps.push(("Hatched shadows", [("shadow_pattern", quote("hatch"))]))
+            steps.push(("Dotted shadows", [("shadow_pattern", quote("dots"))]))
+        } else {
+            steps.push(("Plain shadows", [("shadow_pattern", quote("none"))]))
+            steps.push(("Finer pattern", [("pattern_size", number(precise((l.pattern_size * 0.6).to_f64())))]))
+            steps.push(("Coarser pattern", [("pattern_size", number(precise((l.pattern_size * 1.7).to_f64())))]))
+        }
+    }
+    if l.shading == STEPS { for x in [("Warm shadows", "#b98a7a"), ("Blue shadows", "#6f8fc8"), ("Dark shadows", "#34345a"), ("Light shadows", "#c3bfe0")] { steps.push((x.0.clone(), [("shadow_color", quote(x.1))])) } }
+    if l.shading == PAPER { for x in [("Dark paper", "#20283c", "#f1ead8"), ("Brown paper", "#cfae84", "#2a1c12"), ("White paper", "#ffffff", "#101014")] { steps.push((x.0.clone(), [("paper_color", quote(x.1)), ("line_color", quote(x.2))])) } }
+    if art {
+        steps.push(("Larger pixels", [("pixel", "${std.num.min(l.pixel + (l.pixel + 1) / 2, 64)}")]))
+        if l.pixel > 2 { steps.push(("Smaller pixels", [("pixel", "${std.num.max(l.pixel * 2 / 3, 2)}")])) }
+        steps.push(if l.dither { ("Not dithered", [("dither", "false")]) } else { ("Dithered", [("dither", "true")]) })
+        for x in [("Eight colors", "8"), ("Pico-8", "\"pico-8\""), ("Sweetie 16", "\"sweetie-16\""), ("Nes", "\"nes\"")] { steps.push((x.0.clone(), [("colors", x.1.clone())])) }
+    } else if l.shading != PAPER { steps.push(("Few colors", [("colors", "12")])) }
+    let out: Vec<Version> = [Version { name: like.name.clone(), make: [c.clone() for c in like.make] }]
+    for k in shuffled(steps.len(), std.hash.fnv1a(std.bytes.of_str(like.name)) ^ turn.wrapping_mul(7919), 700) {
+        if out.len() == 6 { break }
+        let new: Vec<str> = [x.0.clone() for x in steps[k].1]
+        let fields: Vec<str> = ["${quote(f)}: ${child(base, f).encode()}" for f in keys_of(base) if position_of(new, f) is .None]
+        for x in steps[k].1 { if !x.1.is_empty() { fields.push("${quote(x.0)}: ${x.1}") } }
+        out.push(look_as(steps[k].0, "{${std.text.join(fields, ", ")}}"))
+    }
+    out
+}

@@ -1,0 +1,53 @@
+/// Parts of a picture.
+namespace kiln
+
+priv fn crop_said(text: str) -> str { match (read_region(text) catch { e => return "no: ${e.message}" }) { .Box { at } => "${at[0]} ${at[1]} ${at[2]} ${at[3]}", .Around { name } => "around $name" } }
+
+test "crop: four numbers or a name" {
+    assert crop_said("10,20,30,40") == crop_said("[10, 20, 30, 40]") && !crop_said("10,20,30,40").starts_with("no")
+    assert crop_said("big cup") == "around big cup" && crop_said("cup, left") == "around cup, left"
+    assert crop_said("30,20,10,40").starts_with("no") && crop_said("1,2,3").starts_with("no") && crop_said("-1,2,3,4").starts_with("no")
+    assert (read_closer("max") ?? 9.0) == 0.0 && (read_closer("2.5") ?? 9.0) == 2.5 && (read_closer("0.5") ?? 9.0) == 9.0 && (read_closer("x") ?? 9.0) == 9.0
+}
+
+priv const PAIR: str = r##"{"render": {"width": 96, "height": 64, "samples": 4}, "materials": {"m": {}, "r": {"color": "#c03020"}}, "camera": {"position": [0, -8, 2], "look_at": [0, 0, 1]}, "objects": [
+    {"name": "floor", "shape": "plane", "material": "m", "scale": 9}, {"name": "ball", "shape": "sphere", "material": "r", "position": [1, 0, 1], "scale": 0.5}]}"##
+
+test "crop: a part shows what the whole picture has there" {
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        open_gpu()?
+        let st = Stage {}
+        let script = open_script(parse(PAIR)?, ".", mut st.library)?
+        let j = Job { script: move script, framing: .None, width: 96, height: 64, quality: .Solid }
+        let whole = st.take(j, 0.0)?
+        let c = st.crop_of(j, .Box { at: [40.0, 10.0, 80.0, 50.0] }, 1.0, [0.0])?
+        j.crop = .Some(c)
+        let part = st.take(j, 0.0)?
+        assert j.size() == (40, 40) && part.pixels.len() == 40 * 40 * 4 && part.first.len() == 40 * 40
+        let (off, most) = (0u64, 0i64)
+        for y in 0u64..40 { for x in 0u64..40 {
+            assert part.first[y * 40 + x].object == whole.first[(y + 10) * 96 + x + 40].object
+            // An edge can fall a hair to the side.
+            for k in 0u64..3 {
+                let (a, b) = (part.pixels[(y * 40 + x) * 4 + k].to_i64(), whole.pixels[((y + 10) * 96 + x + 40) * 4 + k].to_i64())
+                if (a - b).abs() > 4 { off += 1 }
+                most = std.num.max(most, (a - b).abs())
+            }
+        } }
+        if off > 0 { std.test.fail_msg("$off numbers are different, by up to $most") }
+
+        // An object, as large as it gets.
+        let near = st.crop_of(j, .Around { name: "ball" }, 0.0, [0.0])?
+        assert near.closer > 2.0 && near.x0 > 48 && near.x1 <= 96
+        j.crop = .Some(near)
+        let close = st.take(j, 0.0)?
+        let (w, h) = j.size()
+        assert close.pixels.len() == w.to_u64() * h.to_u64() * 4 && (w >= 94 || h >= 62)
+        assert close.first[(h.to_u64() / 2) * w.to_u64() + w.to_u64() / 2].object == 1
+        let lost = st.crop_of(j, .Around { name: "bal" }, 0.0, [0.0]) catch { Usage { message } => {
+            assert message.contains("did you mean \"ball\"")
+            return
+        }, _ => { return } }
+        std.test.fail_msg("found ${lost.x0}")
+    }
+}

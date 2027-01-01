@@ -1,0 +1,351 @@
+/// The window's work without a window: as long as none is open, showing things does nothing. The pictures are made on
+/// the real GPU.
+namespace kiln
+
+const STILL_LIFE: str = r##"{"render": {"width": 300, "height": 200, "samples": 4}, "materials": {"m": {}}, "camera": {"position": [0, -6, 2], "look_at": [0, 0, 0.5]}, "objects": [
+    {"name": "f", "shape": "plane", "material": "m", "scale": 6}, {"name": "b", "shape": "box", "material": "m", "position": [0, 0, 0.5]}], "animate": {"objects.b.rotation": {"0s": [0, 0, 0], "2s": [0, 0, 90]}}}"##
+
+pub fn started(a: Args) -> Showing needs { Gpu, Window, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, std.sys.IoError, GpuError } {
+    let (written, dir) = read_text(a)?
+    let doc = doc_of(written, a)?
+    let st = Stage {}
+    let (j, film) = st.unroll(doc, dir, first_sets(a), a, false)?
+    let s = show_job(move st, move j, sources_of(.Some(a.words[1].clone()), doc, dir), 0.0, written, doc)?
+    if move film is .Some(r) { s.show_film(move r) }
+    open_gpu()?
+    s.act(Deed { kind: SIZE, x: 960.0, y: 640.0 }, 0)?
+    move s
+}
+
+pub fn write_down(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+pub const SECOND: u64 = 1_000_000_000
+
+test "window: a rough picture first, then finer ones until it is done" {
+    provide { std.sys.Host, Gpu, Window, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-window-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(folder)?
+        defer std.sys.Fs.remove_tree(folder)?
+        let path = "$folder/s.json"
+        write_down(path, STILL_LIFE)?
+        let a = Args { words: ["window", path.clone()] }
+        let s = started(a)?
+        assert s.step(1)?
+        assert s.samples == 1 && !s.finished
+        // It waits a moment for hands that may go on.
+        assert !s.step(2)? && s.still is .None
+        let rounds: u64 = 0
+        while !s.finished && rounds < 10_000 {
+            let _ = s.step(SECOND)?
+            rounds += 1
+        }
+        assert s.finished && s.samples == 4
+
+        // The box is in the middle. Going around it keeps it there, and going back ends where it began.
+        let was = s.camera
+        s.act(Deed { kind: TURN, x: 0.5, y: 0.5, dx: 0.3, dy: 0.1 }, 2 * SECOND)?
+        assert s.due && !s.finished
+        let held = s.pivot ?? math.Vec3.ZERO
+        assert held.z > 0.1 && held.length() < 1.2
+        let own = s.own ?? was
+        assert own.position.x < -1.0 && own.position.z > was.position.z
+        s.act(Deed { kind: HOME }, 3 * SECOND)?
+        assert s.own is .None
+        assert s.step(3 * SECOND + FLIGHT_NANOS)?
+        assert near_to(s.view(4 * SECOND).position, was.position, 1.0e-4)
+
+        // Twice on the box goes there, twice on nothing goes back.
+        s.act(Deed { kind: GO_TO, x: 0.5, y: 0.5 }, 5 * SECOND)?
+        assert near_to((s.own ?? was).look_at, s.world.things[1].bounds.center(), 1.0e-3)
+        s.act(Deed { kind: GO_TO, x: 0.5, y: 0.01 }, 7 * SECOND)?
+        assert s.own is .None
+
+        // Playing goes in circles, and starts from where it was.
+        s.act(Deed { kind: SEEK, x: 1.5 }, 8 * SECOND)?
+        assert s.time == 1.5
+        s.act(Deed { kind: PLAY }, 10 * SECOND)?
+        assert s.step(11 * SECOND)?
+        assert (s.time - 0.5).abs() < 1.0e-6
+        s.act(Deed { kind: PLAY }, 11 * SECOND)?
+
+        // An edit shows, and keeps one's place. A mistake is told only when it lasts, and leaves the picture alone.
+        s.act(Deed { kind: TURN, x: 0.5, y: 0.5, dx: 0.1 }, 12 * SECOND)?
+        let mine = (s.own ?? was).position
+        write_down(path, STILL_LIFE.replace("[0, 0, 0.5]}]", "[0, 0, 1.75]}]"))?
+        s.follow_files(a, 13 * SECOND)
+        assert (s.world.things[1].bounds.center().z - 1.75).abs() < 1.0e-4 && s.due
+        assert near_to((s.own ?? was).position, mine, 1.0e-6)
+        write_down(path, "{\"objects\": [")?
+        s.follow_files(a, 14 * SECOND)
+        assert !s.complaining
+        s.follow_files(a, 15 * SECOND)
+        assert s.complaining && s.world.things.len() == 2
+        write_down(path, STILL_LIFE)?
+        s.follow_files(a, 16 * SECOND)
+        assert !s.complaining && (s.world.things[1].bounds.center().z - 0.5).abs() < 1.0e-4
+    }
+}
+
+/// How far apart two pictures are, on average.
+priv fn unlikeness(a: [u8], b: [u8]) -> f64 {
+    let sum: u64 = 0
+    for i in 0..a.len() { sum += (std.num.max(a[i], b[i]) - std.num.min(a[i], b[i])).to_u64() }
+    sum.to_f64() / a.len().to_f64()
+}
+
+/// How far the picture is from `good` when the camera has moved that many times, and ends where `p` is.
+priv fn off_after(p: Params, moves: u64, good: Vec<u8>) -> f64 needs { Gpu, std.sys.Clock, std.tasks.Tasks } fails { GpuError } {
+    let was: Vec<Params> = []
+    let out: Vec<u8> = []
+    for i in 0..moves {
+        let q = p
+        q.cam_pos = p.cam_pos.add(p.cam_right.scale((moves - 1 - i).to_f32() * 0.04))
+        let l = light_for(q, (q.width, q.height), was, [], 16, i.to_u32() + 1)?
+        was = [l]
+        sharpened(q)?
+        out = developed(q, 1.0, 0)?
+    }
+    unlikeness(good, out)
+}
+
+test "window: pictures go on with the light of those before while the camera moves" {
+    provide { std.sys.Host, Gpu, std.tasks.PoolTasks } {
+        let (_, _, p) = prepare(STILL_LIFE)?
+        p.width = 320
+        p.height = 208
+        p.guides = 1
+        let e = effort(p.width, p.height)
+        p.across = e.across.to_u32()
+        e.even(256)
+        if Gpu.begin(p.width, p.height) != 0 { fail GpuError { message: "no memory" } }
+        let _ = trace(p, e.units(0, 1), mut e)?
+        e.settle()
+        assert Gpu.count(e.done) == 0
+        let good = developed(p, 1.0, 0)?
+        let first = off_after(p, 1, good)?
+        let later = off_after(p, 12, good)?
+        assert first < 8.0
+        assert later < first * 0.8
+        // Whatever was somewhere else is of no use, and does no harm.
+        let q = p
+        q.cam_pos = p.cam_pos.add(p.cam_fwd.scale(-40.0))
+        let far = light_for(q, (q.width, q.height), [], [], 16, 3)?
+        let _ = light_for(p, (p.width, p.height), [far], [], 16, 1)?
+        sharpened(p)?
+        assert unlikeness(good, developed(p, 1.0, 0)?) < first * 1.5
+    }
+}
+
+/// The same with a box that slides, and ends where the scene has it. `told` says whether anyone tells where it was.
+priv fn off_sliding(told: bool, good: Vec<u8>) -> f64 needs { Gpu, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Issue, Invalid, BadMesh, std.sys.IoError, GpuError } {
+    let was: Vec<Params> = []
+    let places: Vec<Option<math.Transform>> = []
+    let out: Vec<u8> = []
+    for i in 0u64..10 {
+        let (_, w, p) = prepare(STILL_LIFE.replace("\"position\": [0, 0, 0.5]}], ", "\"position\": [${(9 - i).to_f64() * 0.1}, 0, 0.5]}], "))?
+        p.width = 320
+        p.height = 208
+        let placed: Vec<math.Transform> = if i > 0 && told { w.places_then(places) } else { [] }
+        places = w.places_now()
+        was = [light_for(p, (p.width, p.height), was, placed, 12, i.to_u32() + 1)?]
+        sharpened(p)?
+        out = developed(p, 1.0, 0)?
+    }
+    unlikeness(good, out)
+}
+
+test "window: pictures go on with the light on things that move" {
+    provide { std.sys.Host, Gpu, std.tasks.PoolTasks } {
+        let (_, _, p) = prepare(STILL_LIFE)?
+        p.width = 320
+        p.height = 208
+        p.guides = 1
+        let e = effort(p.width, p.height)
+        p.across = e.across.to_u32()
+        e.even(256)
+        if Gpu.begin(p.width, p.height) != 0 { fail GpuError { message: "no memory" } }
+        let _ = trace(p, e.units(0, 1), mut e)?
+        e.settle()
+        assert Gpu.count(e.done) == 0
+        let good = developed(p, 1.0, 0)?
+        assert off_sliding(true, good)? < off_sliding(false, good)?
+    }
+}
+
+const POLE: str = r##"{"render": {"exposure": 0}, "camera": {"position": [0, -6, 4], "look_at": [0, 0, 0]}, "environment": {"strength": 0.05}, "lights": [{"type": "sun", "direction": [1, 0.4, -1], "power": 2}],
+    "materials": {"m": {}}, "objects": [{"name": "f", "shape": "plane", "material": "m", "scale": 9}, {"name": "b", "shape": "box", "material": "m", "position": [-1.5, 0, 1.5], "scale": [0.15, 0.15, 3]}]}"##
+
+test "window: the sun's shadows are as sharp as the picture, however small that of the light" {
+    provide { std.sys.Host, Gpu, std.tasks.PoolTasks } {
+        let (_, _, p) = prepare(POLE)?
+        p.width = 320
+        p.height = 208
+        p.guides = 1
+        let e = effort(p.width, p.height)
+        p.across = e.across.to_u32()
+        e.even(64)
+        if Gpu.begin(p.width, p.height) != 0 { fail GpuError { message: "no memory" } }
+        let _ = trace(p, e.units(0, 1), mut e)?
+        e.settle()
+        assert Gpu.count(e.done) == 0
+        let good = developed(p, 1.0, 0)?
+        // The very first picture, and light for one pixel in 64.
+        let l = light_for(p, (80, 52), [], [], 1, 1)?
+        sharpened(p)?
+        let mine = developed(p, 1.0, 0)?
+        let far: u64 = 0
+        let dark: u64 = 0
+        // Without the sky, and what stands before it.
+        for i in good.len() / 4..good.len() {
+            if std.num.max(mine[i], good[i]) - std.num.min(mine[i], good[i]) > 40 { far += 1 }
+            if good[i] < 100 { dark += 1 }
+        }
+        assert dark > 500 && far * 8 < dark
+        // What is left for finding out how bright that is, is small and has the sun on it.
+        let little: Vec<f32> = Vec.filled(l.width.to_u64() * l.height.to_u64() * 4, 0.0)
+        Gpu.film(mut little)
+        let corner = (l.width.to_u64() * l.height.to_u64() - 1) * 4
+        assert little[corner] > 0.0 && little[1] > 0.0
+    }
+}
+
+test "window: plain, or plain only while something moves" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-views-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(folder)?
+        defer std.sys.Fs.remove_tree(folder)?
+        let path = "$folder/s.json"
+        write_down(path, STILL_LIFE)?
+        let a = Args { words: ["window", path.clone()] }
+        let s = started(a)?
+        s.handle(Deed { kind: VIEW, held: VIEW_PLAIN }, a, 1)?
+        assert s.is_plain(true) && s.is_plain(false)
+        assert s.step(1)? && !s.finished
+        // There is no light to wait for.
+        for _ in 0u64..100 { if !s.finished { let _ = s.step(SECOND)? } }
+        assert s.finished
+        s.handle(Deed { kind: VIEW, held: VIEW_WHEN_STILL }, a, 2 * SECOND)?
+        assert !s.is_plain(true) && s.is_plain(false)
+        assert s.step(2 * SECOND)?
+        assert !s.finished
+        for _ in 0u64..1000 { if !s.finished { let _ = s.step(4 * SECOND)? } }
+        assert s.finished
+        s.handle(Deed { kind: VIEW, held: VIEW_RENDERED }, a, 5 * SECOND)?
+        assert !s.is_plain(false) && s.due
+        // --fast is only for Macs so far.
+        if !(std.os.target() is .MacOs) { return }
+        // What a film without rays shows, which is done with one look.
+        s.handle(Deed { kind: VIEW, held: VIEW_FILM }, a, 6 * SECOND)?
+        assert s.is_filmed() && s.step(6 * SECOND)?
+        for _ in 0u64..100 { if !s.finished { let _ = s.step(8 * SECOND)? } }
+        assert s.finished
+    }
+}
+
+test "window: turning goes around what is touched, or else around the scene" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-hub-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(folder)?
+        defer std.sys.Fs.remove_tree(folder)?
+        let path = "$folder/s.json"
+        write_down(path, STILL_LIFE.replace("[0, 0, 0.5]}]", "[0, 0, 0.5]}, {\"name\": \"c\", \"shape\": \"box\", \"material\": \"m\", \"position\": [1.5, 0, 0.25], \"scale\": 0.5}]"))?
+        let a = Args { words: ["window", path.clone()] }
+        let s = started(a)?
+        // Wherever the pointer is.
+        s.act(Deed { kind: TURN, x: 0.5, y: 0.5, dx: 0.01 }, SECOND)?
+        let middle = s.pivot ?? math.Vec3.ZERO
+        s.act(Deed { kind: TURN, x: 0.1, y: 0.9, dx: 0.01 }, 3 * SECOND)?
+        assert near_to(middle, s.world.subject([]).center(), 1.0e-3) && near_to(s.pivot ?? math.Vec3.ZERO, middle, 1.0e-3)
+        let at = place_of(s.params(s.view(4 * SECOND), s.width, s.height), v3(1.5, 0.0, 0.25)) ?? (0.0, 0.0)
+        s.handle(Deed { kind: PRESS, x: at.0, y: at.1 }, a, 4 * SECOND)?
+        s.handle(Deed { kind: TAP, x: at.0, y: at.1 }, a, 4 * SECOND)?
+        s.act(Deed { kind: TURN, x: 0.1, y: 0.9, dx: 0.01 }, 6 * SECOND)?
+        assert near_to(s.pivot ?? math.Vec3.ZERO, v3(1.5, 0.0, 0.25), 1.0e-3)
+        // Close up, around what is in the middle of the picture.
+        s.let_go()
+        for i in 0u64..12 { s.act(Deed { kind: NEARER, x: at.0, y: at.1, dx: 0.2 }, 7 * SECOND + i)? }
+        s.act(Deed { kind: TURN, x: 0.1, y: 0.9, dx: 0.01 }, 9 * SECOND)?
+        assert (s.pivot ?? math.Vec3.ZERO).sub(middle).length() > 0.3
+    }
+}
+
+test "window: where one looks from becomes the scene's camera, and one can go to what is touched" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-camera-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(folder)?
+        defer std.sys.Fs.remove_tree(folder)?
+        let path = "$folder/s.json"
+        write_down(path, STILL_LIFE.replace("\"look_at\": [0, 0, 0.5]}", "\"look_at\": [0, 0, 0.5], \"orbit\": [20, 0], \"focus_distance\": 9}"))?
+        let a = Args { words: ["window", path.clone()] }
+        let s = started(a)?
+        let first = s.view(0)
+        // Nothing is touched, so there is nothing to go to.
+        s.act(Deed { kind: GO_TO, held: 1, x: 0.5, y: 0.5 }, SECOND)?
+        assert s.own is .None
+        let at = place_of(s.params(s.view(2 * SECOND), s.width, s.height), v3(0.0, 0.0, 0.5)) ?? (0.0, 0.0)
+        s.handle(Deed { kind: PRESS, x: at.0, y: at.1 }, a, 2 * SECOND)?
+        s.handle(Deed { kind: TAP, x: at.0, y: at.1 }, a, 2 * SECOND)?
+        s.handle(Deed { kind: GO_TO, held: 1, x: 0.5, y: 0.5 }, a, 3 * SECOND)?
+        let there = s.view(6 * SECOND)
+        assert near_to(there.look_at, v3(0.0, 0.0, 0.5), 1.0e-3) && there.position.sub(first.position).length() > 0.5
+        s.handle(Deed { kind: SET_CAMERA }, a, 7 * SECOND)?
+        let now = s.view(12 * SECOND)
+        assert near_to(now.position, there.position, 1.0e-3) && near_to(now.look_at, there.look_at, 1.0e-3)
+        assert child(child(s.plain, "camera"), "orbit").is_null() && s.steps[0].name == "Move Camera"
+        assert s.own is .None
+        s.handle(Deed { kind: UNDO }, a, 13 * SECOND)?
+        assert near_to(s.view(20 * SECOND).position, first.position, 1.0e-3)
+        // Keys that move it would go on counting.
+        let moving = parse("{\"camera\": {}, \"animate\": {\"camera.position\": {\"0s\": [0, 0, 0]}}}")?
+        assert there.as_camera(moving) is .None
+    }
+}
+
+test "window: keys fly, and fingers look around meanwhile" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-fly-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(folder)?
+        defer std.sys.Fs.remove_tree(folder)?
+        let path = "$folder/s.json"
+        write_down(path, STILL_LIFE)?
+        let a = Args { words: ["window", path.clone()] }
+        let s = started(a)?
+        let from_ = s.view(SECOND)
+        s.handle(Deed { kind: FLY, held: KEY_FORWARDS }, a, SECOND)?
+        for i in 1u64..11 { assert s.step(SECOND + i * SECOND / 50)? }
+        let there = s.view(2 * SECOND)
+        let by = there.position.sub(from_.position)
+        assert by.length() > 0.05 && by.z.abs() < 1.0e-4 && near_to(axes(there).fwd, axes(from_).fwd, 1.0e-4)
+        s.handle(Deed { kind: TURN, x: 0.5, y: 0.5, dx: 0.1 }, a, SECOND + 210_000_000)?
+        let turned = s.view(2 * SECOND)
+        assert near_to(turned.position, there.position, 1.0e-4) && axes(turned).fwd.dot(axes(there).fwd) < 0.99
+        s.handle(Deed { kind: FLY }, a, SECOND + 220_000_000)?
+        for i in 12u64..50 { let _ = s.step(SECOND + i * SECOND / 50)? }
+        let rest = s.view(2 * SECOND)
+        assert !s.wings.going()
+        // Nothing goes on by itself, and fingers go around things again.
+        let _ = s.step(3 * SECOND)?
+        assert near_to(s.view(3 * SECOND).position, rest.position, 1.0e-6)
+        s.handle(Deed { kind: TURN, x: 0.5, y: 0.5, dx: 0.1 }, a, 3 * SECOND)?
+        assert s.view(3 * SECOND).position.sub(rest.position).length() > 0.05
+        // Esc goes back to where the scene has its camera.
+        s.handle(Deed { kind: BACK }, a, 4 * SECOND)?
+        assert near_to(s.view(5 * SECOND).position, from_.position, 1.0e-4)
+        // A key that is down when nobody can see the window doesn't fly on.
+        s.handle(Deed { kind: FLY, held: KEY_UP }, a, 6 * SECOND)?
+        s.handle(Deed { kind: SEEN }, a, 6 * SECOND)?
+        assert !s.wings.going()
+    }
+}
+
+test "window: every file of a scene is watched" {
+    provide { std.sys.MemFs } {
+        let doc = parse("{\"meshes\": {\"a\": {\"file\": \"m/a.glb\"}}, \"environment\": {\"image\": \"sky.hdr\"}, \"objects\": [{\"name\": \"b.png.not\"}]}")?
+        let paths: Vec<str> = [o.path.clone() for o in sources_of(.Some("x/s.json"), doc, "x")]
+        assert paths == ["x/s.json", "x/m/a.glb", "x/sky.hdr"]
+    }
+}

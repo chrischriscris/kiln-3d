@@ -1,0 +1,563 @@
+/// The app around the window: it opens on empty space, puts things in, and goes from one scene to another. Scenes are
+/// plain files in a folder. An empty one becomes a file with its first change, so that looking around leaves nothing.
+namespace kiln
+
+/// What a new scene has: light, and a floor with lines a metre apart. Those through the middle are red across and green
+/// along.
+pub const BARE: str = r##"{
+  "render": {"width": 1600, "height": 1000, "samples": 128, "exposure": 1.3},
+  "environment": {"sky": {"sun_height": 34, "sun_turn": -78, "sun_size": 5, "haze": 0.6}},
+  "materials": {
+    "grid": {"color": "#d8482c", "roughness": 0.95, "layers": [
+      {"name": "along", "pattern": "stripes", "size": 100, "cover": 0.0004, "position": [-0.02, 0, 0], "color": "#4f8f3a"},
+      {"name": "lines", "pattern": "bricks", "size": [100, 100], "gap": 0.04, "shift": 0, "color": "#ffffff"},
+      {"name": "squares", "pattern": "bricks", "size": [1, 1], "gap": 0.016, "shift": 0, "color": "#cdc4b7"}]}
+  },
+  "objects": [
+    {"name": "floor", "shape": "plane", "material": "grid", "scale": 4000}
+  ],
+  "camera": {"position": [4.6, -6.6, 2.55], "look_at": [0, 0, 0.68], "fov": 36}
+}
+"##
+
+/// What can be put in, in the order that the window has them.
+pub const THINGS: [str; 7] = ["box", "ball", "cylinder", "cone", "ring", "light", "text"]
+const CLAY: str = "{\"color\": \"#d9825f\", \"roughness\": 0.5}"
+const BULB: str = "{\"color\": \"#ffffff\", \"emission\": \"#fff0dc\", \"emission_strength\": 300}"
+
+/// Where scenes are, what is remembered about them, and what came with the app.
+pub struct Home {
+    scenes: str
+    memory: str
+    examples: str
+    /// The file of the scene in the window.
+    path: str
+    /// This program, for the agent to use.
+    me: str = "kiln"
+    /// Where the programs of `AGENTS` are, as far as that is known.
+    programs: Vec<str> = ["", ""]
+    /// Whether its picture was kept, as it is now.
+    pictured: bool = false
+    /// The film that this scene was opened from, which of its shots that was, and the moment there.
+    film: Option<(str, u64, f64)> = .None
+    talk: Talk = Talk {}
+    /// Whether the agent is at work, at what, and whether it said that it is done.
+    busy: bool = false
+    doing: str = ""
+    over: bool = false
+    /// The tools it is using, and what to say once they worked.
+    calls: Vec<Call> = []
+    /// What it is thinking ("thought") or saying ("mate") right now, and whether there is more to show than that.
+    live: str = ""
+    live_of: str = ""
+    unshown: bool = false
+    /// Whether the conversation offers to compare.
+    differs: bool = false
+    /// What the conversation shows as touched.
+    about: str = ""
+    /// What the agents can think with, when that was written down, and what was chosen for each of them.
+    roster: Roster = Roster {}
+    roster_at: i64 = 0
+    choices: Vec<Chosen> = [Chosen {}, Chosen {}]
+    office: Office = Office {}
+    computers: Computers = Computers {}
+    /// The list as the window has it, and when to look again whether someone changed it.
+    listed: str = ""
+    /// Where Intel's denoiser is, as far as pictures know, and whether someone is getting it.
+    sieve: str = ""
+    fetching: bool = false
+    look: u64 = 0
+}
+
+/// 1, 2 or 5, or one of those with zeros: whatever is nearest below.
+pub fn round_length(x: f32) -> f32 {
+    let ten = std.f32.exp2(std.f32.floor(std.f32.log10(std.f32.max(x, 1.0e-6))) * std.f32.log2(10.0))
+    let k = x / ten
+    ten * (if k >= 4.99 { 5.0 } else if k >= 1.99 { 2.0 } else { 1.0 })
+}
+
+/// Whether something of this size at `at` would stand in another thing. Floors and rooms don't count.
+priv fn Showing.taken(s: Showing, at: math.Vec3, size: f32, now: u64) -> bool {
+    let r = size * 0.55
+    for i in 0..s.world.things.len() {
+        if s.surrounds(i, now) { continue }
+        let b = s.world.things[i].bounds
+        if b.max.x > at.x - r && b.min.x < at.x + r && b.max.y > at.y - r && b.min.y < at.y + r && b.max.z > at.z + 0.01 * size && b.min.z < at.z + size { return true }
+    }
+    false
+}
+
+/// Whether something of this size would stand on what is below `at`, where one can see it.
+priv fn Showing.stands(s: Showing, p: Params, at: math.Vec3, size: f32, now: u64) -> bool needs { Gpu } fails { GpuError } {
+    let .Some(foot) = place_of(p, at) else { return false }
+    let top = at.add(v3(0.0, 0.0, size))
+    let .Some(head) = place_of(p, top) else { return false }
+    for q in [foot, head] { if q.0 < 0.03 || q.0 > 0.97 || q.1 < 0.03 || q.1 > 0.97 { return false } }
+    let .Some(f) = s.hit(foot.0, foot.1, now)? else { return false }
+    if f.p.sub(at).length() > size * 0.3 { return false }
+    if s.hit(head.0, head.1, now)? is .Some(b) { b.p.sub(p.cam_pos).length() > top.sub(p.cam_pos).length() } else { true }
+}
+
+/// Where a new thing goes: on what is at this place in the picture, and how large it should be there.
+pub fn Showing.room_for(s: Showing, x: f32, y: f32, exactly: bool, now: u64) -> (math.Vec3, f32) needs { Gpu } fails { GpuError } {
+    let v = s.view(now)
+    let p = s.params(v, s.width, s.height)
+    if p.frontal() { return s.front_spot(p, x, y, exactly, now) }
+    let at = meets(p, x, y, math.Vec3.ZERO, math.Vec3.Z) ?? v3(v.look_at.x, v.look_at.y, 0.0)
+    // A wall is no place to stand, so look further down for what is before it.
+    for k in 0u64..6 {
+        let .Some(f) = s.hit(x, y + (0.95 - y) * k.to_f32() / 6.0, now)? else { continue }
+        if f.n.z > 0.7 || exactly {
+            at = f.p
+            break
+        }
+    }
+    let size = round_length(0.22 * (if v.tall > 0.0 { v.tall } else { 2.0 * at.sub(v.position).length() * std.f32.tan(v.fov * std.f32.PI / 360.0) }))
+    if exactly { return (at, size) }
+    // In the middle, or as near to it as there is room. Half of its size apart, so that numbers are round and things
+    // line up, and rather beside or behind another thing than before it.
+    let right = v3(p.cam_right.x, p.cam_right.y, 0.0).normalize_or_zero()
+    let back = v3(p.cam_fwd.x, p.cam_fwd.y, 0.0).normalize_or_zero()
+    let half = size * 0.5
+    let free: Vec<(f32, math.Vec3)> = []
+    for k in 0i32..225 {
+        let q = v3((std.f32.round(at.x / half) + (k % 15 - 7).to_f32()) * half, (std.f32.round(at.y / half) + (k / 15 - 7).to_f32()) * half, at.z)
+        let way = q.sub(at)
+        let deep = way.dot(back)
+        if !s.taken(q, size * 1.3, now) { free.push((std.f32.hypot(way.dot(right), deep * (if deep > 0.0 { 1.4 } else { 2.2 })), q)) }
+    }
+    free.sort_by() { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    for i in 0..std.num.min(free.len(), 40) { if s.stands(p, free[i].1, size, now)? { return (free[i].1, size) } }
+    (at, size)
+}
+
+priv fn names_of(doc: std.json.Value) -> Vec<str> {
+    let all = child(doc, "objects")
+    [if all.at_view(i) is .Some(o) { text(o, .Null, "name") } else { "" } for i in 0..all.len()]
+}
+
+/// The name of a material that looks like `written`, and the change that adds it if there is none.
+priv fn material_for(doc: std.json.Value, name: str, written: str) -> (str, Vec<Change>) {
+    let all = child(doc, "materials")
+    let wanted = (try { parse(written)? } catch { Issue { .. } => .Null }).encode()
+    for k in keys_of(all) { if child(all, k).encode() == wanted { return (k.clone(), []) } }
+    let new = free_name(keys_of(all), name)
+    (new.clone(), [change(["materials", new], written)])
+}
+
+priv fn spot_text(at: math.Vec3, size: f32) -> str {
+    let places = places_for(math.Vec3.ONE.scale(size))
+    listed_text([tidy(at.x.to_f64(), places), tidy(at.y.to_f64(), places), tidy(at.z.to_f64(), places)])
+}
+
+/// Puts a new thing in the scene and touches it. With `exactly` it goes to that place in the picture, else near it.
+pub fn Showing.put_in(mut s: Showing, which: u64, x: f32, y: f32, exactly: bool, a: Args, now: u64) needs { Gpu, Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { GpuError } {
+    if which >= THINGS.len() || s.width == 0 { return }
+    if THINGS[which] == "text" { return s.put_words(x, y, exactly, a, now)? }
+    if THINGS[which] != "light" && s.has_parts_out() && s.put_part(which, x, y, exactly, a, now)? { return }
+    let (at, size) = s.room_for(x, y, exactly, now)?
+    // In front of all else, with its middle there.
+    if s.params(s.view(now), s.width, s.height).frontal() { at = at.sub(v3(0.0, size * 0.5, size * 0.5)) }
+    let kind = THINGS[which]
+    let name = free_name(names_of(s.plain), kind)
+    let shape = (["box", "sphere", "cylinder", "cone", "torus", "sphere"])[which]
+    let lamp = kind == "light"
+    let (material, make) = material_for(s.plain, if lamp { "lamp" } else { "clay" }, if lamp { BULB } else { CLAY })
+    let k = size.to_f64()
+    let scale = if lamp { number(precise(k * 0.2)) } else if kind == "box" || kind == "ball" { number(precise(k)) } else if kind == "ring" { number(precise(k)) } else { listed_text([precise(k * 0.6), precise(k * 0.6), precise(k)]) }
+    // A light hangs, everything else stands.
+    let stands = if lamp { at.add(v3(0.0, 0.0, size * 1.5)) } else { at }
+    let foot = if lamp { "" } else { "\"anchor\": \"bottom\", " }
+    make.push(change(["objects", name.clone()], "{\"name\": ${quote(name)}, \"shape\": ${quote(shape)}, \"material\": ${quote(material)}, $foot\"position\": ${spot_text(stands, size)}, \"scale\": $scale}"))
+    if s.make("Add ${said(name)}", name, make, a, now) { s.take(name) }
+}
+
+/// What to multiply a model's size with, if whoever wrote the file took centimetres or millimetres for metres.
+pub fn right_units(long: f32) -> f64 {
+    if long <= 0.0 || long > 0.02 && long < 40.0 { return 1.0 }
+    for k in [0.01f64, 0.001, 0.0254, 100.0, 1000.0] { if long.to_f64() * k > 0.05 && long.to_f64() * k < 5.0 { return k } }
+    1.0
+}
+
+/// Puts the model of a file in the scene. A copy of the file goes next to the scene, so that both stay together.
+pub fn Showing.put_model(mut s: Showing, file: str, x: f32, y: f32, exactly: bool, a: Args, now: u64) needs { Gpu, Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { GpuError } {
+    let leaf = std.path.file_name(file) ?? "model.glb"
+    let stem = leaf[..leaf.len() - std.num.min(leaf.len(), 4)].clone()
+    let .Some(copy) = s.bring(file, "Models") else { return }
+    let (at, size) = s.room_for(x, y, exactly, now)?
+    let word = std.text.join(words_of(stem), "_")
+    let meshes = keys_of(child(s.plain, "meshes"))
+    let mesh = free_name(meshes, if word.is_empty() { "model" } else { word })
+    // The same file again is the same mesh.
+    let known = false
+    for m in meshes { if text(child(child(s.plain, "meshes"), m), .Null, "file") == copy {
+        mesh = m.clone()
+        known = true
+    } }
+    let name = free_name(names_of(s.plain), mesh)
+    let make: Vec<Change> = if known { [] } else { [change(["meshes", mesh.clone()], "{\"file\": ${quote(copy)}}")] }
+    let wears: str = ""
+    if !leaf.ends_with(".glb") {
+        let (m, more) = material_for(s.plain, "clay", CLAY)
+        for c in more { make.push(c.clone()) }
+        wears = "\"material\": ${quote(m)}, "
+    }
+    make.push(change(["objects", name.clone()], "{\"name\": ${quote(name)}, \"shape\": ${quote(mesh)}, $wears\"anchor\": \"bottom\", \"position\": ${spot_text(at, size)}}"))
+    if !s.make("Add ${said(name)}", name, make, a, now) { return }
+    s.take(name)
+    let .Some(i) = s.touched() else { return }
+    let b = s.world.things[i].bounds.size()
+    let long = std.f32.max(b.x, std.f32.max(b.y, b.z))
+    let k = right_units(long)
+    if k == 1.0 { return }
+    if s.make("Resize ${said(name)}", name, [change(["objects", name.clone(), "scale"], number(k))], a, now) {
+        // Both are one step for whoever undoes it.
+        let second = s.steps.pop() catch { std.NotFound { .. } => return }
+        let first = s.steps.pop() catch { std.NotFound { .. } => return }
+        for c in first.make { second.make.push(c.clone()) }
+        let held: Option<(Vec<Vec<str>>, Vec<Vec<str>>)> = if second.mine is .Some(b) && first.mine is .Some(a) { .Some((copied_marks(b.0), copied_marks(a.1))) } else { .None }
+        s.steps.push(Step { name: first.name.clone(), object: name.clone(), make: second.make.clone(), mine: move held })
+        s.tell_steps()
+        s.take(name)
+        Window.note(std.bytes.of_str("The file says ${length_said(long)}. Kiln read that as ${length_said((long.to_f64() * k).to_f32())}."))
+    }
+}
+
+// ---- Scenes.
+
+/// A file in the folder that isn't there yet.
+priv fn free_file(folder: str, name: str) -> str needs { std.sys.Fs } {
+    let n: u64 = 1
+    let path = std.path.join(folder, "$name.json")
+    while std.sys.Fs.exists(path) ?? false {
+        n += 1
+        path = std.path.join(folder, "$name $n.json")
+    }
+    path
+}
+
+/// Whether two names differ only in capitals.
+priv fn same_letters(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a.byte(i) != b.byte(i) && (a.byte(i) | 32 != b.byte(i) | 32 || a.byte(i) | 32 < 'a' || a.byte(i) | 32 > 'z') { return false } }
+    true
+}
+
+pub fn scene_name(path: str) -> str {
+    let leaf = std.path.file_name(path) ?? path.clone()
+    if leaf.ends_with(".json") { leaf[..leaf.len() - 5].clone() } else { leaf }
+}
+
+/// Where the picture of a scene is kept.
+pub fn Home.picture_of(d: Home, path: str) -> str {
+    if path.starts_with("${d.examples}/") { return "${path[..path.len() - 5]}.jpg" }
+    std.path.join(d.memory, "Pictures/${std.hash.fnv1a(std.bytes.of_str(path))}.jpg")
+}
+
+priv fn Home.recent_file(d: Home) -> str { std.path.join(d.memory, "recent.txt") }
+
+/// Scenes from elsewhere that were opened, the last one first.
+priv fn Home.others(d: Home) -> Vec<str> needs { std.sys.Fs } {
+    let all = try { std.text.from_utf8_lossy(std.sys.Fs.read(d.recent_file())?) } catch { std.sys.IoError { .. } => "" }
+    [l.clone() for l in all.lines() if !l.is_empty()]
+}
+
+/// Remembers that this scene was opened, if it isn't in the folder anyway.
+priv fn Home.remember(d: Home, path: str) needs { std.sys.Fs } {
+    if path.starts_with("${d.scenes}/") || path.starts_with("${d.examples}/") { return }
+    let kept: Vec<str> = [path.clone()]
+    for p in d.others() { if p != path && kept.len() < 50 { kept.push(p.clone()) } }
+    std.sys.Fs.write(d.recent_file(), std.bytes.of_str(std.text.join(kept, "\n"))) catch { std.sys.IoError { .. } => {} }
+}
+
+/// Whether a file is a film that is cut from scenes.
+priv fn is_film(path: str) -> bool needs { std.sys.Fs } {
+    let t = std.sys.Fs.read_text(path) ?? ""
+    t.contains("\"shots\"") && is_montage(parse(t) catch { Issue { .. } => .Null })
+}
+
+/// Whether a file looks like a scene rather than like any other JSON.
+priv fn is_scene(path: str) -> bool needs { std.sys.Fs } {
+    let t = std.sys.Fs.read_text(path) ?? ""
+    t.contains("\"objects\"") && child(parse(t) catch { Issue { .. } => .Null }, "objects").is_array()
+}
+priv fn is_among(all: [str], one: str) -> bool {
+    for x in all { if x == one { return true } }
+    false
+}
+
+/// All scenes, the last changed first, then the examples.
+pub fn Home.list(d: Home) -> Vec<(str, bool)> needs { std.sys.Fs } {
+    let mine: Vec<(i64, str)> = []
+    let add = d.others()
+    for e in std.sys.Fs.list(d.scenes) catch { std.sys.IoError { .. } => [] } { if e.kind is .File && !e.hidden && e.name.ends_with(".json") { add.push(std.path.join(d.scenes, e.name)) } }
+    for p in add {
+        let o = source(p)
+        if o.there { mine.push((o.modified, p.clone())) }
+    }
+    mine.sort_by() { x, y => y.0.cmp(x.0) }
+    let out: Vec<(str, bool)> = [(m.1.clone(), false) for m in mine]
+    let extra: Vec<str> = []
+    if !d.examples.is_empty() { for e in std.sys.Fs.list(d.examples) catch { std.sys.IoError { .. } => [] } { if e.name.ends_with(".json") { extra.push(std.path.join(d.examples, e.name)) } } }
+    extra.sort()
+    for p in extra { out.push((p.clone(), true)) }
+    out
+}
+
+/// Tells the window which scenes there are. With `wall` it shows all of them, else a few until someone starts to work.
+pub fn Home.show_list(d: Home, wall: bool) needs { Window, std.sys.Fs } {
+    let rows: Vec<str> = [
+        "{\"path\": ${quote(s.0)}, \"name\": ${quote(scene_name(s.0))}, \"picture\": ${quote(d.picture_of(s.0))}, \"example\": ${s.1}, \"film\": ${is_film(s.0)}, \"here\": ${s.0 == d.path}}" for s in d.list()
+    ]
+    Window.scenes(std.bytes.of_str("{\"wall\": $wall, \"scenes\": [${std.text.join(rows, ", ")}]}"))
+}
+
+/// Tells the window which scenes could go into the film that is open. Films don't go into others.
+pub fn Home.show_cast(d: Home, s: Showing) needs { Window, std.sys.Fs } {
+    if s.film is .None { return }
+    // Those beside the film come first, as most are if it isn't among one's own.
+    let all: Vec<str> = []
+    let own = folder_of(d.path)
+    if own != d.scenes { for e in std.sys.Fs.list(own) catch { std.sys.IoError { .. } => [] } { if e.kind is .File && !e.hidden && e.name.ends_with(".json") && is_scene(std.path.join(own, e.name)) { all.push(std.path.join(own, e.name)) } } }
+    for p in d.list() { if !p.1 && !is_among(all, p.0) { all.push(p.0.clone()) } }
+    let rows: Vec<str> = ["{\"path\": ${quote(p)}, \"name\": ${quote(scene_name(p))}, \"picture\": ${quote(d.picture_of(p))}}" for p in all if p != d.path && !is_film(p)]
+    Window.scenes(std.bytes.of_str("{\"cast\": true, \"scenes\": [${std.text.join(rows, ", ")}]}"))
+}
+
+/// Keeps the picture of the scene for the list, once it is good enough to be recognised by.
+pub fn Home.keep_picture(mut d: Home, s: Showing) needs { Window, std.sys.Fs } {
+    if d.pictured || s.samples < 8 || s.light == VIEW_PLAIN || s.trial is .Some(_) || !(std.sys.Fs.exists(d.path) ?? false) { return }
+    d.pictured = true
+    Window.keep(std.bytes.of_str(d.picture_of(d.path)))
+}
+
+/// Reads a scene and gets it ready to be shown. A path that has no file yet starts with `text`.
+pub fn Home.load(d: Home, path: str, text: str) -> (Showing, Args) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, std.sys.IoError } {
+    let a = Args { words: ["window", path.clone()] }
+    let written = if text.is_empty() { read_text(a)?.0 } else { text.clone() }
+    let dir = folder_of(path)
+    let doc = doc_of(written, a)?
+    let st = Stage {}
+    let (j, film) = st.unroll(doc, dir, [], a, true)?
+    let s = show_job(move st, move j, sources_of(.Some(path.clone()), doc, dir), 0.0, written, doc)?
+    if move film is .Some(r) { s.show_film(move r) }
+    s.digits = true
+    s.mine_at = mine_file(d.memory, path)
+    s.mine = read_mine(s.mine_at)
+    (move s, move a)
+}
+
+/// Puts another scene in the window. Whatever is wrong with it is said, and then the one that is there stays.
+pub fn Home.go_to(mut d: Home, mut s: Showing, mut a: Args, path: str, text: str, now: u64) needs { Gpu, Window, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    d.keep_picture(s)
+    d.keep_talk()
+    let problem: str = try {
+        let (n, b) = d.load(path, text)?
+        let n = move n
+        n.width = s.width
+        n.height = s.height
+        n.density = s.density
+        n.rough = s.rough
+        n.light = s.light
+        n.seen = s.seen
+        n.moved = now
+        n.detailed = s.detailed
+        n.stale = true
+        s.let_go()
+        s.close_dial()
+        s.stop_comparing()
+        if s.circling || s.circle is .Some(_) { s.set_circling(false) }
+        Window.course([])
+        Window.shots([])
+        Window.lanes([], [])
+        d.film = .None
+        Window.still(0, 0, [], 0, 0)
+        s = move n
+        a = move b
+        d.path = path.clone()
+        d.pictured = false
+        d.remember(path)
+        d.find_talk(mut s)
+        d.show_talk(s)
+        d.show_jobs()
+        Window.away(0)
+        Window.say([], [])
+        Window.progress(0.0)
+        Window.retitle(std.bytes.of_str(scene_name(path)))
+        s.tell_time()
+        s.tell_steps()
+        d.show_cast(s)
+        return
+    } catch {
+        Usage { message } => message.clone()
+        Issue { path, message, suggestion } => Issue { path, message, suggestion }.text()
+        Invalid { issues } => issues[0].text()
+        BadMesh { path, message } => "$path $message"
+        std.sys.IoError { path, .. } => "$path can't be read"
+    }
+    Window.note(std.bytes.of_str("${scene_name(path)} can't be opened: $problem"))
+}
+
+/// A new one, with nothing in it.
+pub fn Home.start_empty(mut d: Home, mut s: Showing, mut a: Args, flat: bool, now: u64) needs { Gpu, Window, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    d.go_to(mut s, mut a, free_file(d.scenes, "Untitled"), if flat { BARE_FLAT } else { BARE }, now)
+    d.show_list(false)
+}
+
+/// Opens a scene, or puts a model into the one that is there. Examples open as a copy.
+pub fn Home.open(mut d: Home, mut s: Showing, mut a: Args, path: str, x: f32, y: f32, exactly: bool, now: u64) needs { Gpu, Window, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { GpuError } {
+    if s.film is .Some(_) && (path.ends_with(".glb") || path.ends_with(".obj") || is_picture(path) || is_font(path)) {
+        Window.note("Things go into scenes. Double-click a shot to open its scene")
+        return
+    }
+    if path.ends_with(".glb") || path.ends_with(".obj") {
+        s.put_model(path, x, y, exactly, a, now)?
+        return
+    }
+    if is_picture(path) {
+        s.put_picture(path, x, y, exactly, a, now)?
+        return
+    }
+    if is_font(path) {
+        s.put_font(path, a, now)
+        return
+    }
+    if is_heard(path) {
+        s.put_sound_file(path, a, now)
+        return
+    }
+    if path == d.path { return }
+    // A scene that is dropped on a film becomes a shot.
+    if s.film is .Some(_) && exactly && path.ends_with(".json") && !is_film(path) {
+        s.attend_shots(Deed { kind: SHOT, held: ADD_SHOT }, path, a, now)
+        return
+    }
+    if !d.examples.is_empty() && path.starts_with("${d.examples}/") {
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return })
+        d.go_to(mut s, mut a, free_file(d.scenes, scene_name(path)), text, now)
+        return
+    }
+    d.go_to(mut s, mut a, path, "", now)
+}
+
+/// Gives the scene another name, and its file too.
+pub fn Home.rename(mut d: Home, mut s: Showing, mut a: Args, wanted: str) needs { Window, std.sys.Fs } {
+    let name = wanted.trim().replace("/", "-").replace(":", "-")
+    while name.starts_with(".") { name = name[1..].clone() }
+    let old = d.path.clone()
+    if !name.is_empty() && name != scene_name(old) {
+        let new = std.path.join(folder_of(old), "$name.json")
+        let taken = std.sys.Fs.exists(new) ?? false
+        // Another way to write the same name isn't another file.
+        if taken && !same_letters(name, scene_name(old)) { Window.note(std.bytes.of_str("There is a $name already")) } else {
+            let ok = try {
+                if std.sys.Fs.exists(old)? { std.sys.Fs.rename(old, new)? }
+                write_mine(s.mine_at, [])
+                s.mine_at = mine_file(d.memory, new)
+                write_mine(s.mine_at, s.mine)
+                std.sys.Fs.rename(d.talk_file(old), d.talk_file(new)) catch { std.sys.IoError { .. } => {} }
+                std.sys.Fs.rename(d.before_file(old), d.before_file(new)) catch { std.sys.IoError { .. } => {} }
+                true
+            } catch { std.sys.IoError { .. } => false }
+            if ok {
+                if s.film is .None { d.rename_in_films(old, new) }
+                a.words[1] = new.clone()
+                d.path = new.clone()
+                d.pictured = false
+                if s.sources.len() > 0 { s.sources[0] = source(new) }
+                d.remember(new)
+            } else { Window.note(std.bytes.of_str("It can't be called $name")) }
+        }
+    }
+    Window.retitle(std.bytes.of_str(scene_name(d.path)))
+}
+
+/// Has the films that a scene is in look for it by its new name.
+priv fn Home.rename_in_films(d: Home, old: str, new: str) needs { std.sys.Fs } {
+    for f in d.list() {
+        if f.1 || !is_film(f.0) { continue }
+        let _ = try {
+            let folder = folder_of(f.0)
+            let text_ = std.sys.Fs.read_text(f.0)?
+            let shots = child(parse(text_)?, "shots")
+            let make: Vec<Change> = []
+            for i in 0..shots.len() {
+                let there = text(child_at(shots, i), .Null, "scene")
+                if !there.is_empty() && std.path.join(folder, there) == old { make.push(change(["shots", "$i", "scene"], quote(way_from(folder, new)))) }
+            }
+            if !make.is_empty() { std.sys.Fs.write(f.0, std.bytes.of_str(edited(text_, make)?.0))? }
+        } catch { _ => {} }
+    }
+}
+
+/// What someone wants from the app, rather than from the scene.
+pub fn Home.handle(mut d: Home, mut s: Showing, mut a: Args, e: Deed, now: u64) needs { Gpu, Window, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    let words = words_said()
+    if e.kind == MAKE {
+        s.settle_trial(a, now, true)
+        d.make(s, e.held, now)
+        return
+    }
+    if e.kind == COMPUTER {
+        d.pick_computer(e.held, words) catch {
+            Usage { message } => {
+                let first = std.text.ascii_upper_str(message[..1].clone())
+                Window.note(std.bytes.of_str("$first${message[1..]}"))
+            }
+            std.sys.IoError { path, .. } => Window.note(std.bytes.of_str("$path can't be written"))
+        }
+        return
+    }
+    if e.kind == DENOISER {
+        d.swap_denoiser()
+        return
+    }
+    if e.kind == JOB {
+        d.steer(e.held, words)
+        return
+    }
+    if e.kind == ASK {
+        d.answer_to(mut s, a, e, words, now)
+        return
+    }
+    if e.kind == SHOT {
+        s.settle_trial(a, now, true)
+        d.attend_shot(mut s, mut a, e, now)
+        return
+    }
+    s.unpeek(a, now)
+    if e.kind >= SAY {
+        d.converse(mut s, a, e, words, now)
+        return
+    }
+    if d.busy && e.kind == RENAME {
+        Window.note(std.bytes.of_str("${d.name()} is still working on this scene"))
+        Window.retitle(std.bytes.of_str(scene_name(d.path)))
+        return
+    }
+    if s.unsent {
+        s.stage.send(s.world)?
+        s.unsent = false
+        s.interrupt_before()
+    }
+    if s.pull is .None { s.settle_trial(a, now, true) }
+    if e.kind == PUT && s.film is .Some(_) { Window.note("Things go into scenes. Double-click a shot to open its scene") } else if e.kind == PUT {
+        s.put_in(e.held.to_u64(), e.x, e.y, e.dy > 0.5, a, now)?
+        // The same hand may go on and drag it.
+        s.press = .Some(Deed { kind: PRESS, x: e.x, y: e.y })
+    } else if e.kind == NEW && e.held == 2 { d.start_film(mut s, mut a, now) } else if e.kind == NEW { d.start_empty(mut s, mut a, e.held == 1, now) } else if e.kind == OPEN { d.open(mut s, mut a, words, e.x, e.y, e.dy > 0.5, now)? } else if e.kind == RENAME { d.rename(mut s, mut a, words) } else if e.kind == SCENES {
+        d.keep_picture(s)
+        d.show_list(true)
+    }
+}
+
+/// What was typed or chosen along with the last deed.
+priv fn words_said() -> str needs { Window } {
+    let room: Vec<u8> = Vec.filled(4096, 0)
+    let n = Window.words(mut room).to_u64()
+    if n > room.len() {
+        room = Vec.filled(n, 0)
+        n = Window.words(mut room).to_u64()
+    }
+    std.text.from_utf8_lossy(room[..std.num.min(n, room.len())].to_vec())
+}

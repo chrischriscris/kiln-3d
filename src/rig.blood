@@ -1,0 +1,370 @@
+/// Bones and clips of models built from parts: reading them, and deciding what follows which bone.
+namespace kiln
+
+/// A bone as the scene writes it, placed in the model. Parents come before their children.
+pub struct Stick {
+    name: str
+    parent: u32
+    at: math.Vec3
+    to: math.Vec3
+    /// Whether it has a length, and bends the body around it. One without is a hinge: it moves the parts put on it.
+    bends: bool
+    /// For reaching: where the middle of its limb goes, and how many bones that has.
+    middle: Option<math.Vec3>
+    joints: u32
+}
+
+const MOST_STICKS: u64 = 500
+/// Seconds.
+const LONGEST_CLIP: f64 = 600.0
+
+pub fn other_side(name: str) -> Option<str> {
+    if name.starts_with("left_") { return .Some("right_${name[5..]}") }
+    if name.starts_with("right_") { return .Some("left_${name[6..]}") }
+    .None
+}
+
+/// The bone someone means, with any spelling of its name.
+pub fn stick_of(sticks: [Stick], name: str) -> Option<u64> {
+    for i in 0..sticks.len() { if sticks[i].name == name { return .Some(i) } }
+    let asked = std.text.join(words_of(name), "")
+    for i in 0..sticks.len() { if !asked.is_empty() && std.text.join(words_of(sticks[i].name), "") == asked { return .Some(i) } }
+    .None
+}
+
+/// Reads `bones`, adding what is wrong with them to `out`.
+pub fn read_sticks(def: std.json.Value, here: str, mut out: Vec<Issue>) -> Vec<Stick> {
+    let list = child(def, "bones")
+    let names = keys_of(list)
+    let sticks: Vec<Stick> = []
+    if names.len() > MOST_STICKS {
+        out.push(Issue { path: "$here.bones", message: "has more than $MOST_STICKS bones" })
+        return move sticks
+    }
+    // Every bone, and the reflection of those that ask for one: name, parent, entry, whether it is the reflection.
+    let wanted: Vec<(str, str, u64, bool)> = []
+    for i in 0..names.len() {
+        let b = child(list, names[i])
+        let up = text(b, .Null, "parent")
+        if names[i].contains(".") { out.push(Issue { path: "$here.bones", message: "${quote(names[i])} has a dot in its name, which paths can't tell from a field" }) }
+        if names[i] == "morphs" { out.push(Issue { path: "$here.bones.morphs", message: "is what clips call the other shapes of a model; give the bone another name" }) }
+        wanted.push((names[i].clone(), up.clone(), i, false))
+        if b.get_view("mirror") is .None { continue }
+        let .Some(twin) = other_side(names[i]) else {
+            out.push(Issue { path: "$here.bones.${names[i]}.mirror", message: "only works on a name that starts with left_ or right_, because the reflection gets the other one" })
+            continue
+        }
+        if position_of(names, twin) is .Some(_) {
+            out.push(Issue { path: "$here.bones.${names[i]}.mirror", message: "makes ${quote(twin)}, which is there already" })
+            continue
+        }
+        let far = up.clone()
+        if !up.is_empty() && child(list, up).get_view("mirror") is .Some(_) && other_side(up) is .Some(t) { far = t }
+        wanted.push((twin, far, i, true))
+    }
+    let known: Vec<str> = [w.0.clone() for w in wanted]
+    let placed: Vec<bool> = Vec.filled(wanted.len(), false)
+    let left = wanted.len()
+    while left > 0 {
+        let before = left
+        for i in 0..wanted.len() {
+            if placed[i] { continue }
+            let flipped = wanted[i].3
+            let path = "$here.bones.${names[wanted[i].2]}"
+            let up = NOTHING
+            if !wanted[i].1.is_empty() {
+                if position_of(known, wanted[i].1) is .None {
+                    if !flipped { out.push(Issue { path: "$path.parent", message: "there is no bone called ${quote(wanted[i].1)}", suggestion: suggest(wanted[i].1, known) }) }
+                } else {
+                    for k in 0..sticks.len() { if sticks[k].name == wanted[i].1 { up = k.to_u32() } }
+                    // Its turn comes after its parent's.
+                    if up == NOTHING { continue }
+                }
+            }
+            let b = child(list, names[wanted[i].2])
+            let side: f32 = if flipped { -1.0 } else { 1.0 }
+            let at = math.Vec3.ZERO
+            if vec(b, .Null, "at") is .Some(p) { at = v3(p.x * side, p.y, p.z) } else if up != NOTHING && sticks[up.to_u64()].bends { at = sticks[up.to_u64()].to } else if !flipped {
+                out.push(Issue { path: path.clone(), message: "needs \"at\", the point it turns around; only a bone whose parent has a \"to\" can leave it out, and starts there" })
+            }
+            let to = at
+            let bends = false
+            if vec(b, .Null, "to") is .Some(p) {
+                to = v3(p.x * side, p.y, p.z)
+                bends = true
+                if to == at && !flipped { out.push(Issue { path: "$path.to", message: "is where the bone starts, so it has no length; leave \"to\" out for a hinge" }) }
+            }
+            sticks.push(Stick { name: wanted[i].0.clone(), parent: up, at, to, bends, middle: if way_of(b, "bend") is .Some(w) { .Some(v3(w.x * side, w.y, w.z)) } else { .None }, joints: whole(b, .Null, "joints") })
+            placed[i] = true
+            left -= 1
+        }
+        if left == before {
+            for i in 0..wanted.len() { if !placed[i] && !wanted[i].3 { out.push(Issue { path: "$here.bones.${wanted[i].0}.parent", message: "leads back to the bone itself, or to others that do" }) } }
+            break
+        }
+    }
+    move sticks
+}
+
+/// A model with bones and no surface yet. The model itself is the last bone, so that its name never hides another's.
+pub fn rig_of(sticks: [Stick], name: str) -> Model {
+    let m = Model { path: "" }
+    let n = sticks.len()
+    m.order.push(n)
+    for i in 0..n {
+        let k = sticks[i]
+        let base = if k.parent == NOTHING { math.Vec3.ZERO } else { sticks[k.parent.to_u64()].at }
+        m.bones.push(Bone { label: k.name.clone(), name: k.name.clone(), parent: if k.parent == NOTHING { n.to_u32() } else { k.parent }, at: k.at.sub(base), turn: math.Quat.IDENTITY, size: math.Vec3.ONE, joint: k.bends, tip: if k.bends { .Some(k.to.sub(k.at)) } else { .None }, bend: k.middle, joints: k.joints })
+        m.order.push(i)
+    }
+    m.bones.push(Bone { label: name.clone(), name: name.clone(), parent: NOTHING, at: math.Vec3.ZERO, turn: math.Quat.IDENTITY, size: math.Vec3.ONE })
+    m.settle()
+    move m
+}
+
+/// Whether the end of a movement is where it began, give or take full turns.
+priv fn closes(keys: [Key], turns: bool, seconds: f64) -> bool {
+    let n = keys.len()
+    if n < 2 || keys[0].time != 0.0 || keys[n - 1].time != seconds { return false }
+    for c in 0..keys[0].numbers.len() {
+        let d = (keys[n - 1].numbers[c] - keys[0].numbers[c]) / 360.0
+        if d != 0.0 && !(turns && d == std.f64.floor(d)) { return false }
+    }
+    true
+}
+
+/// Reads `clips` for a model with these bones. They become samples, sixty a second, as if they came from a file.
+pub fn read_clips(m: Model, def: std.json.Value, root: std.json.Value, here: str, mut out: Vec<Issue>) -> Vec<Clip> {
+    // A clip moves a bone the way an object does.
+    let fields = child(child(child(child(part(root, "objects"), "properties"), "bones"), "additionalProperties"), "properties")
+    let list = child(def, "clips")
+    let clips: Vec<Clip> = []
+    for name in keys_of(list) {
+        let moved = child(list, name)
+        let tracks: Vec<Track> = []
+        let who: Vec<(u64, Moves)> = []
+        let reaches: Vec<Track> = []
+        let reachers: Vec<u64> = []
+        let face = child(moved, "morphs")
+        for k in keys_of(face) {
+            let path = "$here.clips.$name.morphs.$k"
+            let mine = m.morph(k)
+            if mine.len() == 0 {
+                check_morph(m, k, path, mut out)
+                continue
+            }
+            let much = child(child(child(part(root, "objects"), "properties"), "morphs"), "additionalProperties")
+            if !child(face, k).is_object() { continue }
+            let .Some((keys, many)) = read_keys(path, child(face, k), much, root, mut out) else { continue }
+            who.push((mine[0], .Face))
+            tracks.push(Track { path: [], list: many, keys: move keys })
+        }
+        for b in keys_of(moved) {
+            if b == "morphs" { continue }
+            let path = "$here.clips.$name.$b"
+            let .Some(bone) = m.bone(b) else {
+                check_bone(m, b, path, mut out)
+                continue
+            }
+            let ways = child(moved, b)
+            for f in keys_of(ways) {
+                // A clip knows no other objects, so it reaches for points of the model.
+                let schema = child(fields, if f == "reach" { "position" } else { f })
+                let keyed = child(ways, f)
+                if !schema.is_object() || !keyed.is_object() { continue }
+                let .Some((keys, many)) = read_keys("$path.$f", keyed, schema, root, mut out) else { continue }
+                if f == "reach" {
+                    if m.limb(bone, 0) is .None { out.push(Issue { path: "$path.reach", message: cant_reach(b) }) }
+                    reachers.push(bone)
+                    reaches.push(Track { path: [], list: many, keys: move keys })
+                    continue
+                }
+                let what: Moves = if f == "rotation" { .Turn } else if f == "position" { .At } else { .Size }
+                who.push((bone, what))
+                tracks.push(Track { path: [], list: many, keys: move keys })
+            }
+        }
+        if keys_of(moved).len() == 0 { out.push(Issue { path: "$here.clips.$name", message: "moves nothing; name some bones: {\"left_arm\": {\"rotation\": {\"0s\": [0, 0, 0], \"1s\": [0, 45, 0]}}}" }) }
+        let seconds = std.f64.max(last_key(tracks), last_key(reaches))
+        if seconds > LONGEST_CLIP {
+            out.push(Issue { path: "$here.clips.$name", message: "lasts more than ${number(LONGEST_CLIP)} seconds" })
+            continue
+        }
+        let clip = Clip { name: name.clone(), seconds: seconds.to_f32(), channels: [] }
+        for i in 0..tracks.len() {
+            let (bone, what) = who[i]
+            tracks[i].round = closes(tracks[i].keys, what == .Turn, seconds)
+            let steps: u64 = if tracks[i].keys.len() == 1 { 0 } else { std.f64.ceil(seconds * 60.0).to_u64() }
+            let times: Vec<f32> = []
+            let values: Vec<f32> = []
+            for k in 0..steps + 1 {
+                let t = if steps == 0 { 0.0 } else { seconds * k.to_f64() / steps.to_f64() }
+                let v = tracks[i].values(t)
+                times.push(t.to_f32())
+                match what {
+                    .Turn => {
+                        let q = turn_of(v3(v[0].to_f32(), v[1].to_f32(), v[2].to_f32()))
+                        for x in [q.x, q.y, q.z, q.w] { values.push(x) }
+                    }
+                    .At => {
+                        let p = m.bones[bone].at.add(v3(v[0].to_f32(), v[1].to_f32(), v[2].to_f32()))
+                        for x in [p.x, p.y, p.z] { values.push(x) }
+                    }
+                    .Size => { for _ in 0u64..3 { values.push(v[0].to_f32()) } }
+                    .Face => { values.push(v[0].to_f32()) }
+                }
+            }
+            clip.channels.push(Channel { bone, what, how: .Straight, times: move times, values: move values })
+        }
+        if reaches.len() > 0 {
+            for i in 0..reaches.len() { reaches[i].round = closes(reaches[i].keys, false, seconds) }
+            m.settle_reaches(mut clip, reachers, reaches)
+        }
+        clips.push(move clip)
+    }
+    move clips
+}
+
+/// A bone as one part sees it: how much of it is inside, and where.
+@derive(Copy)
+priv struct Share { bone: u64, much: f32, from_: math.Vec3, to: math.Vec3 }
+
+/// What a copy of a part gives to the skin: how thick it is, and the bones it follows. `main` are those that matter most to it.
+pub struct Grip { leaf: u64, thick: f32, shares: Vec<Share>, main: Vec<u64> }
+
+/// The square of the distance to a line.
+priv fn off_line(p: math.Vec3, a: math.Vec3, b: math.Vec3) -> f32 {
+    let along = b.sub(a)
+    let t = std.f32.clamp(p.sub(a).dot(along) / most(along.dot(along), 1.0e-12), 0.0, 1.0)
+    let d = p.sub(a.add(along.scale(t)))
+    d.dot(d)
+}
+
+/// Works out which of `bones` each part of a body follows: the one it was put on, or those that run through it.
+pub fn Solid.grips(g: Solid, bones: [u64]) -> Vec<Grip> {
+    let out: Vec<Grip> = []
+    for i in g.first..g.leaves.len() {
+        let l = g.leaves[i]
+        if l.op != .Add { continue }
+        let shares: Vec<Share> = []
+        for k in 0..bones.len() { if l.bone.to_u64() == bones[k] { shares.push(Share { bone: k, much: 1.0, from_: g.sticks[bones[k]].at, to: g.sticks[bones[k]].to }) } }
+        // Hollow things and rings go around a bone, and have it in their box.
+        for strict in [true, false] {
+            if shares.len() > 0 { break }
+            for k in 0..bones.len() {
+                let s = g.sticks[bones[k]]
+                let n: f32 = 0.0
+                let from_ = s.at
+                let to = s.at
+                for q in 0u64..17 {
+                    let p = s.at.add(s.to.sub(s.at).scale(q.to_f32() / 16.0))
+                    if !(if strict { g.leaf(l, p) < 0.0 } else { l.bounds.away(p) == 0.0 }) { continue }
+                    if n == 0.0 { from_ = p }
+                    to = p
+                    n += 1.0
+                }
+                if n > 0.0 { shares.push(Share { bone: k, much: n / 17.0, from_, to }) }
+            }
+        }
+        if shares.len() == 0 {
+            let best = FAR
+            let near: u64 = 0
+            for k in 0..bones.len() {
+                let d = off_line(l.bounds.center(), g.sticks[bones[k]].at, g.sticks[bones[k]].to)
+                if d < best {
+                    best = d
+                    near = k
+                }
+            }
+            shares.push(Share { bone: near, much: 1.0, from_: g.sticks[bones[near]].at, to: g.sticks[bones[near]].to })
+        }
+        let top: f32 = 0.0
+        for s in shares { top = most(top, s.much) }
+        out.push(Grip { leaf: i, thick: l.girth * 0.5 + l.blend, main: [s.bone for s in shares if s.much >= least(top, 0.35)], shares: move shares })
+    }
+    move out
+}
+
+/// The nearest bone up from `k` that bends, by its place in `bones`.
+priv fn Solid.above(g: Solid, bones: [u64], k: u64) -> Option<u64> {
+    let up = g.sticks[bones[k]].parent
+    while up != NOTHING {
+        for i in 0..bones.len() { if bones[i] == up.to_u64() { return .Some(i) } }
+        up = g.sticks[up.to_u64()].parent
+    }
+    .None
+}
+
+/// How much two parts share their skin at `p`: fully around the joint between their bones, and not at all where they only happen to be close.
+priv fn Solid.link(g: Solid, a: Grip, b: Grip, bones: [u64], p: math.Vec3) -> f32 {
+    let best: f32 = 0.0
+    let r = least(a.thick, b.thick)
+    for x in a.main { for y in b.main {
+        if x == y { return 1.0 }
+        let joint = if g.above(bones, x) is .Some(k) && k == y { g.sticks[bones[x]].at } else if g.above(bones, y) is .Some(k) && k == x { g.sticks[bones[y]].at } else { continue }
+        best = most(best, std.f32.clamp((4.5 - p.sub(joint).length() / r) * 0.5, 0.0, 1.0))
+    } }
+    best
+}
+
+/// Which bones a point of the skin follows, and how much. It depends on the place alone, so what is closed stays closed.
+///
+/// The part that made the surface decides, by how near its own bones are. Around a joint, the part on the other side
+/// has a say too, less the further it is, over about the thickness of the thinner one.
+pub fn Solid.weigh(g: Solid, grips: [Grip], bones: [u64], p: math.Vec3) -> ([u16; 4], [f32; 4]) {
+    let h = FAR
+    let near: Vec<(u64, f32)> = []
+    let closest: u64 = 0
+    let least_d = FAR
+    for i in 0..grips.len() {
+        let l = g.leaves[grips[i].leaf]
+        let away = l.bounds.away(p)
+        if away * 0.5 >= h { continue }
+        let d = most(away, g.leaf(l, p))
+        h = least(h, grips[i].thick + d * 0.5)
+        if d < least_d {
+            least_d = d
+            closest = near.len()
+        }
+        near.push((i, d))
+    }
+    let owns: Vec<f32> = [most(1.0 - near[i].1 / (grips[near[i].0].thick * 0.3), if i == closest { 0.001 } else { 0.0 }) for i in 0..near.len()]
+    let sum: Vec<f32> = Vec.filled(bones.len(), 0.0)
+    let total: f32 = 0.0
+    for i in 0..near.len() {
+        let k = near[i].0
+        let a = owns[i]
+        let close = 1.0 - near[i].1 / h
+        if close > 0.0 { for j in 0..near.len() {
+            if j == i || owns[j] <= 0.0 || owns[j] * close * close <= a { continue }
+            a = most(a, owns[j] * close * close * g.link(grips[k], grips[near[j].0], bones, p))
+        } }
+        if a <= 0.0 { continue }
+        let all: f32 = 0.0
+        let pull: Vec<f32> = []
+        for s in grips[k].shares {
+            let d = off_line(p, s.from_, s.to)
+            let w = s.much / (d * d + 1.0e-20)
+            pull.push(w)
+            all += w
+        }
+        for q in 0..pull.len() { sum[grips[k].shares[q].bone] += a * pull[q] / all }
+        total += a
+    }
+    let joints: [u16; 4] = [0; 4]
+    let weights: [f32; 4] = [0.0; 4]
+    let kept: f32 = 0.0
+    for k in 0u64..4 {
+        let best: u64 = 0
+        for i in 0..sum.len() { if sum[i] > sum[best] { best = i } }
+        // Whatever hardly counts fades out instead of costing time in every frame.
+        let w = most(sum[best] / total - 0.01, 0.0)
+        if w == 0.0 { break }
+        joints[k] = best.to_u16()
+        weights[k] = w
+        kept += w
+        sum[best] = 0.0
+    }
+    for k in 0u64..4 { weights[k] = weights[k] / kept }
+    (joints, weights)
+}

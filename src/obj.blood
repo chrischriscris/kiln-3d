@@ -1,0 +1,141 @@
+/// Wavefront OBJ reader: positions, normals and faces of any size. Everything else is skipped.
+namespace kiln
+
+pub struct BadMesh { path: str, message: str }
+
+priv struct Cursor { at: u64 = 0 }
+
+@inline(always)
+priv fn peek(d: [u8], c: Cursor) -> u8 { if c.at < d.len() { d[c.at] } else { '\n' } }
+
+@inline(always)
+priv fn spaces(d: [u8], mut c: Cursor) { while c.at < d.len() && (d[c.at] == ' ' || d[c.at] == '\t' || d[c.at] == '\r') { c.at += 1 } }
+
+priv fn int(d: [u8], mut c: Cursor) -> Option<i64> {
+    let neg = peek(d, c) == '-'
+    if neg { c.at += 1 }
+    let start = c.at
+    let x: i64 = 0
+    while peek(d, c) >= '0' && peek(d, c) <= '9' && c.at - start < 18 {
+        x = x * 10 + (d[c.at] - '0').to_i64()
+        c.at += 1
+    }
+    if c.at == start { .None } else if neg { .Some(-x) } else { .Some(x) }
+}
+
+const POW10: [f64; 19] = [
+    1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0, 1000000000.0, 10000000000.0, 100000000000.0,
+    1000000000000.0, 10000000000000.0, 100000000000000.0, 1000000000000000.0, 10000000000000000.0, 100000000000000000.0, 1000000000000000000.0,
+]
+
+/// Plain decimals are read by hand, since they are most of the work in loading an OBJ. The rest goes to std.
+priv fn float(d: [u8], mut c: Cursor) -> Option<f32> {
+    spaces(d, mut c)
+    let start = c.at
+    let neg = peek(d, c) == '-'
+    if neg { c.at += 1 }
+    let m: u64 = 0
+    let digits: u64 = 0
+    let frac: u64 = 0
+    let dot = false
+    let plain = true
+    while c.at < d.len() {
+        let b = d[c.at]
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' { break }
+        if b >= '0' && b <= '9' && digits < 18 {
+            m = m * 10 + (b - '0').to_u64()
+            digits += 1
+            if dot { frac += 1 }
+        } else if b == '.' && !dot { dot = true } else { plain = false }
+        c.at += 1
+    }
+    if plain && digits > 0 {
+        let x = (m.to_f64() / POW10[frac]).to_f32()
+        return .Some(if neg { -x } else { x })
+    }
+    let word = std.text.from_utf8_lossy(d[start..c.at])
+    let x = std.num.parse_f64(word) catch { _ => return .None }
+    .Some(x.to_f32())
+}
+
+priv fn vec3_at(d: [u8], mut c: Cursor) -> Option<math.Vec3> {
+    let x = float(d, mut c)?
+    let y = float(d, mut c)?
+    let z = float(d, mut c)?
+    .Some(v3(x, y, z))
+}
+
+/// OBJ counts from 1, and negative numbers count back from the latest. Out of range becomes `NOTHING`.
+@inline(always)
+priv fn resolve(i: i64, n: u64) -> u32 {
+    let k = if i > 0 { i - 1 } else { n.to_i64() + i }
+    if i == 0 || k < 0 || k >= 0xffff_ffff { NOTHING } else { k.to_u32() }
+}
+
+priv fn line_of(d: [u8], at: u64) -> u64 {
+    let n: u64 = 1
+    for i in 0..at { if d[i] == '\n' { n += 1 } }
+    n
+}
+
+pub fn read_obj(d: [u8], path: str, y_up: bool) -> Mesh fails { BadMesh } {
+    let m = Mesh {}
+    let bare = false
+    let c = Cursor {}
+    let face: Vec<Corners> = []
+    while c.at < d.len() {
+        spaces(d, mut c)
+        let start = c.at
+        let a = peek(d, c)
+        let b = if start + 1 < d.len() { d[start + 1] } else { '\n' }
+        let ok = true
+        if a == 'v' && (b == ' ' || b == '\t') {
+            c.at += 1
+            if vec3_at(d, mut c) is .Some(v) { m.verts.push(if y_up { v3(v.x, -v.z, v.y) } else { v }) } else { ok = false }
+        } else if a == 'v' && b == 'n' {
+            c.at += 2
+            if vec3_at(d, mut c) is .Some(v) { m.normals.push(if y_up { v3(v.x, -v.z, v.y) } else { v }) } else { ok = false }
+        } else if a == 'f' && (b == ' ' || b == '\t') {
+            c.at += 1
+            face.clear()
+            while ok {
+                spaces(d, mut c)
+                if c.at >= d.len() || d[c.at] == '\n' || d[c.at] == '#' { break }
+                let .Some(vi) = int(d, mut c) else {
+                    ok = false
+                    break
+                }
+                let corner = Corners { a: resolve(vi, m.verts.len()), b: NOTHING, c: 0 }
+                if peek(d, c) == '/' {
+                    c.at += 1
+                    if peek(d, c) != '/' { let _ = int(d, mut c) }
+                    if peek(d, c) == '/' {
+                        c.at += 1
+                        if int(d, mut c) is .Some(ni) { corner.b = resolve(ni, m.normals.len()) } else { ok = false }
+                    }
+                }
+                face.push(corner)
+            }
+            if face.len() < 3 { ok = false }
+            for i in 1..std.num.max(face.len(), 2u64) - 1 {
+                m.tris.push(Corners { a: face[0].a, b: face[i].a, c: face[i + 1].a })
+                m.normal_idx.push(Corners { a: face[0].b, b: face[i].b, c: face[i + 1].b })
+                if face[0].b == NOTHING || face[i].b == NOTHING || face[i + 1].b == NOTHING { bare = true }
+            }
+        }
+        if !ok { fail BadMesh { path: path.clone(), message: "can't read line ${line_of(d, start)}" } }
+        while c.at < d.len() && d[c.at] != '\n' { c.at += 1 }
+        c.at += 1
+    }
+    if m.tris.len() == 0 { fail BadMesh { path: path.clone(), message: "has no faces" } }
+    if bare {
+        m.normals = []
+        m.normal_idx = []
+    }
+    let nv = m.verts.len().to_u32()
+    for t in m.tris { if t.a >= nv || t.b >= nv || t.c >= nv { fail BadMesh { path: path.clone(), message: "has a face that uses a vertex it doesn't define" } } }
+    let nn = m.normals.len().to_u32()
+    for t in m.normal_idx { if t.a >= nn || t.b >= nn || t.c >= nn { fail BadMesh { path: path.clone(), message: "has a face that uses a normal it doesn't define" } } }
+    for v in m.verts { if !v.is_finite() { fail BadMesh { path: path.clone(), message: "has a vertex that isn't a finite number" } } }
+    move m
+}

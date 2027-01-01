@@ -1,0 +1,170 @@
+namespace kiln
+
+/// A triangle one metre wide and high, y up, that knows two other shapes. In the first its top is a metre higher, in the
+/// second, which only says what is different, two metres to the right. The clip brings in the first and takes away the second.
+priv fn mask() -> Vec<u8> {
+    let bin = std.bytes.Bytes.new()
+    let put: Vec<f32> = [
+        // The triangle, offset 0. The first shape, offset 36. The second, only for the top, offset 72.
+        0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+        2.0, 0.0, 0.0,
+        // Key times 0 and 1, offset 84. How much there is of both at each, offset 92.
+        0.0, 1.0,
+        0.0, 0.5, 1.0, 0.0,
+    ]
+    for x in put { bin.push_u32_le(std.f32.to_bits(x)) }
+    // Which vertex the second one has, offset 108.
+    bin.push_u32_le(2)
+    let json = std.bytes.of_str(r##"{"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}],
+      "nodes": [{"name": "Head", "mesh": 0}],
+      "meshes": [{"weights": [0, 0.5], "extras": {"targetNames": ["mouthSmile_L", "Jaw Open"]}, "primitives": [{"attributes": {"POSITION": 0}, "targets": [{"POSITION": 1}, {"POSITION": 2}]}]}],
+      "animations": [{"name": "Talk", "channels": [{"sampler": 0, "target": {"node": 0, "path": "weights"}}], "samplers": [{"input": 3, "output": 4}]}],
+      "buffers": [{"byteLength": 112}],
+      "bufferViews": [{"buffer": 0, "byteLength": 112}],
+      "accessors": [{"bufferView": 0, "componentType": 5126, "type": "VEC3", "count": 3}, {"bufferView": 0, "byteOffset": 36, "componentType": 5126, "type": "VEC3", "count": 3},
+        {"componentType": 5126, "type": "VEC3", "count": 3, "sparse": {"count": 1, "indices": {"bufferView": 0, "byteOffset": 108, "componentType": 5125}, "values": {"bufferView": 0, "byteOffset": 72}}},
+        {"bufferView": 0, "byteOffset": 84, "componentType": 5126, "type": "SCALAR", "count": 2}, {"bufferView": 0, "byteOffset": 92, "componentType": 5126, "type": "SCALAR", "count": 4}]}"##)
+    let padded = (json.len() + 3) / 4 * 4
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(0x4654_6c67)
+    out.push_u32_le(2)
+    out.push_u32_le((28 + padded + bin.len()).to_u32())
+    out.push_u32_le(padded.to_u32())
+    out.push_u32_le(0x4e4f_534a)
+    out.push_bytes(json)
+    for _ in json.len()..padded { out.push_str(" ") }
+    out.push_u32_le(bin.len().to_u32())
+    out.push_u32_le(0x004e_4942)
+    out.push_bytes(bin.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// How high and how far to the right the mask goes, with these fields, at a moment.
+priv fn masked(fields: str, time: f64) -> (f32, f32) needs { std.sys.Fs, std.tasks.Tasks } fails { Issue, Invalid, BadMesh, std.sys.IoError } {
+    std.sys.Fs.write("mask.glb", mask())?
+    let st = Stage {}
+    let script = open_script(parse("{\"meshes\": {\"p\": {\"file\": \"mask.glb\"}}, \"objects\": [{\"name\": \"a\", \"shape\": \"p\"$fields}]}")?, ".", mut st.library)?
+    let _ = st.pose(script.at(0.6))?
+    let b = st.pose(script.at(time))?.things[0].bounds
+    (b.max.z, b.max.x)
+}
+
+priv fn both(a: (f32, f32), z: f32, x: f32) -> bool { (a.0 - z).abs() < 2.0e-3 && (a.1 - x).abs() < 2.0e-3 }
+
+test "morph: files bring their morphs, with plain names and clips" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let m = read_glb(mask(), "mask.glb")?
+        assert std.text.join(m.morph_names(), " ") == "left_mouth_smile jaw_open"
+        assert m.morph("mouthSmile_L").len() == 1 && m.morph("jawOpen").len() == 1
+        assert m.clips[0].seconds == 1.0
+        // Half of the second one is there when nobody says anything.
+        assert both(masked("", 0.0)?, 1.0, 1.0)
+        assert both(masked(", \"morphs\": {\"jaw_open\": 1}", 0.0)?, 1.0, 2.0)
+        assert both(masked(", \"morphs\": {\"left_mouth_smile\": 1, \"jaw_open\": 0}", 0.0)?, 2.0, 1.0)
+        assert both(masked(", \"morphs\": {\"left_mouth_smile\": -0.5, \"jaw_open\": 1.5}", 0.0)?, 0.5, 3.0)
+        // A clip, by itself, half of it, and with one morph taken over by hand.
+        assert both(masked(", \"clip\": \"talk\", \"clip_loop\": false", 0.75)?, 1.75, 1.0)
+        assert both(masked(", \"blend\": {\"talk\": 0.5}, \"clip_loop\": false", 0.5)?, 1.25, 1.0)
+        assert both(masked(", \"clip\": \"talk\", \"clip_loop\": false, \"morphs\": {\"jaw_open\": 2}", 0.5)?, 1.5, 4.0)
+    }
+}
+
+/// A head with a nose and a slit for a mouth, `@` high.
+const MUG_SHOT: str = "\"detail\": 0.03, \"parts\": [{\"name\": \"head\", \"shape\": \"sphere\", \"size\": 1}, {\"name\": \"nose\", \"shape\": \"sphere\", \"size\": 0.2, \"position\": [0, -0.5, 0.05], \"blend\": 0.1}, {\"name\": \"mouth\", \"shape\": \"box\", \"op\": \"cut\", \"size\": [0.3, 0.4, @], \"round\": 0.01, \"position\": [0, -0.5, -0.2]}]"
+const OPENED: str = ", \"morphs\": {\"open\": {\"mouth\": {\"size\": [0.3, 0.4, 0.2]}}}"
+
+/// The first model of a scene with only this mesh in it.
+priv fn posing(mesh: str) -> Model needs { std.sys.Fs, std.tasks.Tasks } fails { Issue, Invalid, BadMesh, std.sys.IoError } {
+    let l = Library {}
+    let _ = open_script(parse("{\"materials\": {\"red\": {}}, \"meshes\": {\"m\": {$mesh}}, \"objects\": [{\"name\": \"a\", \"shape\": \"m\", \"material\": \"red\"}]}")?, ".", mut l)?
+    l.models[0].clone()
+}
+
+/// The model as it is with this much of its morphs, for good.
+priv fn Model.stuck(m: Model, face: [f32]) -> Model {
+    let out = m.clone()
+    let slots = m.slots(face)
+    for i in 0..out.pieces.len() {
+        let shape: Vec<math.Vec3> = []
+        let none: Vec<math.Vec3> = []
+        m.pieces[i].morphed(slots, 0, [], mut shape, mut none)
+        out.pieces[i].mesh.verts = move shape
+    }
+    move out
+}
+
+test "morph: a built model gets to its other shape in one piece" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let m = posing("${MUG_SHOT.replace("@", "0.04")}$OPENED")?
+        let there = rigged(MUG_SHOT.replace("@", "0.2"))?
+        let all: Vec<u32> = [i.to_u32() for i in there.first..there.leaves.len()]
+        let open = m.stuck([1.0])
+        assert torn(m) == 0 && torn(open) == 0
+        let off: u64 = 0
+        let widest = Box3 {}
+        let count: u64 = 0
+        for p in open.pieces { for v in p.mesh.verts {
+            count += 1
+            if there.value(v, all).abs() > 0.004 { off += 1 }
+            // The lips, where the slit begins.
+            if v.z.abs() < 0.32 && v.z < -0.08 && v.x.abs() < 0.1 && v.y < -0.31 && v.y > -0.37 { widest = widest.add(v) }
+        } }
+        assert off * 200 <= count
+        assert (widest.max.z + 0.1).abs() < 0.01 && (widest.min.z + 0.3).abs() < 0.01
+        // What is far from the mouth doesn't move.
+        for k in 0..m.pieces.len() { for i in m.pieces[k].targets[0].who { assert m.pieces[k].mesh.verts[i.to_u64()].y < 0.2 } }
+    }
+}
+
+test "morph: what turns goes around, not straight across" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let m = posing("\"parts\": [{\"name\": \"bar\", \"shape\": \"box\", \"size\": [1, 0.1, 0.1]}], \"morphs\": {\"turn\": {\"bar\": {\"rotation\": [0, 90, 0]}}}")?
+        assert m.morphs[0].steps == 4
+        let half = m.stuck([0.5]).bounds().size()
+        assert (half.x - 0.7778).abs() < 0.01 && (half.z - 0.7778).abs() < 0.01
+        let full = m.stuck([1.0]).bounds().size()
+        assert (full.x - 0.1).abs() < 0.001 && (full.z - 1.0).abs() < 0.001
+        assert m.slots([0.375])[0] == 0.5 && m.slots([0.375])[1] == 0.5
+    }
+}
+
+priv fn wide(b: Box3) -> (f32, f32) { (b.size().x, b.size().z) }
+
+test "morph: a clip for the face leaves the body to others" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let mesh = "\"bones\": {\"h\": {\"at\": [0, 0, 0]}}, \"parts\": [{\"name\": \"bar\", \"shape\": \"box\", \"bone\": \"h\", \"size\": [1, 0.1, 0.1]}], \"morphs\": {\"long\": {\"bar\": {\"size\": [2, 0.1, 0.1]}}}, \"clips\": {\"up\": {\"h\": {\"rotation\": {\"0s\": [0, 90, 0], \"1s\": [0, 90, 0]}}}, \"grow\": {\"morphs\": {\"long\": {\"0s\": 0, \"1s\": 1}}}}"
+        assert both(wide(staged(mesh, ", \"clip\": \"up\"", 0.5)?), 0.1, 1.0)
+        assert both(wide(staged(mesh, ", \"clip\": \"up\", \"blend\": {\"grow\": 1}", 0.5)?), 0.1, 1.5)
+        assert both(wide(staged(mesh, ", \"clip\": \"grow\"", 0.5)?), 1.5, 0.1)
+        assert both(wide(staged(mesh, ", \"clip\": \"grow\", \"morphs\": {\"long\": 1}", 0.5)?), 2.0, 0.1)
+    }
+}
+
+test "morph: mistakes are explained" {
+    let part = "\"parts\": [{\"name\": \"a\", \"shape\": \"box\"}, {\"name\": \"b\", \"shape\": \"tube\", \"points\": [[0, 0, 0], [0, 0, 1]], \"radius\": 0.1}]"
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        assert grumbles("\"m\": {$part, \"morphs\": {\"wide\": {\"a\": {\"size\": [2, 1, 1]}}}}") == "none"
+        assert grumbles("\"m\": {$part, \"morphs\": {\"wide\": {\"c\": {\"size\": 1}}}}").contains("no part called \"c\"")
+        assert grumbles("\"m\": {$part, \"morphs\": {\"wide\": {}}}").contains("changes nothing")
+        assert grumbles("\"m\": {$part, \"morphs\": {\"wide\": {\"b\": {\"points\": [[0, 0, 0], [0, 0, 1], [0, 0, 2]]}}}}").contains("as many `points`")
+        assert grumbles("\"m\": {$part, \"shape_keys\": {}}").contains("did you mean \"morphs\"?")
+        assert grumbles("\"m\": {\"bones\": {\"morphs\": {\"at\": [0, 0, 0]}}, $part}").contains("give the bone another name")
+        assert grumbles("\"m\": {$part, \"morphs\": {\"wide\": {\"a\": {\"size\": [2, 1, 1]}}}, \"clips\": {\"go\": {\"morphs\": {\"wild\": {\"0s\": 1}}}}}").contains("did you mean \"wide\"?")
+        let one = "{\"materials\": {\"red\": {}}, \"meshes\": {\"m\": {$part, \"morphs\": {\"wide\": {\"a\": {\"size\": [2, 1, 1]}}}}}, \"objects\": [{\"name\": \"o\", \"shape\": \"m\", \"material\": \"red\"@}]&}"
+        assert complaints(one.replace("@", ", \"morphs\": {\"wade\": 1}").replace("&", "")).contains("did you mean \"wide\"?")
+        assert complaints(one.replace("@", "").replace("&", ", \"animate\": {\"objects.o.morphs.wade\": {\"0s\": 1}}")).contains("did you mean \"wide\"?")
+        assert complaints(one.replace("@", "").replace("&", ", \"animate\": {\"objects.o.morphs.wide\": {\"0s\": 0, \"1s\": 1}}")) == "none"
+    }
+}
+
+test "export: faces move the same in the file" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("mask.glb", mask())?
+        let slit = MUG_SHOT.replace("@", "0.04").replace("\"parts\": [", "\"parts\": [{\"name\": \"hat\", \"shape\": \"box\", \"size\": [1, 0.1, 0.1], \"position\": [0, 0, 1]}, ")
+        let more = OPENED.replace("{\"open\"", "{\"tip\": {\"hat\": {\"rotation\": [0, 80, 0]}}, \"open\"")
+        let doc = parse("{\"materials\": {\"red\": {}}, \"meshes\": {\"p\": {\"file\": \"mask.glb\"}, \"m\": {$slit$more}}, \"objects\": [{\"name\": \"a\", \"shape\": \"p\", \"clip\": \"talk\"}, {\"name\": \"b\", \"shape\": \"p\", \"position\": [3, 0, 0], \"morphs\": {\"jaw_open\": 2}}, {\"name\": \"c\", \"shape\": \"m\", \"material\": \"red\", \"position\": [0, 3, 0], \"morphs\": {\"open\": 1}}], \"animate\": {\"objects.c.morphs.tip\": {\"0s\": 0, \"1s\": {\"value\": 1, \"ease\": \"linear\"}}}}")?
+        let _ = exported(doc, .None, "all.glb")?
+        assert strays(doc, "all.glb", [0.0, 0.25, 0.5, 0.875], 0.0005)? == ""
+    }
+}

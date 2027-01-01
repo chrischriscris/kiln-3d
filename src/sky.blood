@@ -1,0 +1,506 @@
+/// Skies: pictures of real ones, and one worked out from how light scatters in the air.
+/// A sky is a picture of everything around, seen from inside. The middle of it is straight ahead, along +y.
+namespace kiln
+
+/// What a scene says about its sky.
+@derive(Copy)
+pub enum SkyKey {
+    /// A picture of the library.
+    Photo { which: u64 }
+    /// The sun's height in hundredths of a degree, and the haze in hundredths.
+    Air { height: i32, haze: u32 }
+}
+
+/// `turn` is in turns, not degrees.
+@derive(Copy)
+pub struct Sky { key: SkyKey, tint: math.Vec3, turn: f32 }
+
+/// A sky as the kernel wants it.
+@derive(Copy)
+pub struct Dome { key: SkyKey, sheet: u32, tint: math.Vec3, turn: f32, wide: u32, tall: u32 }
+
+/// `pixels` has four bytes each: colours for a surface, or the light of a sky, packed as `pack_light` does.
+pub struct Photo {
+    path: str, w: u32, h: u32, flags: u32 = 0, pixels: Vec<u8>
+    /// The file, if it is a video. That has no pixels here.
+    clip: str = ""
+}
+
+priv fn same_sky(a: SkyKey, b: SkyKey) -> bool {
+    match (a, b) {
+        (.Photo { which }, .Photo { which: other }) => which == other
+        (.Air { height, haze }, .Air { height: h, haze: z }) => height == h && haze == z
+        _ => false
+    }
+}
+
+priv fn nine_bits(x: f32) -> u32 { std.f32.min(std.f32.floor(x + 0.5), 511.0).to_u32() }
+
+/// Light in four bytes: nine bits for each colour, and an exponent they share.
+pub fn pack_light(c: math.Vec3) -> u32 {
+    let r = std.f32.clamp(c.x, 0.0, 65408.0)
+    let g = std.f32.clamp(c.y, 0.0, 65408.0)
+    let b = std.f32.clamp(c.z, 0.0, 65408.0)
+    let most = std.f32.max(r, std.f32.max(g, b))
+    if !(most > 0.0) { return 0 }
+    let e = std.f32.max(std.f32.floor(std.f32.log2(most)), -16.0) + 1.0
+    // Rounding may need one more bit.
+    if std.f32.floor(most / std.f32.exp2(e - 9.0) + 0.5) >= 512.0 { e += 1.0 }
+    let k = 1.0 / std.f32.exp2(e - 9.0)
+    nine_bits(r * k) | nine_bits(g * k) << 9 | nine_bits(b * k) << 18 | (e + 15.0).to_u32() << 27
+}
+
+pub fn unpack_light(v: u32) -> math.Vec3 { v3((v & 511).to_f32(), (v >> 9 & 511).to_f32(), (v >> 18 & 511).to_f32()).scale(std.f32.exp2((v >> 27).to_f32() - 24.0)) }
+
+priv fn put_u32(mut out: [u8], at: u64, v: u32) { for k in 0u64..4 { out[at + k] = (v >> (k.to_u32() * 8) & 255).to_u8() } }
+priv fn get_u32(data: [u8], at: u64) -> u32 { data[at].to_u32() | data[at + 1].to_u32() << 8 | data[at + 2].to_u32() << 16 | data[at + 3].to_u32() << 24 }
+
+// ---- Radiance pictures, `.hdr`
+
+priv fn broken_hdr(why: str) -> BadMesh { BadMesh { path: "", message: why.clone() } }
+
+/// Reads a `.hdr` file into packed light.
+pub fn read_hdr(data: [u8]) -> Photo fails { BadMesh } {
+    let at: u64 = 0
+    let lines: Vec<str> = []
+    // The header ends with an empty line, and one more says how large it is.
+    let empty = false
+    while true {
+        let start = at
+        while at < data.len() && data[at] != '\n' && at - start < 4096 { at += 1 }
+        if at >= data.len() || data[at] != '\n' { fail broken_hdr("isn't a .hdr picture") }
+        let line = std.text.from_utf8_lossy(data[start..at])
+        at += 1
+        let last = empty
+        empty = line.trim().is_empty()
+        lines.push(line)
+        if last { break }
+    }
+    if !lines[0].starts_with("#?") { fail broken_hdr("isn't a .hdr picture") }
+    let words: Vec<str> = [w.clone() for w in lines[lines.len() - 1].trim().split(" ") if !w.is_empty()]
+    if words.len() != 4 || words[0] != "-Y" || words[2] != "+X" { fail broken_hdr("is stored in an unusual direction") }
+    let h = std.num.parse_u64(words[1]) ?? 0
+    let w = std.num.parse_u64(words[3]) ?? 0
+    if w == 0 || h == 0 || w * h > 1 << 27 { fail broken_hdr("has no size, or too large a one") }
+    let out: Vec<u8> = Vec.filled(w * h * 4, 0)
+    let row: Vec<u8> = Vec.filled(w * 4, 0)
+    for y in 0..h {
+        if at + 4 > data.len() { fail broken_hdr("ends too early") }
+        let packed = w >= 8 && w < 32768 && data[at] == 2 && data[at + 1] == 2 && (data[at + 2].to_u64() << 8 | data[at + 3].to_u64()) == w
+        if packed {
+            at += 4
+            for c in 0u64..4 {
+                let x: u64 = 0
+                while x < w {
+                    if at + 1 >= data.len() { fail broken_hdr("ends too early") }
+                    let n = data[at].to_u64()
+                    at += 1
+                    let same = n > 128
+                    let count = if same { n - 128 } else { n }
+                    if count == 0 || x + count > w || at + (if same { 1u64 } else { count }) > data.len() { fail broken_hdr("is damaged") }
+                    for k in 0..count { row[(x + k) * 4 + c] = data[if same { at } else { at + k }] }
+                    at += if same { 1u64 } else { count }
+                    x += count
+                }
+            }
+        } else {
+            if at + w * 4 > data.len() { fail broken_hdr("ends too early") }
+            for i in 0..w * 4 { row[i] = data[at + i] }
+            at += w * 4
+        }
+        for x in 0..w {
+            let e = row[x * 4 + 3].to_i32()
+            if e == 0 { continue }
+            let k = std.f32.exp2((e - 136).to_f32())
+            put_u32(mut out, (y * w + x) * 4, pack_light(v3(row[x * 4].to_f32() * k, row[x * 4 + 1].to_f32() * k, row[x * 4 + 2].to_f32() * k)))
+        }
+    }
+    Photo { path: "", w: w.to_u32(), h: h.to_u32(), pixels: move out }
+}
+
+/// An ordinary picture as a sky.
+pub fn light_of(move p: Photo) -> Photo {
+    for i in 0..p.pixels.len() / 4 {
+        let v = pack_light(v3(from_srgb(p.pixels[i * 4].to_u32()), from_srgb(p.pixels[i * 4 + 1].to_u32()), from_srgb(p.pixels[i * 4 + 2].to_u32())))
+        put_u32(mut p.pixels, i * 4, v)
+    }
+    move p
+}
+
+// ---- Which parts of a sky are bright
+
+const MOST_WIDE: u64 = 1024
+
+/// Divides a sky into `across` times `down` cells, and says how often to look at each for light.
+pub fn sky_cells(across: u32, down: u32, p: Photo) -> Vec<SkyCell> needs { std.tasks.Tasks } {
+    let (pw, ph) = (p.w.to_u64(), p.h.to_u64())
+    let (wide, tall) = (across.to_u64(), down.to_u64())
+    let rows = std.tasks.par_map_dynamic([y for y in 0u64..tall], 8) { y =>
+        let y0 = y * ph / tall
+        let y1 = std.num.max((y + 1) * ph / tall, y0 + 1)
+        // Rows near the top and bottom are small in truth.
+        let k = std.f32.sin((y.to_f32() + 0.5) / tall.to_f32() * std.f32.PI)
+        let out: Vec<f32> = Vec.with_capacity<f32>(wide)
+        for x in 0..wide {
+            let x0 = x * pw / wide
+            let x1 = std.num.max((x + 1) * pw / wide, x0 + 1)
+            let sum: f32 = 0.0
+            for j in y0..y1 { for i in x0..x1 { sum += luminance(unpack_light(get_u32(p.pixels, (j * pw + i) * 4))) } }
+            out.push(sum / ((y1 - y0) * (x1 - x0)).to_f32() * k)
+        }
+        move out
+    }
+    let weights: Vec<f32> = Vec.with_capacity<f32>(wide * tall)
+    let total: f64 = 0.0
+    for r in rows { for x in r {
+        weights.push(x)
+        total += x.to_f64()
+    } }
+    // A black sky has no bright parts.
+    if total <= 0.0 { return [SkyCell { keep: 1.0, alias: 0, share: 1.0 } for _ in weights] }
+    let table = alias_table(weights, total.to_f32())
+    let mean = (total / weights.len().to_f64()).to_f32()
+    [SkyCell { keep: table[i].0, alias: table[i].1, share: weights[i] / mean } for i in 0..weights.len()]
+}
+
+// ---- The sky itself, after Hillaire's "A Scalable and Production Ready Sky and Atmosphere Rendering Technique" (2020).
+// Lengths are in kilometres.
+
+const GROUND: f32 = 6360.0
+const SPACE: f32 = 6460.0
+/// What the sun sends above the air, in watts per square metre. About 3 of it arrives on a clear day.
+const SUNLIGHT: f32 = 4.0
+const RAYLEIGH: math.Vec3 = math.Vec3 { x: 0.005802, y: 0.013558, z: 0.0331 }
+const OZONE: math.Vec3 = math.Vec3 { x: 0.00065, y: 0.001881, z: 0.000085 }
+/// What dust and mist scatter at sea level, and what they swallow. This is a clear day; perfectly clean air has a tenth of it.
+const MIE: f32 = 0.055
+const SOOT: f32 = 0.0055
+/// How much the ground sends back.
+const EARTH: math.Vec3 = math.Vec3 { x: 0.22, y: 0.2, z: 0.17 }
+/// Size of the table of light that was scattered many times.
+const MANY: u64 = 32
+/// Of the one with what gets through: angles, and heights.
+const ANGLES: u64 = 256
+const HEIGHTS: u64 = 64
+
+/// Tables that depend on the haze alone.
+pub struct Air { haze: u32, through: Vec<simd<f32, 4>>, many: Vec<simd<f32, 4>> }
+
+/// The air at one height: what scatters light evenly, what scatters it ahead, and what takes it away.
+@inline(always)
+priv fn air_at(up: f32, haze: f32) -> (math.Vec3, f32, math.Vec3) {
+    let r = RAYLEIGH.scale(std.f32.exp(-up / 8.0))
+    let m = std.f32.exp(-up / 1.2) * haze
+    let o = OZONE.scale(std.f32.max(0.0, 1.0 - (up - 25.0).abs() / 15.0))
+    let mie = MIE * m
+    (r, mie, r.add(o).add(math.Vec3.splat(mie + SOOT * m)))
+}
+
+@inline(always)
+priv fn faded(d: math.Vec3) -> math.Vec3 { v3(std.f32.exp(-d.x), std.f32.exp(-d.y), std.f32.exp(-d.z)) }
+
+/// How far a ray from height `r` goes until it leaves the air, or hits the ground. `mu` is how much it goes up.
+@inline(always)
+priv fn way_out(r: f32, mu: f32) -> (f32, bool) {
+    let b = r * mu
+    let ground = b * b - (r - GROUND) * (r + GROUND)
+    if mu < 0.0 && ground >= 0.0 { return (std.f32.max(-b - std.f32.sqrt(ground), 0.0), true) }
+    (std.f32.max(-b + std.f32.sqrt(std.f32.max(b * b + (SPACE - r) * (SPACE + r), 0.0)), 0.0), false)
+}
+
+/// What is left of sunlight at a height.
+pub fn sun_through(r: f32, mu: f32, haze: f32) -> math.Vec3 {
+    let (far, down) = way_out(r, mu)
+    if down { return math.Vec3.ZERO }
+    let sum = math.Vec3.ZERO
+    let step = far / 40.0
+    for i in 0u64..40 {
+        let t = (i.to_f32() + 0.5) * step
+        let up = std.f32.sqrt(r * r + t * t + 2.0 * r * mu * t) - GROUND
+        sum = sum.add(air_at(up, haze).2.scale(step))
+    }
+    faded(sum)
+}
+
+@inline(always)
+priv fn blend3(a: math.Vec3, b: math.Vec3, k: f32) -> math.Vec3 { a.add(b.sub(a).scale(k)) }
+
+@inline(always)
+priv fn four(c: math.Vec3) -> simd<f32, 4> { std.simd.f32x4.from_array([c.x, c.y, c.z, 0.0]) }
+@inline(always)
+priv fn three(v: simd<f32, 4>) -> math.Vec3 { v3(std.simd.f32x4.lane(v, 0), std.simd.f32x4.lane(v, 1), std.simd.f32x4.lane(v, 2)) }
+
+/// A row of a table, or something between two of them.
+@derive(Copy)
+priv struct Rung { first: u64, part: f32 }
+
+@inline(always)
+priv fn rung_at(w: u64, h: u64, v: f32) -> Rung {
+    let y = std.f32.clamp(v, 0.0, 1.0) * (h - 1).to_f32()
+    let j = std.num.min(y.to_u64(), h - 2)
+    Rung { first: j * w, part: y - j.to_f32() }
+}
+
+@inline(always)
+priv fn look_up(table: [simd<f32, 4>], w: u64, l: Rung, u: f32) -> simd<f32, 4> {
+    let x = std.f32.clamp(u, 0.0, 1.0) * (w - 1).to_f32()
+    let i = std.num.min(x.to_u64(), w - 2)
+    let fx = std.simd.f32x4.splat(x - i.to_f32())
+    let row = table[l.first + i..l.first + i + w + 2]
+    let a = row[0] + (row[1] - row[0]) * fx
+    let b = row[w] + (row[w + 1] - row[w]) * fx
+    a + (b - a) * std.simd.f32x4.splat(l.part)
+}
+
+/// Angles near the horizon change the most, so the table has more of them.
+@inline(always)
+priv fn angle_in(mu: f32) -> f32 { 0.5 + 0.5 * std.f32.copysign(std.f32.sqrt(mu.abs()), mu) }
+
+/// Where a height is in the two tables.
+@inline(always)
+priv fn sun_rung(r: f32) -> Rung { rung_at(ANGLES, HEIGHTS, std.f32.sqrt(std.f32.max(r - GROUND, 0.0) / (SPACE - GROUND))) }
+@inline(always)
+priv fn rest_rung(r: f32) -> Rung { rung_at(MANY, MANY, (r - GROUND) / (SPACE - GROUND)) }
+@inline(always)
+priv fn Air.sun(a: Air, l: Rung, mu: f32) -> simd<f32, 4> { look_up(a.through, ANGLES, l, angle_in(mu)) }
+@inline(always)
+priv fn Air.rest(a: Air, l: Rung, mu: f32) -> simd<f32, 4> { look_up(a.many, MANY, l, mu * 0.5 + 0.5) }
+
+/// What a stretch of air sends on of the light that enters it, for each unit that it scatters.
+@inline(always)
+priv fn sent_on(pass: math.Vec3, gone: math.Vec3) -> math.Vec3 { v3((1.0 - pass.x) / std.f32.max(gone.x, 1.0e-9), (1.0 - pass.y) / std.f32.max(gone.y, 1.0e-9), (1.0 - pass.z) / std.f32.max(gone.z, 1.0e-9)) }
+
+pub fn air_of(haze: u32) -> Air needs { std.tasks.Tasks } {
+    let thick = haze.to_f32() / 100.0
+    let through = std.tasks.par_map_dynamic([i for i in 0..ANGLES * HEIGHTS], 256) { i =>
+        let h = (i / ANGLES).to_f32() / (HEIGHTS - 1).to_f32()
+        let x = (i % ANGLES).to_f32() / (ANGLES - 1).to_f32() * 2.0 - 1.0
+        four(sun_through(GROUND + h * h * (SPACE - GROUND) + 0.0001, std.f32.copysign(x * x, x), thick))
+    }
+    let a = Air { haze, through: move through, many: [] }
+    let rows = std.tasks.par_map_dynamic([i for i in 0..MANY], 1) { i => a.scattered(GROUND + std.f32.max(i.to_f32() / (MANY - 1).to_f32() * (SPACE - GROUND), 0.01), thick) }
+    for r in rows { for v in r { a.many.push(v) } }
+    move a
+}
+
+/// A place on a ray that light was sent out along: what it adds, and the angle to the sun from there, which is `x * sun.x + z * sun.z`.
+@derive(Copy)
+priv struct Stop { sent: simd<f32, 4>, line: Rung, x: f32, z: f32 }
+
+/// Light that was scattered twice or more at a height, for `MANY` heights of the sun.
+priv fn Air.scattered(a: Air, r: f32, haze: f32) -> Vec<simd<f32, 4>> {
+    // Where the sun is only matters for what arrives at each stop, so all else is done once.
+    let stops: Vec<Stop> = []
+    let grounds: Vec<Stop> = []
+    let again = math.Vec3.ZERO
+    for k in 0u64..64 {
+        // Directions spread evenly.
+        let z = 1.0 - (2.0 * k.to_f32() + 1.0) / 64.0
+        let phi = k.to_f32() * 2.3999632
+        let s = std.f32.sqrt(1.0 - z * z)
+        let d = v3(s * std.f32.cos(phi), s * std.f32.sin(phi), z)
+        let (far, down) = way_out(r, z)
+        let step = far / 20.0
+        let left = math.Vec3.ONE
+        for i in 0u64..20 {
+            let t = (i.to_f32() + 0.5) * step
+            let p = v3(d.x * t, d.y * t, r + d.z * t)
+            let here = p.length()
+            let (even, ahead, gone) = air_at(here - GROUND, haze)
+            let pass = faded(gone.scale(step))
+            let sent = left.mul(even.add(math.Vec3.splat(ahead))).mul(sent_on(pass, gone))
+            again = again.add(sent.scale(1.0 / 64.0))
+            stops.push(Stop { sent: four(sent.scale(1.0 / (64.0 * 4.0 * std.f32.PI))), line: sun_rung(here), x: p.x / here, z: p.z / here })
+            left = left.mul(pass)
+        }
+        if down {
+            let p = v3(d.x * far, d.y * far, r + d.z * far)
+            grounds.push(Stop { sent: four(left.mul(EARTH).scale(1.0 / (std.f32.PI * 64.0))), line: sun_rung(GROUND + 0.0001), x: p.x / p.length(), z: p.z / p.length() })
+        }
+    }
+    let out: Vec<simd<f32, 4>> = []
+    for i in 0..MANY {
+        let sun = i.to_f32() / (MANY - 1).to_f32() * 2.0 - 1.0
+        let side = std.f32.sqrt(std.f32.max(1.0 - sun * sun, 0.0))
+        let second = std.simd.f32x4.splat(0.0)
+        for q in stops { second += q.sent * a.sun(q.line, q.x * side + q.z * sun) }
+        for q in grounds {
+            let mu = q.x * side + q.z * sun
+            if mu > 0.0 { second += q.sent * a.sun(q.line, mu) * std.simd.f32x4.splat(mu) }
+        }
+        let v = three(second)
+        out.push(four(v3(v.x / (1.0 - again.x), v.y / (1.0 - again.y), v.z / (1.0 - again.z))))
+    }
+    move out
+}
+
+/// A stretch of a ray: what it sends on of light that is scattered evenly, ahead and any number of times, and the angle to the sun from
+/// there, which is `slope * ahead + base` for a ray that goes `ahead` towards the sun.
+@derive(Copy)
+priv struct Stretch { even: simd<f32, 4>, mie: simd<f32, 4>, all: simd<f32, 4>, sun: Rung, rest: Rung, slope: f32, base: f32 }
+
+/// All rays that go up as steeply: they pass through the same air, whichever way they go.
+priv struct Slant { z: f32, sun: math.Vec3, stretches: Vec<Stretch>, ground: simd<f32, 4> }
+
+/// `sun` has no x.
+priv fn Air.slant(a: Air, z: f32, sun: math.Vec3) -> Slant {
+    let haze = a.haze.to_f32() / 100.0
+    let r = GROUND + 0.05
+    let (far, down) = way_out(r, z)
+    let out = Slant { z, sun, stretches: [], ground: std.simd.f32x4.splat(0.0) }
+    let left = math.Vec3.ONE
+    let before: f32 = 0.0
+    for i in 0u64..32 {
+        // Steps grow, as the air is thickest close by.
+        let k = (i.to_f32() + 1.0) / 32.0
+        let next = far * k * k
+        let step = next - before
+        let t = before + step * 0.5
+        before = next
+        let up = r + z * t
+        let here = std.f32.sqrt(std.f32.max(1.0 - z * z, 0.0) * t * t + up * up)
+        let (ray, mie, gone) = air_at(here - GROUND, haze)
+        let pass = faded(gone.scale(step))
+        let sent = left.mul(sent_on(pass, gone))
+        out.stretches.push(Stretch { even: four(sent.mul(ray)), mie: four(sent.scale(mie)), all: four(sent.mul(ray.add(math.Vec3.splat(mie)))), sun: sun_rung(here), rest: rest_rung(here), slope: sun.y * t / here, base: sun.z * up / here })
+        left = left.mul(pass)
+    }
+    if down {
+        let mu = std.f32.max(sun.z, 0.0)
+        out.ground = four(left.mul(EARTH).scale(1.0 / std.f32.PI)) * (a.sun(sun_rung(GROUND + 0.0001), mu) * std.simd.f32x4.splat(mu) + a.rest(rest_rung(GROUND), sun.z) * std.simd.f32x4.splat(std.f32.PI))
+    }
+    move out
+}
+
+/// What comes from the direction that goes `y` towards the sun, for sunlight of 1.
+priv fn Air.light(a: Air, s: Slant, y: f32) -> math.Vec3 {
+    let c = y * s.sun.y + s.z * s.sun.z
+    let g: f32 = 0.8
+    let even = 3.0 / (16.0 * std.f32.PI) * (1.0 + c * c)
+    let ahead = 3.0 / (8.0 * std.f32.PI) * (1.0 - g * g) * (1.0 + c * c) / ((2.0 + g * g) * std.f32.pow(1.0 + g * g - 2.0 * g * c, 1.5))
+    let e = std.simd.f32x4.splat(even)
+    let m = std.simd.f32x4.splat(ahead)
+    let sum = s.ground
+    for q in s.stretches {
+        let mu = q.slope * y + q.base
+        sum += a.sun(q.sun, mu) * (q.even * e + q.mie * m) + a.rest(q.rest, mu) * q.all
+    }
+    three(sum)
+}
+
+/// How wide the picture of the sky is. It is half as tall.
+const SKY_WIDE: u64 = 1024
+
+/// Every so many places of the picture are worked out when it is in a hurry, and what is between them is blended.
+const HURRY: u64 = 8
+
+/// The same picture in a twentieth of the time, and softer.
+pub fn Air.quick_picture(a: Air, height: f32) -> Vec<u8> needs { std.tasks.Tasks } {
+    let s = height * std.f32.PI / 180.0
+    let sun = v3(0.0, std.f32.cos(s), std.f32.sin(s))
+    let (gw, gh) = (SKY_WIDE / 2 / HURRY + 1, SKY_WIDE / 2 / HURRY + 1)
+    let lines = std.tasks.par_map_dynamic([j for j in 0..gh], 1) { j =>
+        let th = std.f32.clamp(((j * HURRY).to_f32() + 0.5) / (SKY_WIDE / 2).to_f32(), 0.0, 1.0) * std.f32.PI
+        let (st, ct) = std.f32.sin_cos(th)
+        let slant = a.slant(ct, sun)
+        let out: Vec<math.Vec3> = [a.light(slant, st * std.f32.cos(((i * HURRY).to_f32() + 0.5) / SKY_WIDE.to_f32() * 2.0 * std.f32.PI)).scale(SUNLIGHT) for i in 0..gw]
+        move out
+    }
+    let grid: Vec<math.Vec3> = []
+    for l in lines { grid.append_copy(l) }
+    let rows = std.tasks.par_map_dynamic([y for y in 0..SKY_WIDE / 2], 16) { y =>
+        let out: Vec<u8> = Vec.filled(SKY_WIDE * 4, 0)
+        let j = y / HURRY
+        let fy = (y % HURRY).to_f32() / HURRY.to_f32()
+        for x in 0..SKY_WIDE / 2 {
+            let i = x / HURRY
+            let fx = (x % HURRY).to_f32() / HURRY.to_f32()
+            let v = pack_light(blend3(blend3(grid[j * gw + i], grid[j * gw + i + 1], fx), blend3(grid[(j + 1) * gw + i], grid[(j + 1) * gw + i + 1], fx), fy))
+            put_u32(mut out, (SKY_WIDE / 2 + x) * 4, v)
+            put_u32(mut out, (SKY_WIDE / 2 - 1 - x) * 4, v)
+        }
+        move out
+    }
+    let all: Vec<u8> = Vec.with_capacity<u8>(SKY_WIDE * SKY_WIDE * 2)
+    for r in rows { all.append_copy(r) }
+    move all
+}
+
+/// A picture of the sky, with the sun straight ahead.
+pub fn Air.picture(a: Air, height: f32) -> Vec<u8> needs { std.tasks.Tasks } {
+    let s = height * std.f32.PI / 180.0
+    let sun = v3(0.0, std.f32.cos(s), std.f32.sin(s))
+    let rows = std.tasks.par_map_dynamic([y for y in 0..SKY_WIDE / 2], 4) { y =>
+        let th = (y.to_f32() + 0.5) / (SKY_WIDE / 2).to_f32() * std.f32.PI
+        let (st, ct) = std.f32.sin_cos(th)
+        let slant = a.slant(ct, sun)
+        let out: Vec<u8> = Vec.filled(SKY_WIDE * 4, 0)
+        // Both sides of the sun look the same.
+        for x in 0..SKY_WIDE / 2 {
+            let v = pack_light(a.light(slant, st * std.f32.cos((x.to_f32() + 0.5) / SKY_WIDE.to_f32() * 2.0 * std.f32.PI)).scale(SUNLIGHT))
+            put_u32(mut out, (SKY_WIDE / 2 + x) * 4, v)
+            put_u32(mut out, (SKY_WIDE / 2 - 1 - x) * 4, v)
+        }
+        move out
+    }
+    let all: Vec<u8> = Vec.with_capacity<u8>(SKY_WIDE * SKY_WIDE * 2)
+    for r in rows { all.append_copy(r) }
+    move all
+}
+
+/// The sunlight that arrives, in watts per square metre.
+pub fn sunlight(height: f32, haze: f32) -> math.Vec3 { sun_through(GROUND + 0.05, std.f32.sin(height * std.f32.PI / 180.0), haze).scale(SUNLIGHT) }
+
+// ---- On the stage
+
+/// The sheet of a photo, which goes to the GPU the first time.
+pub fn Stage.sheet_of(mut st: Stage, which: u64) -> u32 {
+    while st.hung.len() <= which { st.hung.push(.None) }
+    if st.hung[which] is .Some(k) { return k }
+    let k = st.sheets.len().to_u32()
+    let p = st.library.photos[which]
+    st.sheets.push(Sheet { first: (st.texels_sent + st.texels.len() / 4).to_u32(), w: p.w, h: p.h, flags: p.flags })
+    st.texels.append_copy(p.pixels)
+    st.hung[which] = .Some(k)
+    k
+}
+
+/// The sky of a moment, as far as the kernel's settings go. What is in it comes with `paint_sky`.
+pub fn Stage.raise_sky(mut st: Stage, s: Scene) -> Option<Dome> {
+    let .Some(k) = s.sky else { return .None }
+    let d = Dome { key: k.key, sheet: 0, tint: k.tint, turn: k.turn, wide: SKY_WIDE.to_u32(), tall: (SKY_WIDE / 2).to_u32() }
+    if k.key is .Photo { which } {
+        d.sheet = st.sheet_of(which)
+        d.wide = std.num.min(st.library.photos[which].w, MOST_WIDE.to_u32())
+        d.tall = std.num.min(st.library.photos[which].h, MOST_WIDE.to_u32() / 2)
+        return .Some(d)
+    }
+    if st.air_sheet is .None {
+        // Room for one that changes.
+        st.air_sheet = .Some(st.sheets.len().to_u32())
+        st.sheets.push(Sheet { first: (st.texels_sent + st.texels.len() / 4).to_u32(), w: d.wide, h: d.tall, flags: 0 })
+        for _ in 0..SKY_WIDE * SKY_WIDE * 2 { st.texels.push(0) }
+    }
+    d.sheet = st.air_sheet ?? 0
+    .Some(d)
+}
+
+/// The cells of a sky, and its pixels if it was worked out. Nothing when it is the one from last time.
+pub fn Stage.paint_sky(mut st: Stage, d: Dome) -> Option<(Vec<SkyCell>, Vec<u8>)> needs { std.tasks.Tasks } {
+    if st.painted is .Some(k) && same_sky(k, d.key) && (st.hurried || !st.rough_sky) { return .None }
+    st.rough_sky = st.hurried
+    st.painted = .Some(d.key)
+    match d.key {
+        .Photo { which } => {
+            let known = if st.cells is .Some(c) { c.0 == which && c.1 == d.wide && c.2 == d.tall } else { false }
+            if !known { st.cells = .Some((which, d.wide, d.tall, sky_cells(d.wide, d.tall, st.library.photos[which]))) }
+            if st.cells is .Some(c) { .Some((c.3.clone(), [])) } else { .None }
+        }
+        .Air { height, haze } => {
+            if !(st.air is .Some(a) && a.haze == haze) { st.air = .Some(air_of(haze)) }
+            let pixels: Vec<u8> = if st.air is .Some(a) { if st.hurried { a.quick_picture(height.to_f32() / 100.0) } else { a.picture(height.to_f32() / 100.0) } } else { [] }
+            let p = Photo { path: "", w: d.wide, h: d.tall, pixels: move pixels }
+            .Some((sky_cells(d.wide, d.tall, p), move p.pixels))
+        }
+    }
+}

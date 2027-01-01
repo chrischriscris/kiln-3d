@@ -1,0 +1,739 @@
+/// The background Kiln: makes films and pictures and lets agents work, for a window or anyone else, and goes on when
+/// they have left. It starts when there is something to do, and leaves when there isn't. The work itself is done by
+/// other processes, so whatever happens to one of them, the rest goes on.
+namespace kiln
+
+/// How long it stays without anything to do.
+const LINGER_NANOS: u64 = 5_000_000_000
+/// A helper that hasn't called by now never will.
+const CALL_NANOS: u64 = 15_000_000_000
+/// News go out no more often than this.
+const NEWS_NANOS: u64 = 30_000_000
+const MOST_CARDS: u64 = 40
+/// Nobody came back in this time for what was made for another computer.
+const LEFT_SECONDS: i64 = 14 * 86_400
+
+/// Someone who is connected.
+priv struct Caller {
+    line: Line
+    /// Whether the queue tells when there is room to write.
+    writing: bool = false
+    /// What they know, if they want to know.
+    watching: bool = false
+    pictures: bool = false
+    known: Known = Known {}
+    told: u64 = 0
+    seen: Vec<(str, u64)> = []
+    /// Until when they need the graphics card for themselves.
+    first: u64 = 0
+    /// The job that they do, if they are a helper, and the computer that they have a part of it made on.
+    works: str = ""
+    place: str = ""
+    /// How many frames that one could take.
+    hungry: u64 = 0
+}
+
+/// A process that does a job.
+priv struct Helper { id: str, pid: u64, since: u64, called: bool = false, asleep: bool = false, draws: bool, place: str = "", dismissed: bool = false }
+
+priv struct Background {
+    memory: str
+    me: str
+    board: Board
+    callers: Vec<Caller> = []
+    helpers: Vec<Helper> = []
+    /// Since when nothing happened, and since when someone else draws.
+    calm: u64 = 0
+    held: Option<u64> = .None
+    leaving: bool = false
+}
+
+priv fn Background.folder(b: Background, id: str) -> str { std.path.join(b.memory, "Jobs/$id") }
+priv fn Background.file(b: Background, name: str) -> str { std.path.join(b.memory, "Files/$name") }
+
+/// Which program this is, down to the day it was built.
+pub fn build_of(program: str) -> str needs { std.sys.Fs } {
+    let o = source(program)
+    "${o.modified}-${o.len}"
+}
+
+priv fn Background.keep(b: Background, i: u64) needs { std.sys.Fs } {
+    let o = b.board.orders[i]
+    std.sys.Fs.write_atomic("${b.folder(o.card.id)}/card.json", std.bytes.of_str(std.json.encode(o.card))) catch { std.sys.IoError { .. } => {} }
+}
+
+/// Another state for a job, on disk too.
+priv fn Background.put_state(mut b: Background, i: u64, state: str, why: str) needs { std.sys.Fs } {
+    b.board.set_state(i, state, why)
+    b.keep(i)
+    // Whoever looks at it later wants to see how far it got.
+    let o = b.board.orders[i]
+    if !o.card.is_active() && o.picture.len() > 0 { std.sys.Fs.write_atomic("${b.folder(o.card.id)}/last.png", o.picture) catch { std.sys.IoError { .. } => {} } }
+}
+
+/// Finds the jobs of last time. Those that were at work when it ended go on.
+priv fn Background.recall(mut b: Background) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let all = std.sys.Fs.list(std.path.join(b.memory, "Jobs")) catch { std.sys.IoError { .. } => [] }
+    let found: Vec<Order> = []
+    for e in all {
+        let folder = b.folder(e.name)
+        let o: Option<Order> = try {
+            let c: Card = std.json.decode(std.text.from_utf8_lossy(std.sys.Fs.read("$folder/card.json")?))?
+            let recipe = try { std.text.from_utf8_lossy(std.sys.Fs.read("$folder/recipe.json")?) } catch { std.sys.IoError { .. } => "" }
+            let lines: Vec<str> = try { [l.clone() for l in std.text.from_utf8_lossy(std.sys.Fs.read("$folder/lines.txt")?).lines()] } catch { std.sys.IoError { .. } => [] }
+            let picture = std.sys.Fs.read("$folder/last.png") catch { std.sys.IoError { .. } => [] }
+            .Some(Order { card: move c, recipe, lines: move lines, picture: move picture })
+        } catch { _ => .None }
+        if move o is .Some(o) { found.push(move o) }
+    }
+    found.sort_by() { x, y => x.card.asked.cmp(y.card.asked) }
+    for f in found {
+        let o = f.clone()
+        if o.card.is_active() { end_leftover(b.folder(o.card.id)) }
+        if o.card.is_active() && (o.recipe.is_empty() || o.card.kind == "agent" && o.card.state == "working") {
+            o.card.state = "failed"
+            o.card.why = "It was cut off."
+        } else if o.card.is_active() { o.card.state = "waiting" }
+        o.card.held = false
+        if o.picture.len() > 0 { o.pictured = 1 }
+        b.board.orders.push(move o)
+        let i = b.board.orders.len() - 1
+        b.board.touch(i)
+        b.keep(i)
+    }
+    if b.board.now == 0 { b.board.now = 1 }
+    let wall = std.sys.Clock.wall().ns / 1_000_000_000
+    let n: u64 = 0
+    while n < b.board.orders.len() {
+        let c = b.board.orders[n].card.clone()
+        if !c.is_active() && c.out.starts_with(b.folder(c.id)) && c.asked < wall - (if c.kind == "frames" { LEFT_SECONDS / 14 } else { LEFT_SECONDS }) { b.drop(n) } else { n += 1 }
+    }
+    // Old ones are of no use to anyone.
+    let k: u64 = 0
+    while k < b.board.orders.len() && b.board.orders.len() > MOST_CARDS { if b.board.orders[k].card.is_active() { k += 1 } else { b.drop(k) } }
+}
+
+/// Ends a helper that outlived the background Kiln that started it. It holds a lock for as long as it lives, so this
+/// can't be another program that has got its number since.
+priv fn end_leftover(folder: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let pid: u64 = try { std.num.parse_u64(std.text.from_utf8_lossy(std.sys.Fs.read("$folder/pid")?).trim())? } catch { _ => 0 }
+    if pid == 0 { return }
+    for round in 0u64..20 {
+        if !is_locked("$folder/lock") { return }
+        if round == 0 { std.sys.Process.kill(pid, std.sys.SIGKILL) catch { _ => {} } }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+/// Whether someone holds this lock.
+priv fn is_locked(path: str) -> bool needs { std.sys.Fs } {
+    let f = std.sys.Fs.open(path, .ReadWriteCreate) catch { std.sys.IoError { .. } => return false }
+    let free = try {
+        std.sys.Fs.lock(f, .ExclusiveNonBlocking)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close_quiet(move f)
+    !free
+}
+
+/// Forgets a job, and all that was kept for it.
+priv fn Background.drop(mut b: Background, i: u64) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(b.folder(b.board.orders[i].card.id)) catch { std.sys.IoError { .. } => {} }
+    b.board.forget(i)
+    b.sweep()
+}
+
+/// Throws away files that no job needs any more.
+priv fn Background.sweep(b: Background) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(std.path.join(b.memory, "Files")) catch { std.sys.IoError { .. } => [] } {
+        let used = false
+        for o in b.board.orders { if o.recipe.contains(e.name) { used = true } }
+        if !used { std.sys.Fs.remove(b.file(e.name)) catch { std.sys.IoError { .. } => {} } }
+    }
+}
+
+// ---- What callers want.
+
+/// Takes a new job. The same one again is still the same one.
+priv fn Background.take(mut b: Background, w: std.json.Value, who: str, wall: i64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let recipe = w.encode()
+    let id = digest_of(std.bytes.of_str(recipe), 8)
+    if b.board.find(id) is .Some(i) {
+        let c = b.board.orders[i].card.clone()
+        if c.is_active() && b.board.orders[i].lacks.is_empty() { return "{\"job\": ${quote(id)}}" }
+        let now = source(c.out)
+        if c.state == "done" && now.there && now.len == c.size && now.modified == c.modified { return "{\"job\": ${quote(id)}}" }
+        if c.state == "done" { b.drop(i) }
+    }
+    let files = child(w, "files")
+    let lacks: Vec<str> = []
+    for k in keys_of(files) {
+        let n = child(files, k).as_str() ?? ""
+        if !is_stored_name(n) { return "{\"no\": \"${n.replace("\"", "")} is not the name of a file\"}" }
+        if !std.sys.Fs.exists(b.file(n))? && position_of(lacks, n) is .None { lacks.push(n) }
+    }
+    let i = b.board.find(id) ?? b.board.orders.len()
+    if i == b.board.orders.len() {
+        // One that is asked for from another computer has no place here, and waits in a folder of its own until it is fetched.
+        let out = words_in(child(w, "out"))
+        if !out.is_empty() && !out.starts_with("/") {
+            if out.contains("/") || out.starts_with(".") { return "{\"no\": \"only a plain name can be kept here\"}" }
+            std.sys.Fs.make_dir_all("${b.folder(id)}/made")?
+            out = "${b.folder(id)}/made/$out"
+        }
+        b.board.orders.push(Order { card: Card { id: id.clone(), kind: words_in(child(w, "kind")), name: words_in(child(w, "name")), scene: words_in(child(w, "scene")), out, on: words_in(child(w, "on")), asked: wall }, recipe })
+    }
+    b.board.orders[i].lacks = [l.clone() for l in lacks]
+    b.board.orders[i].tries = 0
+    b.board.orders[i].asker = who.clone()
+    std.sys.Fs.make_dir_all(b.folder(id))?
+    std.sys.Fs.write_atomic("${b.folder(id)}/recipe.json", std.bytes.of_str(b.board.orders[i].recipe))?
+    b.put_state(i, "waiting", "")
+    "{\"job\": ${quote(id)}, \"lack\": [${std.text.join([quote(l) for l in lacks], ", ")}]}"
+}
+
+/// Takes a file that some job needs. Its name says what has to be in it.
+priv fn Background.store(mut b: Background, name: str, body: [u8]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !is_stored_name(name) || digest_of(body, 20) != name[..40] { return "{\"no\": \"that file is not what it says\"}" }
+    std.sys.Fs.write_atomic(b.file(name), body)?
+    for i in 0..b.board.orders.len() { b.board.orders[i].lacks = [l.clone() for l in b.board.orders[i].lacks if l != name] }
+    ""
+}
+
+/// What was made for another computer, with the size of each file.
+priv fn Background.made(b: Background, i: u64) -> str needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    if b.board.orders[i].card.state == "done" { for e in std.sys.Fs.list("${b.folder(b.board.orders[i].card.id)}/made") catch { std.sys.IoError { .. } => [] } {
+        files.push("{\"name\": ${quote(e.name)}, \"size\": ${source("${b.folder(b.board.orders[i].card.id)}/made/${e.name}").len}}")
+    } }
+    "{\"files\": [${std.text.join(files, ", ")}]}"
+}
+
+/// Stops the helper of a job. One that draws ends at once. An agent gets a moment to finish its sentence, and one that
+/// is seen to elsewhere has to be stopped there.
+priv fn Background.end_helper(mut b: Background, id: str, now: u64, forget: bool) needs { std.sys.Process } {
+    for k in 0..b.helpers.len() {
+        // Those that have a part of it made elsewhere are sent home once they are no longer needed.
+        if b.helpers[k].id != id || !b.helpers[k].place.is_empty() { continue }
+        let gentle = false
+        if !b.helpers[k].draws { for c in 0..b.callers.len() { if b.callers[c].works == id {
+            if b.callers[c].place.is_empty() { b.callers[c].line.say("{\"stop\": true, \"forget\": $forget}") }
+            gentle = true
+        } } }
+        if !gentle { std.sys.Process.kill(b.helpers[k].pid, std.sys.SIGKILL) catch { _ => {} } }
+    }
+    if now == 0 { b.calm = 0 }
+}
+
+/// Does what someone asks for, and gives the answer if there is one.
+priv fn Background.answer(mut b: Background, c: u64, w: Word, now: u64) -> str needs { std.sys.Host } fails { std.sys.IoError } {
+    let h = w.head
+    let id = b.callers[c].works.clone()
+    if h.get_view("hello") is .Some(v) {
+        let theirs = v.as_f64() ?? 0.0
+        return "{\"hello\": $WIRE, \"build\": ${quote(build_of(b.me))}, \"idle\": ${b.board.is_idle()}, \"understood\": ${theirs == WIRE.to_f64()}}"
+    }
+    if h.get_view("watch") is .Some(v) {
+        let heard: Vec<(str, u64)> = [(k.clone(), whole_number(child(child(h, "heard"), k))) for k in keys_of(child(h, "heard"))]
+        b.callers[c].known = Known { era: child(h, "era").as_str() ?? "", now: whole_number(v.to_owned()), heard: move heard }
+        b.callers[c].watching = true
+        b.callers[c].pictures = child(h, "pictures").as_bool() == .Some(true)
+        b.callers[c].told = 0
+        return ""
+    }
+    if h.get_view("want") is .Some(v) { return b.take(v.to_owned(), "${b.callers[c].line.fd}", std.sys.Clock.wall().ns / 1_000_000_000)? }
+    if child(h, "put").as_str() is .Some(name) { return b.store(name, w.body)? }
+    if h.get_view("first") is .Some(v) {
+        b.callers[c].first = now + std.num.min(whole_number(v.to_owned()), 600_000) * 1_000_000
+        return ""
+    }
+    if child(h, "retire").as_bool() == .Some(true) {
+        b.leaving = b.board.is_idle()
+        return "{\"retire\": ${b.leaving}}"
+    }
+    if child(h, "list").as_str() is .Some(j) { return if b.board.find(j) is .Some(i) { b.made(i) } else { "{\"no\": \"there is no such job\"}" } }
+    if child(h, "get").as_str() is .Some(j) {
+        let name = words_in(child(h, "file"))
+        let from_ = whole_number(child(h, "from"))
+        if b.board.find(j) is .None || name.is_empty() || name.contains("/") || name.starts_with(".") { return "{\"no\": \"there is no such file\"}" }
+        let f = std.sys.Fs.open("${b.folder(j)}/made/$name", .Read)?
+        defer std.sys.Fs.close_quiet(move f)
+        let len = source("${b.folder(j)}/made/$name").len
+        let piece = std.sys.Fs.read_exact_at(f, from_, std.num.min(PIECE, len - std.num.min(from_, len)))?
+        b.callers[c].line.send("{\"file\": ${quote(name)}, \"from\": $from_, \"size\": $len}", piece)
+        return ""
+    }
+    if child(h, "do").as_str() is .Some(j) {
+        let .Some(i) = b.board.find(j) else { return "{\"no\": \"there is no such job\"}" }
+        b.board.orders[i].due = numbers_in(child(h, "frames"))
+        for k in 0..b.callers.len() { if b.callers[k].works == j { b.callers[k].line.say("{\"frames\": ${numbers_said(b.board.orders[i].due)}}") } }
+        // It had gone to rest.
+        if b.board.orders[i].card.state == "stopped" && b.board.orders[i].card.why == UNASKED { b.put_state(i, "waiting", "") }
+        return ""
+    }
+    for what in ["stop", "go", "forget"] {
+        let .Some(j) = child(h, what).as_str() else { continue }
+        let .Some(i) = b.board.find(j) else { return "{\"no\": \"there is no such job\"}" }
+        let state = b.board.orders[i].card.state.clone()
+        if what == "go" {
+            if state != "stopped" && state != "failed" || b.board.orders[i].card.kind == "agent" { return "{\"no\": \"only what was stopped can go on\"}" }
+            b.board.orders[i].tries = 0
+            b.put_state(i, "waiting", "")
+        } else {
+            b.end_helper(j, now, what == "forget")
+            if b.board.orders[i].card.is_active() && (what == "forget" || state == "waiting" || b.board.orders[i].card.draws()) { b.put_state(i, "stopped", "") }
+            if what == "forget" { b.drop(i) }
+        }
+        return "{\"job\": ${quote(j)}}"
+    }
+    if child(h, "work").as_str() is .Some(j) {
+        // Only the one that was sent for.
+        let mine = false
+        let place = ""
+        for k in 0..b.helpers.len() { if b.helpers[k].id == j && !b.helpers[k].called && b.helpers[k].pid == whole_number(child(h, "pid")) {
+            b.helpers[k].called = true
+            place = b.helpers[k].place.clone()
+            mine = true
+        } }
+        let at = b.board.find(j)
+        if !mine || at is .None { return "{\"no\": \"nobody asked for that\"}" }
+        b.callers[c].works = j.clone()
+        b.callers[c].place = place
+        return "{\"job\": ${quote(j)}, \"out\": ${quote(b.board.orders[at ?? 0].card.out)}, \"due\": ${numbers_said(b.board.orders[at ?? 0].due)}, \"recipe\": ${b.board.orders[at ?? 0].recipe}}"
+    }
+    if id.is_empty() { return "{\"no\": \"that is not something to ask for\"}" }
+    let .Some(i) = b.board.find(id) else { return "" }
+    let here = b.callers[c].place.is_empty()
+    if b.board.orders[i].card.state != "working" { return if here { "" } else { "{\"thanks\": true}" } }
+    if !here { return b.hear_lender(c, i, h, now) }
+    if h.get_view("at") is .Some(v) {
+        let done = whole_number(v.to_owned())
+        let shared = b.board.orders[i].card.is_shared()
+        if shared {
+            b.board.orders[i].share.front = done
+            done = b.board.orders[i].share.done()
+            if b.board.orders[i].share.since == 0 {
+                b.board.orders[i].share.since = now
+                b.board.orders[i].share.had = done
+            }
+        }
+        if done > b.board.orders[i].card.done { b.board.orders[i].tries = 0 }
+        b.board.orders[i].card.done = done
+        b.board.orders[i].card.of = whole_number(child(h, "of"))
+        b.board.orders[i].card.note = words_in(child(h, "note"))
+        b.board.orders[i].card.left = if h.get_view("left") is .Some(l) { .Some(whole_number(l.to_owned())) } else { .None }
+        if shared && b.board.orders[i].share.left(b.board.orders[i].card.of, now) is .Some(s) { b.board.orders[i].card.left = .Some(s) }
+        b.board.touch(i)
+        if w.body.len() > 0 {
+            b.board.orders[i].picture = w.body.clone()
+            b.board.orders[i].pictured = b.board.now
+        }
+        // A film that is cut off here goes on from its last second anyway, so the disk needs to know only now and then.
+        if done % 24 == 0 { b.keep(i) }
+        return ""
+    }
+    if child(h, "line").as_str() is .Some(l) {
+        b.board.orders[i].lines.push(l.clone())
+        if b.board.orders[i].card.kind == "frames" { b.board.orders[i].tries = 0 }
+        b.board.touch(i)
+        let f = std.sys.Fs.open("${b.folder(id)}/lines.txt", .Append)?
+        defer std.sys.Fs.close_quiet(move f)
+        std.sys.Fs.write_all(f, std.bytes.of_str("$l\n"))?
+        return ""
+    }
+    if h.get_view("made") is .Some(v) {
+        let o = source(b.board.orders[i].card.out)
+        b.board.orders[i].card.report = with_lenders(v.as_str() ?? "", b.board.orders[i].share.lent, b.board.orders[i].card.trouble)
+        b.board.orders[i].card.seconds += child(h, "seconds").as_f64() ?? 0.0
+        b.board.orders[i].card.size = o.len
+        b.board.orders[i].card.modified = o.modified
+        if b.board.orders[i].card.of > 0 { b.board.orders[i].card.done = b.board.orders[i].card.of }
+        b.put_state(i, "done", "")
+        b.clear(i)
+        return "{\"thanks\": true}"
+    }
+    if child(h, "failed").as_str() is .Some(why) {
+        // Being stopped is what was asked for, so nothing went wrong.
+        let again = child(h, "again").as_bool() == .Some(true)
+        b.board.orders[i].tries += 1
+        // Someone may have asked for more while it was leaving.
+        let missing = false
+        if why == UNASKED { for n in b.board.orders[i].due { if !source("${b.folder(id)}/made/$n.png").there { missing = true } } }
+        if missing { b.put_state(i, "waiting", "") } else if child(h, "stopped").as_bool() == .Some(true) { b.put_state(i, "stopped", why) } else if again && b.board.orders[i].tries < 4 { b.put_state(i, "waiting", "") } else { b.put_state(i, "failed", why) }
+        return "{\"thanks\": true}"
+    }
+    "{\"no\": \"that is not something to ask for\"}"
+}
+
+/// Does what someone says who has a part of a film made on another computer.
+priv fn Background.hear_lender(mut b: Background, c: u64, i: u64, h: std.json.Value, now: u64) -> str {
+    let place = b.callers[c].place.clone()
+    if h.get_view("take") is .Some(v) {
+        b.callers[c].hungry = whole_number(v.to_owned())
+        return ""
+    }
+    if h.get_view("there") is .Some(v) {
+        b.board.orders[i].share.comes(whole_number(v.to_owned()), place)
+        b.board.orders[i].card.done = b.board.orders[i].share.done()
+        if b.board.orders[i].share.left(b.board.orders[i].card.of, now) is .Some(s) { b.board.orders[i].card.left = .Some(s) }
+        b.board.touch(i)
+        return ""
+    }
+    let why = child(h, "lend").as_str() ?? (child(h, "failed").as_str() ?? "")
+    let others: Vec<str> = [w.clone() for w in b.board.orders[i].card.with if w != place]
+    if h.get_view("lend") is .Some(_) && why.is_empty() {
+        others.push(place.clone())
+        b.board.orders[i].card.trouble = ""
+    }
+    if !why.is_empty() { b.board.orders[i].card.trouble = why }
+    b.board.orders[i].card.with = move others
+    b.board.touch(i)
+    if h.get_view("lend") is .Some(_) { "" } else { "{\"thanks\": true}" }
+}
+
+/// A report that also says what others did.
+pub fn with_lenders(report: str, lent: [(str, u64)], trouble: str) -> str {
+    if !report.ends_with("}") || lent.is_empty() && trouble.is_empty() { return report.clone() }
+    let frames = if lent.is_empty() { "" } else { ", \"frames_made_elsewhere\": {${std.text.join(["${quote(l.0)}: ${l.1}" for l in lent], ", ")}}" }
+    let more = if trouble.is_empty() { "" } else { ", \"trouble\": ${quote(trouble)}" }
+    "${report[..report.len() - 1]}$frames$more}"
+}
+
+pub fn numbers_in(v: std.json.Value) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(whole_number(x.to_owned())) } }
+    out
+}
+pub fn numbers_said(all: [u64]) -> str { "[${std.text.join(["$n" for n in all], ", ")}]" }
+
+/// Sends for those who can take a part in a film, tells them which frames, and sends them home when it is over.
+priv fn Background.share_out(mut b: Background, now: u64) needs { std.sys.Process, std.sys.Fs } {
+    for i in 0..b.board.orders.len() {
+        let card = b.board.orders[i].card.clone()
+        if !card.is_shared() || card.state != "working" || card.of == 0 { continue }
+        for n in 0..b.board.orders[i].share.places.len() {
+            let place = b.board.orders[i].share.places[n].clone()
+            let sent = position_of(b.board.orders[i].share.gave_up, place) is .Some(_)
+            for h in b.helpers { if h.id == card.id && h.place == place { sent = true } }
+            if sent { continue }
+            let pid: u64 = try {
+                let c = std.sys.command(b.me)
+                for x in ["work", b.memory.clone(), card.id.clone(), place.clone()] { std.sys.arg(mut c, x) }
+                send_off(c, move .File { path: "${b.folder(card.id)}/log-$n.txt" })?
+            } catch { std.sys.IoError { .. } => 0 }
+            if pid == 0 { b.board.orders[i].share.gave_up.push(place) } else { b.helpers.push(Helper { id: card.id.clone(), pid, since: now, draws: false, place }) }
+        }
+    }
+    for c in 0..b.callers.len() {
+        if b.callers[c].place.is_empty() { continue }
+        let place = b.callers[c].place.clone()
+        let i = b.board.find(b.callers[c].works)
+        if i is .Some(k) && b.board.orders[k].card.is_active() {
+            if b.callers[c].hungry == 0 || b.board.orders[k].card.of == 0 { continue }
+            let frames = b.board.orders[k].share.give(place, b.board.orders[k].card.of, b.callers[c].hungry)
+            if frames.is_empty() { continue }
+            b.callers[c].hungry = 0
+            b.callers[c].line.say("{\"frames\": ${numbers_said(frames)}}")
+            continue
+        }
+        for k in 0..b.helpers.len() { if b.helpers[k].id == b.callers[c].works && b.helpers[k].place == place && !b.helpers[k].dismissed {
+            b.helpers[k].dismissed = true
+            b.callers[c].line.say("{\"stop\": true, \"forget\": true}")
+        } }
+    }
+}
+
+/// One of those has left. What it was asked for is free for others.
+priv fn Background.let_go(mut b: Background, id: str, place: str) needs { std.sys.Fs } {
+    let dismissed = false
+    for h in b.helpers { if h.id == id && h.place == place { dismissed = h.dismissed } }
+    b.helpers = [h.clone() for h in b.helpers if h.id != id || h.place != place]
+    let .Some(i) = b.board.find(id) else { return }
+    b.board.orders[i].share.take_back(place)
+    // If it was sent home and the film went on after that, it can come again.
+    if !dismissed { b.board.orders[i].share.gave_up.push(place.clone()) }
+    b.board.orders[i].card.with = [w.clone() for w in b.board.orders[i].card.with if w != place]
+    b.board.touch(i)
+    // It may have brought something after the rest was cleared away.
+    if b.board.orders[i].card.state == "done" { b.clear(i) }
+}
+
+/// Takes away what was only needed to make it.
+priv fn Background.clear(mut b: Background, i: u64) needs { std.sys.Fs } {
+    let folder = b.folder(b.board.orders[i].card.id)
+    for e in std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => [] } {
+        if e.name != "card.json" && e.name != "last.png" && e.name != "lines.txt" && e.name != "made" { std.sys.Fs.remove("$folder/${e.name}") catch { std.sys.IoError { .. } => {} } }
+    }
+    b.board.orders[i].recipe = ""
+    b.sweep()
+}
+
+// ---- Going round.
+
+/// Starts whatever can start now.
+priv fn Background.begin(mut b: Background, now: u64) needs { std.sys.Process, std.sys.Fs } {
+    while b.board.next() is .Some(i) {
+        let card = b.board.orders[i].card.clone()
+        // The last one that did this has to be gone.
+        for h in b.helpers { if h.id == card.id && h.place.is_empty() { return } }
+        let folder = b.folder(card.id)
+        if card.is_shared() {
+            // Frames that others made before a break are still good.
+            let s = Together { places: [c.name.clone() for c in computers_in(b.memory).computers], lent: b.board.orders[i].share.lent.clone() }
+            for e in std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => [] } { if e.name.starts_with("frame-") && e.name.ends_with(".png") { s.there.push(std.num.parse_u64(e.name[6..e.name.len() - 4]) ?? 0) } }
+            b.board.orders[i].share = move s
+        }
+        let pid: u64 = try {
+            let c = std.sys.command(b.me)
+            for x in ["work", b.memory.clone(), card.id.clone()] { std.sys.arg(mut c, x) }
+            let pid = send_off(c, move .File { path: "$folder/log.txt" })?
+            std.sys.Fs.write("$folder/pid", std.bytes.of_str("$pid"))?
+            pid
+        } catch { std.sys.IoError { .. } => 0 }
+        if pid == 0 {
+            b.put_state(i, "failed", "Kiln couldn't start another of itself.")
+            continue
+        }
+        b.helpers.push(Helper { id: card.id.clone(), pid, since: now, draws: card.draws() })
+        b.put_state(i, "working", "")
+    }
+}
+
+/// Helpers that left without a word, or never came.
+priv fn Background.mourn(mut b: Background, id: str) needs { std.sys.Fs, std.sys.Process } {
+    b.helpers = [h.clone() for h in b.helpers if h.id != id || !h.place.is_empty()]
+    let .Some(i) = b.board.find(id) else { return }
+    if b.board.orders[i].card.state != "working" { return }
+    b.board.orders[i].tries += 1
+    if b.board.orders[i].card.kind != "agent" && b.board.orders[i].tries < 4 {
+        b.put_state(i, "waiting", "")
+        return
+    }
+    let log = try { std.text.from_utf8_lossy(std.sys.Fs.read("${b.folder(id)}/log.txt")?).trim() } catch { std.sys.IoError { .. } => "" }
+    let first = if log.is_empty() { "" } else { " ${log[..std.text.floor_char_boundary(log, 300)]}" }
+    b.put_state(i, "failed", "It stopped unexpectedly.$first")
+}
+
+/// Lets those who draw rest while someone needs the graphics card more, and wakes them after that.
+priv fn Background.give_way(mut b: Background, now: u64) needs { std.sys.Process } {
+    let someone = false
+    for c in b.callers { if c.first > now { someone = true } }
+    if !someone { b.held = .None } else if b.held is .None { b.held = .Some(now) }
+    for k in 0..b.helpers.len() {
+        let h = b.helpers[k].clone()
+        if !h.draws { continue }
+        // Before it has called it only reads files, and nobody would know whether it is well.
+        // A film that others help with rests only once they know how long it is.
+        let ready = true
+        if b.board.find(h.id) is .Some(i) { ready = !b.board.orders[i].card.is_shared() || b.board.orders[i].card.of > 0 }
+        if h.asleep != someone && h.called && ready {
+            std.sys.Process.kill(h.pid, if someone { std.os.SIGSTOP } else { std.os.SIGCONT }) catch { _ => {} }
+            b.helpers[k].asleep = someone
+            // From now on it goes at another speed.
+            if b.board.find(h.id) is .Some(i) {
+                b.board.orders[i].share.since = now
+                b.board.orders[i].share.had = b.board.orders[i].share.done()
+            }
+        }
+        let long = if b.held is .Some(t) { now > t + 1_500_000_000 } else { false }
+        if b.board.find(h.id) is .Some(i) { if b.board.orders[i].card.held != long {
+            b.board.orders[i].card.held = long
+            b.board.touch(i)
+        } }
+    }
+}
+
+/// Tells everyone what they don't know yet. Whoever is slow to listen isn't told again before they are done, and then
+/// gets it all in one.
+priv fn Background.tell(mut b: Background, now: u64) -> bool {
+    let later = false
+    for c in 0..b.callers.len() {
+        let w = b.callers[c].clone_state()
+        if !w.watching || !b.callers[c].line.quiet() { continue }
+        if w.known.era != b.board.era || w.known.now != b.board.now {
+            if now < w.told + NEWS_NANOS {
+                later = true
+                continue
+            }
+            b.callers[c].line.say(b.board.news(w.known.era, w.known.now, w.known.heard))
+            b.callers[c].told = now
+            b.callers[c].known.era = b.board.era.clone()
+            b.callers[c].known.now = b.board.now
+            for k in 0..w.known.heard.len() { if b.board.find(w.known.heard[k].0) is .Some(i) { b.callers[c].known.heard[k].1 = b.board.orders[i].lines.len() } }
+        }
+        if !w.pictures { continue }
+        for i in 0..b.board.orders.len() {
+            let o = b.board.orders[i]
+            if o.pictured == 0 { continue }
+            let at: Option<u64> = .None
+            for k in 0..w.seen.len() { if w.seen[k].0 == o.card.id { at = .Some(k) } }
+            if at is .Some(k) {
+                if w.seen[k].1 == o.pictured { continue }
+                b.callers[c].seen[k].1 = o.pictured
+            } else { b.callers[c].seen.push((o.card.id.clone(), o.pictured)) }
+            b.callers[c].line.send("{\"picture\": ${quote(o.card.id)}}", o.picture)
+        }
+    }
+    later
+}
+
+/// What there is to know about a caller, apart from the line.
+priv fn Caller.clone_state(c: Caller) -> Caller { Caller { line: Line {}, watching: c.watching, pictures: c.pictures, known: c.known.clone(), told: c.told, seen: c.seen.clone() } }
+
+/// Someone has left.
+priv fn Background.part(mut b: Background, c: u64) needs { std.sys.Host } {
+    let works = b.callers[c].works.clone()
+    let place = b.callers[c].place.clone()
+    let who = "${b.callers[c].line.fd}"
+    b.callers[c].line.close()
+    let _ = b.callers.remove(c) catch { std.NotFound { .. } => return }
+    if !place.is_empty() { b.let_go(works, place) } else if !works.is_empty() { b.mourn(works) }
+    // What they were about to send won't come any more.
+    let i: u64 = 0
+    while i < b.board.orders.len() { if b.board.orders[i].asker == who && b.board.orders[i].lacks.len() > 0 { b.drop(i) } else { i += 1 } }
+}
+
+priv fn Background.caller_at(b: Background, fd: i32) -> Option<u64> {
+    for c in 0..b.callers.len() { if b.callers[c].line.fd == fd { return .Some(c) } }
+    .None
+}
+
+/// Lets everyone in who is at the door, if they are the same person.
+priv fn Background.welcome(mut b: Background, door: i32, mut poll: std.sys.Poller) needs { std.sys.Host, std.os.Libc } {
+    loop {
+        let d = std.os.from_raw(door)
+        let new: Option<i32> = try { .Some(std.os.into_raw(std.sys.Unix.accept(d)?)) } catch { _ => .None }
+        let _ = std.os.into_raw(move d)
+        let .Some(fd) = new else { return }
+        let l = Line { fd }
+        if !l.is_mine() {
+            l.close()
+            continue
+        }
+        std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: fd.to_u64() + 1 }, std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => {
+            l.close()
+            continue
+        } }
+        b.callers.push(Caller { line: move l })
+    }
+}
+
+/// Goes on until there has been nothing to do for a while.
+priv fn Background.run(mut b: Background, door: i32, mut poll: std.sys.Poller) needs { std.sys.Host, std.os.Libc } fails { std.sys.IoError } {
+    std.sys.Poll.register(mut poll, door, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    let wait: u64 = 0
+    b.calm = std.sys.Clock.now()
+    loop {
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(wait))?
+        let now = std.sys.Clock.now()
+        for e in ready {
+            if e.token.raw == 0 {
+                b.welcome(door, mut poll)
+                b.calm = now
+                continue
+            }
+            let .Some(c) = b.caller_at((e.token.raw - 1).to_i32()) else { continue }
+            if e.readable || e.hangup || e.error { let _ = b.callers[c].line.hear() }
+            while b.callers[c].line.next() is .Some(w) {
+                b.calm = now
+                let reply = b.answer(c, w, now) catch { std.sys.IoError { path, .. } => "{\"no\": ${quote("$path can't be written")}}" }
+                if !reply.is_empty() { b.callers[c].line.say(reply) }
+            }
+        }
+        for k in 0..b.helpers.len() { if !b.helpers[k].called && now > b.helpers[k].since + CALL_NANOS {
+            let (id, place) = (b.helpers[k].id.clone(), b.helpers[k].place.clone())
+            std.sys.Process.kill(b.helpers[k].pid, std.sys.SIGKILL) catch { _ => {} }
+            if place.is_empty() { b.mourn(id) } else { b.let_go(id, place) }
+            break
+        } }
+        b.begin(now)
+        b.share_out(now)
+        b.give_way(now)
+        let later = b.tell(now)
+        let c: u64 = 0
+        while c < b.callers.len() {
+            b.callers[c].line.flush()
+            if !b.callers[c].line.open {
+                std.sys.Poll.deregister(mut poll, b.callers[c].line.fd) catch { std.sys.IoError { .. } => {} }
+                b.part(c)
+                later = true
+                continue
+            }
+            let writing = !b.callers[c].line.quiet()
+            if writing != b.callers[c].writing {
+                let what = if writing { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+                std.sys.Poll.modify(mut poll, b.callers[c].line.fd, std.sys.Token { raw: b.callers[c].line.fd.to_u64() + 1 }, what)?
+                b.callers[c].writing = writing
+            }
+            c += 1
+        }
+        if !b.board.is_idle() || b.helpers.len() > 0 { b.calm = now }
+        if b.leaving || now > b.calm + LINGER_NANOS {
+            let sending = false
+            for c in b.callers { if !c.line.quiet() { sending = true } }
+            if !sending { return }
+        }
+        // Whoever holds the card says so again every now and then, and if not, the others go on at once.
+        let end: u64 = now + 1_000_000_000
+        for c in b.callers { if c.first > now { end = std.num.min(end, c.first) } }
+        if later { end = std.num.min(end, now + NEWS_NANOS) }
+        wait = end - now + 1_000_000
+    }
+}
+
+/// `kiln serve FOLDER`: the background Kiln that keeps its things in this folder, unless there is one already.
+priv fn cmd_serve(a: Args) needs { std.sys.Host, std.os.Libc } fails { Usage, std.sys.IoError } {
+    if a.words.len() == 3 && a.words[2] == "start" { return start_server(std.sys.Process.self_path()?, a.words[1])? }
+    if a.words.len() != 2 { fail Usage { message: "serve takes the folder to keep its things in: kiln serve FOLDER" } }
+    let memory = a.words[1].clone()
+    for f in ["Jobs", "Files"] { std.sys.Fs.make_dir_all(std.path.join(memory, f))? }
+    std.sys.Process.ignore_sigpipe()
+    let lock = std.sys.Fs.open(std.path.join(memory, "background.lock"), .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { std.sys.IoError { .. } => return }
+    let path = socket_of(memory)
+    // Whoever has the lock is the only one, so this is from one that ended badly.
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => {} }
+    let b = Background { memory: memory.clone(), me: std.sys.Process.self_path()?, board: Board { era: "${std.sys.Clock.wall().ns}" } }
+    b.recall()
+    let d = std.sys.Unix.listen(path, 16)?
+    std.sys.Net.set_nonblocking(d, true) catch { std.sys.IoError { .. } => {} }
+    let door = std.os.into_raw(move d)
+    let poll = std.sys.Poll.open()?
+    let end: Option<std.sys.IoError> = try {
+        b.run(door, mut poll)?
+        .None
+    } catch { e => .Some(e) }
+    // First the name, so that nobody comes to a door that is about to close.
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => {} }
+    std.sys.Poll.close(mut poll) catch { std.sys.IoError { .. } => {} }
+    let d = std.os.from_raw(door)
+    std.sys.Net.close_quiet(move d)
+    if end is .Some(e) { fail e }
+}
+
+/// Starts the background Kiln, on its own.
+priv fn start_server(me: str, memory: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command(me)
+    for x in ["serve", memory.clone()] { std.sys.arg(mut c, x) }
+    let _ = send_off(c, move .Null)?
+}
+
+/// Starts a program that goes on without this one, and gives its number.
+priv fn send_off(c: std.sys.Command, move errors: std.sys.Stream) -> u64 needs { std.sys.Process } fails { std.sys.IoError } { send_off_to(c, move .Null, move errors)? }
+
+/// The same, with what it says in a file.
+priv fn send_off_to(c: std.sys.Command, move says: std.sys.Stream, move errors: std.sys.Stream) -> u64 needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: says, stderr: errors, own_group: true, reset_sigpipe: true, detached: true })?
+    let pid = std.sys.IoChild.pid(child).to_u64()
+    let r = std.sys.IoChild.detach(move child)
+    match move r {
+        .Ok(_) => pid
+        .Err(e) => {
+            let std.sys.IoDetachError { child: back, .. } = move e
+            std.sys.IoChild.abort(move back)
+            0
+        }
+    }
+}

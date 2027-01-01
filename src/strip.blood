@@ -1,0 +1,510 @@
+/// Movement in the window: the film as a strip of small frames, the keys of whatever one has in hand, and the way it goes
+/// through the picture. What becomes of the text is in `moves.blood`.
+namespace kiln
+
+/// What is wanted from the keys, by `held` of a `KEY`: another of the things that move, a key, a key at another moment,
+/// a curve, an end to trying, one of `paces`, a new key, something that starts or stops moving, and a moment that was typed.
+const OTHER_TRACK: u32 = 0
+const PICK_KEY: u32 = 1
+const KEY_TIME: u32 = 2
+const KEY_CURVE: u32 = 3
+const CURVE_DONE: u32 = 4
+const KEY_PACE: u32 = 5
+const ADD_KEY: u32 = 6
+const SET_GOING: u32 = 7
+const TYPED_TIME: u32 = 8
+
+/// How near one has to be to a key in the picture, and to the way between them, in points.
+const NEAR_KEY: f32 = 14.0
+const NEAR_WAY: f32 = 7.0
+/// Frames of the strip are this tall, and as many as fit side by side.
+const FRAME_TALL: u32 = 88
+const FRAMES_WIDE: f32 = 11.5
+const FRAME_SAMPLES: u32 = 12
+/// If the rest of the strip takes longer than this, the picture goes first.
+const STRIP_NANOS: u64 = 350_000_000
+/// How long the keys on the strip may be behind while something moves.
+const STRIP_BEHIND: u64 = 30_000_000
+/// How many dots a way has in a second, and at most.
+const DOTS: f64 = 24.0
+const MOST_DOTS: u64 = 90
+
+/// What the strip is about.
+pub struct Course {
+    /// What moves, the one that is chosen of it, and which of its keys, or none.
+    tracks: Vec<str> = []
+    track: str = ""
+    picked: str = ""
+    told: str = ""
+    stale: bool = true
+    since: u64 = 0
+    /// Where the way goes through the picture: its keys, and then its dots with their moments.
+    keys: Vec<(f32, f32)> = []
+    dots: Vec<(f32, f32, f64)> = []
+    drawn: bool = false
+}
+
+/// The small frames: which scene they show, how many are there, and how long one takes.
+pub struct Reel { of_: str = "", painted: u64 = 0, cost: u64 = 0, sure: bool = false }
+
+/// The part of the scene whose keys the strip shows.
+priv fn Showing.in_hand(s: Showing) -> Vec<str> {
+    if s.touch is .Some(t) {
+        // One shape, or one joint, when that is what one has in hand.
+        if t.inside && t.bones { return ["objects", t.name.clone(), "bones", t.part.clone()] }
+        if t.inside && !t.part.is_empty() && drawing_of(s.plain, t.name) is .Some(d) { return ["meshes", d.0.clone(), "drawing", t.part.clone()] }
+        if t.inside && !t.part.is_empty() && parts_in(s.plain, t.name) is .Some(m) { return ["meshes", m.mesh.clone(), "parts", t.part.clone()] }
+        return ["objects", t.name.clone()]
+    }
+    if s.dial is .Some(d) { return if d.light is .Some(i) { ["lights", "$i"] } else { ["environment"] } }
+    if s.subject.len() > 0 && s.subject[0] != "objects" && (s.detailed || !s.sound_in_hand().is_empty()) { [k.clone() for k in s.subject] } else { [] }
+}
+
+/// Tells the window which keys there are.
+pub fn Showing.tell_course(mut s: Showing, now: u64) needs { Window } {
+    if !s.course.stale || now < s.course.since + STRIP_BEHIND { return }
+    s.course.stale = false
+    s.course.since = now
+    let doc = s.as_shown()
+    let all = movers_of(doc, s.in_hand())
+    let which = 0u64
+    for i in 0..all.len() { if all[i].track == s.course.track { which = i } }
+    s.course.tracks = [m.track.clone() for m in all]
+    let track: str = if all.len() > 0 { all[which].track.clone() } else { "" }
+    if track != s.course.track { s.course.picked = "" }
+    s.course.track = track.clone()
+    let marks = marks_of(doc, track)
+    let at: i64 = -1
+    for i in 0..marks.len() { if marks[i].key == s.course.picked { at = i.to_i64() } }
+    if at < 0 { s.course.picked = "" }
+    let rest: str = ""
+    if at >= 0 {
+        let i = at.to_u64()
+        // Text can't be anything in between.
+        let blends = false
+        if s.track_at(track) is .Some(k) { blends = s.job.script.tracks[k].keys[0].numbers.len() > 0 }
+        let curve: Vec<f64> = []
+        let pace: Option<u64> = .None
+        if i > 0 && blends {
+            let found = pace_of(doc, track, marks[i].key)
+            curve = move found.0
+            pace = found.1
+        }
+        let shown: Vec<f64> = [tidy(x, 3) for x in curve]
+        rest = ", \"time\": ${quote("${number(tidy(marks[i].time, 3))} s")}, \"from\": ${if i > 0 { number(marks[i - 1].time) } else { "null" }}, \"blends\": ${i > 0 && blends}, \"curve\": [${std.text.join([number(x) for x in shown], ", ")}], \"pace\": ${if pace is .Some(p) { p.to_i64() } else { -1 }}"
+    }
+    let choices: Vec<str> = ["{\"name\": ${quote(p.name)}, \"curve\": [${std.text.join([number(x) for x in p.curve], ", ")}]}" for p in paces()]
+    let json = if all.len() == 0 { "" } else { "{\"names\": [${std.text.join([quote(m.name) for m in all], ", ")}], \"which\": $which, \"marks\": [${std.text.join([number(m.time) for m in marks], ", ")}], \"picked\": $at$rest, \"digits\": ${s.digits}, \"paces\": [${std.text.join(choices, ", ")}]}" }
+    if json == s.course.told { return }
+    Window.course(std.bytes.of_str(json))
+    s.course.told = json
+}
+
+/// The number of a track in the script.
+pub fn Showing.track_at(s: Showing, track: str) -> Option<u64> {
+    let all = members_of(s.plain, track)
+    if all.len() == 0 { return .None }
+    let p = split_path(all[0])
+    for i in 0..s.job.script.tracks.len() { if s.job.script.tracks[i].path == p { return .Some(i) } }
+    .None
+}
+
+/// The moment of the key that is picked, as long as the picture shows that moment. What hands do then is only about it.
+pub fn Showing.key_moment(s: Showing) -> Option<f64> {
+    if s.course.picked.is_empty() { return .None }
+    for m in marks_of(s.plain, s.course.track) { if m.key == s.course.picked && (m.time - s.time).abs() < 1.0e-3 { return .Some(m.time) } }
+    .None
+}
+
+/// Takes a key in hand, and goes to its moment.
+pub fn Showing.pick_key(mut s: Showing, track: str, key: str, now: u64) needs { Window } {
+    s.course.track = track.clone()
+    s.course.picked = key.clone()
+    s.stir()
+    for m in marks_of(s.plain, track) { if m.key == key && (m.time - s.time).abs() > 1.0e-6 { s.go_to(m.time, now) } }
+    s.marked = false
+    if s.card_out { s.show_card(now) }
+}
+
+pub fn Showing.drop_key(mut s: Showing, now: u64) needs { Window } {
+    s.course.picked = ""
+    s.stir()
+    s.marked = false
+    if s.card_out { s.show_card(now) }
+}
+
+/// Shows another moment, exactly.
+pub fn Showing.go_to(mut s: Showing, time: f64, now: u64) needs { Window } {
+    s.playing = .None
+    s.time = std.f64.clamp(time, 0.0, std.f64.max(s.job.script.duration, time))
+    s.recard = true
+    s.stir()
+    s.moved = now
+    s.disturb()
+    s.tell_time()
+}
+
+/// What to call the thing in hand.
+priv fn Showing.hand_name(s: Showing) -> str { subject_name(s.in_hand(), s.plain) }
+pub fn Showing.hand_object(s: Showing) -> str { if s.touch is .Some(t) { t.name.clone() } else { "" } }
+
+/// Does what someone wants from the keys.
+pub fn Showing.attend_keys(mut s: Showing, e: Deed, a: Args, now: u64) needs { Gpu, Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    let going = e.held == KEY_TIME || e.held == KEY_CURVE
+    if !going { s.settle_trial(a, now, true) }
+    let who = s.hand_name()
+    let object = s.hand_object()
+    let track = s.course.track.clone()
+    let marks = marks_of(s.plain, track)
+    if e.held == OTHER_TRACK {
+        let i = e.x.to_u64()
+        if i >= s.course.tracks.len() { return }
+        s.course.track = s.course.tracks[i].clone()
+        // The same moment, if that has a key too.
+        let was = s.key_time(marks)
+        s.course.picked = ""
+        for m in marks_of(s.plain, s.course.track) { if was is .Some(t) && (m.time - t).abs() < 1.0e-6 { s.course.picked = m.key.clone() } }
+        s.stir()
+        s.marked = false
+    } else if e.held == PICK_KEY {
+        let i = e.x.to_i64()
+        if i < 0 || i.to_u64() >= marks.len() { s.drop_key(now) } else { s.pick_key(track, marks[i.to_u64()].key, now) }
+    } else if e.held == KEY_TIME || e.held == TYPED_TIME {
+        let i: u64 = if e.held == TYPED_TIME { 0 } else { e.x.to_u64() }
+        if i >= marks.len() { return }
+        let old: str = if e.held == TYPED_TIME { s.course.picked.clone() } else { marks[i].key.clone() }
+        if old.is_empty() { return }
+        let (key, make) = retimed(s.plain, track, old, tidy(e.y.to_f64(), 3))
+        let name = "Retime $who"
+        if e.held == KEY_TIME && e.dy < 0.5 {
+            s.try_out(name, object, move make, now)
+        } else {
+            s.trial = .None
+            if !s.make(name, object, make, a, now) { key = old.clone() }
+            s.tell_time()
+        }
+        s.course.picked = key.clone()
+        s.course.stale = true
+        let t = std.num.parse_f64(key.replace("s", "")) ?? s.time
+        s.go_to(t, now)
+    } else if e.held == KEY_CURVE {
+        if s.course.picked.is_empty() { return }
+        let c = [std.f64.clamp(e.x.to_f64(), 0.0, 1.0), std.f64.clamp(e.y.to_f64(), -2.0, 3.0), std.f64.clamp(e.dx.to_f64(), 0.0, 1.0), std.f64.clamp(e.dy.to_f64(), -2.0, 3.0)]
+        s.try_out("Ease $who", object, paced(s.plain, track, s.course.picked, curve_text(c)), now)
+        s.course.stale = true
+    } else if e.held == KEY_PACE {
+        let all = paces()
+        if s.course.picked.is_empty() || e.x.to_u64() >= all.len() { return }
+        let _ = s.make("Ease $who", object, paced(s.plain, track, s.course.picked, all[e.x.to_u64()].text), a, now)
+    } else if e.held == ADD_KEY { s.add_key(track, s.time, a, now)? } else if e.held == SET_GOING { s.start_or_stop(a, now)? }
+}
+
+priv fn Showing.key_time(s: Showing, marks: [Mark]) -> Option<f64> {
+    for m in marks { if m.key == s.course.picked { return .Some(m.time) } }
+    .None
+}
+
+/// Puts a key on the way at a moment, and picks it.
+priv fn Showing.add_key(mut s: Showing, track: str, time: f64, a: Args, now: u64) needs { Gpu, Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { GpuError } {
+    let .Some(k) = s.track_at(track) else { return }
+    let t = tidy(time, 2)
+    let (key, make) = key_added(s.plain, members_of(s.plain, track)[0], t, s.job.script.tracks[k].said_at(t))
+    if track.ends_with(".*") { for m in members_of(s.plain, track)[1..] { if s.track_at(m) is .Some(j) { for c in key_added(s.plain, m, t, s.job.script.tracks[j].said_at(t)).1 { make.push(c.clone()) } } } }
+    let who = s.hand_name()
+    let object = s.hand_object()
+    if make.len() > 0 && !s.make("Add Key to $who", object, make, a, now) { return }
+    s.pick_key(track, key, now)
+}
+
+/// Takes the picked key out. Gives whether there was one.
+pub fn Showing.delete_key(mut s: Showing, a: Args, now: u64) -> bool needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    if s.course.picked.is_empty() { return false }
+    let make = key_removed(s.plain, s.course.track, s.course.picked)
+    let who = s.hand_name()
+    let object = s.hand_object()
+    s.course.picked = ""
+    let _ = s.make("Delete Key of $who", object, make, a, now)
+    s.settle_time()
+    true
+}
+
+/// After a change to how long it all is.
+pub fn Showing.settle_time(mut s: Showing) needs { Window } {
+    s.time = if s.job.script.moves { std.f64.min(s.time, s.job.script.duration) } else { 0.0 }
+    s.course.stale = true
+    s.disturb()
+    s.tell_time()
+}
+
+/// Lets the touched thing go somewhere, from here to a place beside it, or lets it stand still where it is now.
+priv fn Showing.start_or_stop(mut s: Showing, a: Args, now: u64) needs { Gpu, Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    let .Some(i) = s.touched() else { return }
+    if s.is_inside() {
+        s.go_inside(a, now)?
+        return
+    }
+    let name = s.world.things[i].name.clone()
+    if s.stuck(i) is .Some(why) {
+        Window.note(std.bytes.of_str(why))
+        return
+    }
+    if track_of(s.plain, name, "position") is .Some(track) {
+        let .Some(k) = s.track_at(track) else { return }
+        s.course.picked = ""
+        let _ = s.make("Stop ${said(name)}", name, stilled(s.plain, track, s.job.script.tracks[k].said_at(s.time)), a, now)
+        s.settle_time()
+        return
+    }
+    let b = s.world.things[i].bounds.size()
+    let right = s.params(s.view(now), 8, 8).cam_right
+    let to = v3(right.x, right.y, 0.0).normalize_or_zero().scale(std.f32.min(std.f32.max(b.x, b.y) * 2.5, s.world.things[i].bounds.center().sub(s.view(now).position).length() * 0.5))
+    let was = as_list(child(object_of(s.plain, name), "position"), 0.0)
+    let places = places_for(b)
+    let last = [tidy(was[0] + to.x.to_f64(), places), tidy(was[1] + to.y.to_f64(), places), was[2]]
+    let end = if s.job.script.moves { s.job.script.duration } else { 2.0 }
+    let start = if s.job.script.moves && end - s.time > 0.3 { tidy(s.time, 2) } else { 0.0 }
+    if !s.make("Move ${said(name)}", name, set_going(s.plain, ["objects", name.clone(), "position"], listed_text(was), listed_text(last), start, end), a, now) { return }
+    s.tell_time()
+    if track_of(s.plain, name, "position") is .Some(track) { s.pick_key(track, moment_text(end), now) }
+}
+
+// ---- The way through the picture.
+
+/// The track that the way in the picture shows, and how far the way is from the values in it.
+priv fn Showing.way_shown(s: Showing, now: u64) -> Option<(str, math.Vec3)> {
+    if s.playing is .Some(_) || s.six is .Some(_) || s.is_inside() { return .None }
+    if s.touched() is .Some(i) {
+        if s.scene.objects[i].on is .Some(_) || s.surrounds(i, now) || empty_box(s.world.things[i].bounds) { return .None }
+        let .Some(t) = track_of(s.plain, s.world.things[i].name, "position") else { return .None }
+        return .Some((t, s.world.things[i].bounds.center().sub(s.scene.objects[i].position)))
+    }
+    // The camera's way shows to those who look at it from elsewhere.
+    if s.in_hand() == ["camera"] && s.own is .Some(_) && s.track_at("camera.position") is .Some(_) { .Some(("camera.position", math.Vec3.ZERO)) } else { .None }
+}
+
+/// Draws the way of the thing in hand: a dot for each moment, so that they are close where it is slow, and its keys.
+pub fn Showing.draw_way(mut s: Showing, now: u64) needs { Window } {
+    s.course.keys = []
+    s.course.dots = []
+    let shown = s.way_shown(now)
+    let track: Option<u64> = if shown is .Some(w) { s.track_at(w.0) } else { .None }
+    let .Some(k) = track else {
+        if s.course.drawn { Window.way([], -1) }
+        s.course.drawn = false
+        return
+    }
+    let off = if shown is .Some(w) { w.1 } else { math.Vec3.ZERO }
+    let same = if shown is .Some(w) { w.0 == s.course.track } else { false }
+    let p = s.params(s.view(now), s.width, s.height)
+    let out: Vec<f32> = []
+    let n = s.job.script.tracks[k].keys.len()
+    let picked: i32 = -1
+    out.push(n.to_f32())
+    for i in 0..n {
+        let v = s.job.script.tracks[k].keys[i].numbers.clone()
+        let q: (f32, f32) = if v.len() == 3 { place_of(p, v3(v[0].to_f32(), v[1].to_f32(), v[2].to_f32()).add(off)) ?? (-9.0, -9.0) } else { (-9.0, -9.0) }
+        s.course.keys.push(q)
+        out.push(q.0)
+        out.push(q.1)
+        if same && !s.course.picked.is_empty() && (s.job.script.tracks[k].keys[i].time - (std.num.parse_f64(s.course.picked.replace("s", "")) ?? -1.0)).abs() < 1.0e-6 { picked = i.to_i32() }
+    }
+    let start = s.job.script.tracks[k].keys[0].time
+    let long = s.job.script.tracks[k].keys[n - 1].time - start
+    let many = std.num.min((long * DOTS).to_u64(), MOST_DOTS)
+    for i in 1..std.num.max(many, 1) {
+        let t = start + long * i.to_f64() / many.to_f64()
+        let v = s.job.script.tracks[k].values(t)
+        if v.len() != 3 { continue }
+        let q = place_of(p, v3(v[0].to_f32(), v[1].to_f32(), v[2].to_f32()).add(off)) ?? (-9.0, -9.0)
+        s.course.dots.push((q.0, q.1, t))
+        out.push(q.0)
+        out.push(q.1)
+    }
+    Window.way(out, picked)
+    s.course.drawn = true
+}
+
+pub fn Showing.points_off(s: Showing, q: (f32, f32), x: f32, y: f32) -> f32 {
+    let (dx, dy) = ((q.0 - x) * s.width.to_f32(), (q.1 - y) * s.height.to_f32())
+    std.f32.sqrt(dx * dx + dy * dy) / std.f32.max(s.density, 1.0)
+}
+
+/// The key of the way under a finger. The one that the thing is at now is behind the thing.
+priv fn Showing.key_under(s: Showing, x: f32, y: f32, now: u64) -> Option<(str, Mark)> {
+    let .Some(w) = s.way_shown(now) else { return .None }
+    let marks = marks_of(s.plain, w.0)
+    let best: Option<u64> = .None
+    let far = NEAR_KEY
+    for i in 0..std.num.min(marks.len(), s.course.keys.len()) {
+        let d = s.points_off(s.course.keys[i], x, y)
+        if d < far && (marks[i].time - s.time).abs() > 1.0e-3 {
+            far = d
+            best = .Some(i)
+        }
+    }
+    if best is .Some(i) { .Some((w.0.clone(), Mark { time: marks[i].time, key: marks[i].key.clone() })) } else { .None }
+}
+
+/// What a tap on the way does. Gives whether it was one.
+pub fn Showing.tap_way(mut s: Showing, e: Deed, on_it: bool, a: Args, now: u64) -> bool needs { Gpu, Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { GpuError } {
+    if s.key_under(e.x, e.y, now) is .Some(k) {
+        s.pick_key(k.0, k.1.key, now)
+        return true
+    }
+    let .Some(w) = s.way_shown(now) else { return false }
+    if on_it {
+        // Another click on the thing itself is about its place at this moment.
+        if s.key_moment() is .Some(_) { s.drop_key(now) } else { for m in marks_of(s.plain, w.0) { if (m.time - s.time).abs() < 1.0e-3 {
+            s.pick_key(w.0, m.key, now)
+            break
+        } } }
+        return true
+    }
+    let time: Option<f64> = .None
+    let far = NEAR_WAY
+    let from_ = s.course.dots.len()
+    for i in 1..std.num.max(from_, 1) {
+        // Between two dots as well.
+        for j in 0u64..4 {
+            let f = j.to_f32() / 4.0
+            let (p, q) = (s.course.dots[i - 1], s.course.dots[i])
+            let d = s.points_off((p.0 + (q.0 - p.0) * f, p.1 + (q.1 - p.1) * f), e.x, e.y)
+            if d < far {
+                far = d
+                time = .Some(p.2 + (q.2 - p.2) * f.to_f64())
+            }
+        }
+    }
+    let .Some(t) = time else { return false }
+    s.add_key(w.0, t, a, now)?
+    true
+}
+
+/// Where a key is, and the plane of the way it is on.
+priv fn Showing.key_place(s: Showing, t: u64, time: f64) -> Option<(math.Vec3, Option<math.Vec3>)> {
+    let all: Vec<math.Vec3> = [v3(v.numbers[0].to_f32(), v.numbers[1].to_f32(), v.numbers[2].to_f32()) for v in s.job.script.tracks[t].keys if v.numbers.len() == 3]
+    for v in s.job.script.tracks[t].keys { if (v.time - time).abs() < 1.0e-6 && v.numbers.len() == 3 { return .Some((v3(v.numbers[0].to_f32(), v.numbers[1].to_f32(), v.numbers[2].to_f32()), plane_of(all))) } }
+    .None
+}
+
+/// Whether the thing itself is in the air at the key that is picked. Then it is dragged like that key, and not along
+/// the ground.
+pub fn Showing.grasp_flying(mut s: Showing, mut q: Pull, x: f32, y: f32, now: u64) -> bool {
+    let .Some(time) = s.key_moment() else { return false }
+    let .Some(w) = s.way_shown(now) else { return false }
+    if w.0 != s.course.track { return false }
+    let .Some(t) = s.track_at(w.0) else { return false }
+    let .Some(k) = s.key_place(t, time) else { return false }
+    let .Some(n) = k.1 else { return false }
+    if n.z.abs() > 0.9 { return false }
+    let foot = k.0.add(w.1)
+    let .Some(f) = place_of(q.p, foot) else { return false }
+    q.foot = foot
+    q.pivot = n
+    q.off_x = f.0 - x
+    q.off_y = f.1 - y
+    q.extent = if s.touched() is .Some(i) { s.world.things[i].bounds.size() } else { math.Vec3.ONE }
+    q.name = s.hand_name()
+    q.how = .Key
+    true
+}
+
+/// Takes hold of a key in the picture. It stays in the plane of its way, if that has one that can be seen.
+pub fn Showing.grasp_key(mut s: Showing, mut q: Pull, x: f32, y: f32, now: u64) -> bool needs { Gpu, Window } fails { GpuError } {
+    let .Some(k) = s.key_under(x, y, now) else { return false }
+    let .Some(w) = s.way_shown(now) else { return false }
+    let .Some(t) = s.track_at(k.0) else { return false }
+    let .Some(there) = s.key_place(t, k.1.time) else { return false }
+    q.foot = there.0.add(w.1)
+    q.pivot = there.1 ?? math.Vec3.Z
+    let .Some(f) = place_of(q.p, q.foot) else { return false }
+    q.off_x = f.0 - x
+    q.off_y = f.1 - y
+    q.extent = if s.touched() is .Some(i) { s.world.things[i].bounds.size() } else { math.Vec3.ONE }
+    s.pick_key(k.0, k.1.key, now)
+    q.name = s.hand_name()
+    q.how = .Key
+    true
+}
+
+/// How far a key goes for this pointer. With `other` it leaves its plane: up and down, or along the ground if that plane
+/// stands upright.
+priv fn Pull.key_goal(q: Pull, x: f32, y: f32, other: bool) -> math.Vec3 {
+    let see = to_eye(q.p, q.foot).neg().normalize_or_zero()
+    let upright = v3(see.x, see.y, 0.0).normalize_or_zero()
+    let n = q.pivot
+    let flat = n.z.abs() > 0.9
+    if other { n = if flat { upright } else { math.Vec3.Z } } else if see.dot(n).abs() < 0.15 { n = if flat { upright } else { see } }
+    if meets(q.p, x + q.off_x, y + q.off_y, q.foot, n) is .Some(m) && m.sub(q.p.cam_pos).length() < q.foot.sub(q.p.cam_pos).length() * 8.0 {
+        let by = m.sub(q.foot)
+        if other && flat { v3(0.0, 0.0, by.z) } else { by }
+    } else { q.by }
+}
+
+pub fn Showing.pull_key(mut s: Showing, mut q: Pull, e: Deed, now: u64) {
+    q.by = q.key_goal(e.x, e.y, e.held & 1 == 1)
+    let track = s.course.track.clone()
+    let key = s.course.picked.clone()
+    let object = s.hand_object()
+    let make = key_moved(s.plain, track, key, q.by, places_for(q.extent))
+    s.try_out("Move ${q.name} at ${key.replace("s", " s")}", object, move make, now)
+}
+
+// ---- The frames of the strip.
+
+pub fn Showing.frames(s: Showing) -> (u64, u32, u32) {
+    let shape = s.job.width.to_f32() / s.job.height.to_f32()
+    // The strip of a film is wider. There each shot has at least one, and so there may be more.
+    (std.f32.clamp(std.f32.round(FRAMES_WIDE * (if s.film is .Some(_) { 1.35 } else { 1.0 }) / shape), 4.0, 19.0).to_u64(), std.num.max((FRAME_TALL.to_f32() * shape / 8.0 + 0.5).to_u32(), 1) * 8, FRAME_TALL)
+}
+
+/// Whether the strip still needs frames, and it is their turn.
+pub fn Showing.strip_due(s: Showing) -> bool {
+    if !s.job.script.moves || s.job.script.duration <= 0.0 || s.playing is .Some(_) || s.trial is .Some(_) || s.pull is .Some(_) || s.falls_on() { return false }
+    let n = s.many_frames(s.frames().0)
+    let left = if s.reel.of_ != s.written || !s.reel.sure { n } else { n - std.num.min(s.reel.painted, n) }
+    left > 0 && (s.finished || s.reel.cost * left < STRIP_NANOS)
+}
+
+/// Paints the next frame of the strip, if one is due. Gives whether it did.
+pub fn Showing.paint_frame(mut s: Showing) -> bool needs { Gpu, Window, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    if !s.strip_due() { return false }
+    if s.reel.of_ != s.written || !s.reel.sure {
+        s.reel.of_ = s.written.clone()
+        s.reel.painted = 0
+        s.reel.sure = true
+    }
+    let (base, w, h) = s.frames()
+    let n = s.many_frames(base)
+    let t = std.sys.Clock.now()
+    let other: Option<(Job, f64)> = if s.film is .Some(r) { .Some(r.cell(s.reel.painted, base)) } else { .None }
+    let (scene, world, camera) = if other is .Some(o) { s.stage.moment(o.0, o.1)? } else { s.stage.moment(s.job, (s.reel.painted.to_f64() + 0.5) / n.to_f64() * s.job.script.duration)? }
+    s.stage.send(world)?
+    s.still = .None
+    s.unsent = true
+    let p = world.params(scene, camera, w, h)
+    p.guides = 1
+    if Gpu.begin(w, h) != 0 { fail GpuError { message: "out of GPU memory" } }
+    if !scene.look.is_drawn() {
+        let e = effort(w, h)
+        e.even(FRAME_SAMPLES)
+        let _ = trace(p, e.units(0, 1), mut e)?
+        e.settle()
+        let err: [u8; 512] = [0; 512]
+        if Gpu.count(e.done) != 0 || Gpu.denoise(OWN_WAY, mut err) < 0 { fail GpuError { message: message(err) } }
+    }
+    // The best few colours of another shot are others.
+    let colors: Option<Vec<math.Vec3>> = if other is .Some(_) { .None } else { s.job.colors.take() }
+    let px = pixels_of(scene, scene.time, p, s.job.stops ?? (if other is .Some(_) { Option<f32>.None } else { s.stops }) ?? scene.render.exposure, true, 4, mut colors)?
+    if other is .None { s.job.colors = move colors }
+    Window.still(s.reel.painted.to_u32(), n.to_u32(), px, w, h)
+    s.reel.painted += 1
+    // Figures were posed for that moment, and hands need them as they are in the picture.
+    let time = s.scene_time()
+    let (back, there, _) = s.stage.moment(s.job, time)?
+    s.scene = move back
+    s.world = move there
+    s.reel.cost = std.sys.Clock.now() - t
+    if s.finished && !s.strip_due() { let _ = Gpu.begin(8, 8) }
+    true
+}

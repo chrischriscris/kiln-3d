@@ -1,0 +1,610 @@
+/// A voice, and when it says which word. Wherever a time goes, a word can stand instead, and then what moves, cuts and
+/// sounds there keeps to the voice when that changes. All of it becomes plain seconds here, before anything else reads it.
+namespace kiln
+
+/// One word. `key` is how it is compared, and `plain` the same without accents.
+pub struct Said { word: str, key: str, plain: str, start: f64, end: f64, line: u64 }
+
+pub struct Voice {
+    /// The recording, if there is one, and how loud it is.
+    file: str = "", volume: f64 = 0.0
+    /// Which moment of it a scene that stands for itself begins at.
+    from_: f64 = 0.0
+    words: Vec<Said> = []
+    /// Where each line begins and ends, in seconds.
+    lines: Vec<(f64, f64)> = []
+    long: f64 = 0.0
+}
+
+/// A place in a file where a word stands for a time, and which time that turned out to be.
+@derive(std.Json)
+pub struct Tied { path: str, word: str, at: f64 }
+pub fn Tied.twin(t: Tied) -> Tied { Tied { path: t.path.clone(), word: t.word.clone(), at: t.at } }
+
+/// Words that come closer than this to a moment count as said at it.
+priv const JUST_THEN: f64 = 0.05
+/// How long the last word lasts if nobody knows, and how long a silence ends a line.
+priv const LAST_WORD: f64 = 0.4
+priv const PAUSE: f64 = 0.6
+
+// ---- Reading it.
+
+priv const ACCENTS: [(str, str); 27] = [("á", "a"), ("à", "a"), ("â", "a"), ("ä", "a"), ("ã", "a"), ("å", "a"), ("é", "e"), ("è", "e"), ("ê", "e"), ("ë", "e"), ("í", "i"), ("ì", "i"), ("î", "i"), ("ï", "i"), ("ó", "o"), ("ò", "o"), ("ô", "o"), ("ö", "o"), ("õ", "o"), ("ú", "u"), ("ù", "u"), ("û", "u"), ("ü", "u"), ("ñ", "n"), ("ç", "c"), ("ß", "ss"), ("œ", "oe")]
+
+/// A word as it is compared: small letters and digits only.
+priv fn bare(word: str) -> str {
+    let out: str = ""
+    for c in std.text.lower(word).chars() {
+        // Beyond plain letters: what quotes, dashes and signs like ¿ and … are isn't said.
+        let said_ = c >= 48 && c <= 57 || c >= 97 && c <= 122 || c >= 0xc0 && !(c >= 0x2000 && c <= 0x2bff) && !(c >= 0x3000 && c <= 0x303f) && !(c >= 0xfe00 && c <= 0xfe0f)
+        if said_ { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}
+priv fn unaccented(key: str) -> str {
+    let out = key.clone()
+    for a in ACCENTS { if out.contains(a.0) { out = out.replace(a.0, a.1) } }
+    out
+}
+
+
+/// Adds the words of a list, whose times are in units of `unit` seconds.
+priv fn Voice.hear(mut v: Voice, list: std.json.Value, unit: f64, line: u64, mut open: Vec<bool>) {
+    for i in 0..list.len() {
+        let .Some(w) = list.at_view(i) else { continue }
+        let word = (if w.get_view("word") is .Some(x) { x.as_str() } else if w.get_view("text") is .Some(x) { x.as_str() } else { Option<str>.None }) ?? ""
+        let key = bare(word)
+        if key.is_empty() { continue }
+        // Some programs find no time for a number. It comes right after the word before it.
+        let before = if v.words.len() > 0 { v.words[v.words.len() - 1].end } else { 0.0 }
+        let start = if moment_of(w, "start") is .Some(x) { x * unit } else { before }
+        let end = moment_of(w, "end")
+        v.words.push(Said { word: word.trim(), plain: unaccented(key), key, start, end: if end is .Some(x) { std.f64.max(x * unit, start) } else { start }, line })
+        open.push(end is .None)
+    }
+}
+
+/// Reads what a program that times words has written: a list of them, the output of Whisper, or a timeline in frames.
+pub fn read_words(doc: std.json.Value) -> Voice {
+    let v = Voice {}
+    let open: Vec<bool> = []
+    let segments = child(doc, "segments")
+    let fps = moment_of(doc, "fps") ?? 0.0
+    let lined = false
+    if segments.len() > 0 {
+        for i in 0..segments.len() {
+            let .Some(s) = segments.at_view(i) else { continue }
+            let list = if s.get_view("words") is .Some(x) { x.to_owned() } else { std.json.Value.Null }
+            let frames = fps > 0.0 && s.get_view("durationInFrames") is .Some(_)
+            let unit = if frames { 1.0 / fps } else { 1.0 }
+            let first = v.words.len()
+            v.hear(list, unit, v.lines.len(), mut open)
+            // A line of a timeline goes on until the next one, but one of Whisper's is over with its last word.
+            let start = moment_of(s, if frames { "from" } else { "start" }) ?? 0.0
+            let end = if frames { start + (moment_of(s, "durationInFrames") ?? 0.0) } else { moment_of(s, "end") ?? start }
+            if v.words.len() > first { v.lines.push((start * unit, end * unit)) }
+        }
+        lined = v.words.len() > 0
+    }
+    if !lined {
+        v.hear(if doc.is_array() { doc.clone() } else { child(doc, "words") }, 1.0, 0, mut open)
+        // whisper.cpp has thousandths of a second.
+        let pieces = child(doc, "transcription")
+        for i in 0..pieces.len() {
+            let .Some(p) = pieces.at_view(i) else { continue }
+            let when = child(p.to_owned(), "offsets")
+            v.hear(parse("[{\"word\": ${quote(text(p.to_owned(), .Null, "text"))}, \"start\": ${number(moment_of(when, "from") ?? 0.0)}, \"end\": ${number(moment_of(when, "to") ?? 0.0)}}]") catch { Issue { .. } => .Null }, 0.001, 0, mut open)
+        }
+    }
+    for i in 0..v.words.len() {
+        if !open[i] { continue }
+        let last = i + 1 == v.words.len()
+        let end = if last { v.words[i].start + LAST_WORD } else { v.words[i + 1].start }
+        let over = if lined { v.lines[v.words[i].line].1 } else { 0.0 }
+        if over > v.words[i].start && (last || over < end) { end = over }
+        v.words[i].end = std.f64.max(end, v.words[i].start)
+    }
+    // Without lines, sentences and silences make them.
+    if !lined {
+        for i in 0..v.words.len() {
+            let w = v.words[i].word.clone()
+            let new = i == 0 || v.words[i].start - v.words[i - 1].end > PAUSE || ends_sentence(v.words[i - 1].word)
+            if new { v.lines.push((v.words[i].start, v.words[i].end)) }
+            v.words[i].line = v.lines.len() - 1
+            v.lines[v.lines.len() - 1].1 = v.words[i].end
+        }
+    }
+    if v.words.len() > 0 { v.long = v.words[v.words.len() - 1].end }
+    for l in v.lines { v.long = std.f64.max(v.long, l.1) }
+    if fps > 0.0 && moment_of(doc, "totalFrames") is .Some(n) { v.long = n / fps }
+    v
+}
+priv fn ends_sentence(word: str) -> bool {
+    for e in [".", "?", "!", "…", ".\"", "?\"", "!\"", ".”", "?”", "!”"] { if word.ends_with(e) { return true } }
+    false
+}
+
+/// The voice of a scene or a film, with all of its words, if it has one.
+pub fn voice_of(doc: std.json.Value, dir: str, mut out: Vec<Issue>) -> Option<Voice> needs { std.sys.Fs } {
+    if doc.get_view("voice") is .None { return .None }
+    let said_ = child(doc, "voice")
+    let root = parse(SCHEMA) catch { Issue { .. } => return .None }
+    let before = out.len()
+    // What hands know about it isn't from the file.
+    check(if said_.is_object() && said_.get_view("@") is .Some(_) { parse(with_fields(said_, [("@", "")])) catch { Issue { .. } => said_.clone() } } else { said_.clone() }, child(child(root, "$$defs"), "voice"), root, "voice", mut out)
+    if out.len() > before { return .None }
+    let name = text(said_, .Null, "words")
+    let written = std.sys.Fs.read_text(std.path.join(dir, name)) catch { _ => {
+        out.push(Issue { path: "voice.words", message: "there is no file ${quote(name)}" })
+        return .None
+    } }
+    let v = read_words(parse(written) catch { Issue { path, message, .. } => {
+        out.push(Issue { path: "voice.words", message: "$name, $path: $message" })
+        return .None
+    } })
+    if v.words.is_empty() {
+        out.push(Issue { path: "voice.words", message: "there are no words with times in $name; it takes a list such as [{\"word\": \"hello\", \"start\": 0.5, \"end\": 0.9}] in seconds, what Whisper writes with word timestamps, or a timeline with `fps` and `segments`" })
+        return .None
+    }
+    v.file = text(said_, .Null, "file")
+    v.volume = moment_of(said_, "volume") ?? 0.0
+    v.from_ = moment_of(said_, "from") ?? 0.0
+    .Some(move v)
+}
+
+// ---- Finding a word in it.
+
+/// The first word of each time that a phrase is said, and how many words it has.
+priv fn Voice.times_said(v: Voice, phrase: str) -> (Vec<u64>, u64) {
+    let keys: Vec<str> = []
+    for w in phrase.split(" ") {
+        let k = bare(w)
+        if !k.is_empty() { keys.push(k) }
+    }
+    let n = keys.len()
+    if n == 0 || n > v.words.len() { return ([], n) }
+    let plain: Vec<str> = [unaccented(k) for k in keys]
+    // "esta" is another word than "está", but who writes the one where only the other is said means that.
+    for exact in [true, false] {
+        let out: Vec<u64> = []
+        for i in 0..v.words.len() - n + 1 {
+            let same = true
+            for j in 0..n { if if exact { v.words[i + j].key != keys[j] } else { v.words[i + j].plain != plain[j] } { same = false } }
+            if same { out.push(i) }
+        }
+        if out.len() > 0 { return (move out, n) }
+    }
+    ([], n)
+}
+
+/// What comes after the phrase: which time it is said, whether its end counts, and how much later it is.
+struct Asked { phrase: str, nth: u64 = 1, end: bool = false, later: f64 = 0.0, numbered: bool = false }
+
+/// What stands before a "+0.5" or a "-0.2s" at the end, and how much that is.
+priv fn shift_written(t: str) -> Option<(str, f64)> {
+    let i = t.len()
+    while i > 0 && t.byte(i - 1) != '+' && t.byte(i - 1) != '-' { i -= 1 }
+    if i < 2 { return .None }
+    let digits: str = t[i..].clone()
+    if digits.ends_with("s") { digits = digits[..digits.len() - 1].clone() }
+    let x = std.num.parse_f64(digits) ?? -1.0
+    if !(x >= 0.0 && x <= 86400.0) { return .None }
+    .Some((t[..i - 1].trim(), if t.byte(i - 1) == '-' { -x } else { x }))
+}
+
+priv fn Voice.asked(v: Voice, written: str) -> Asked {
+    let a = Asked { phrase: written.trim() }
+    if v.times_said(a.phrase).0.len() > 0 { return a }
+    while shift_written(a.phrase) is .Some(s) {
+        a.phrase = s.0.clone()
+        a.later += s.1
+        if v.times_said(a.phrase).0.len() > 0 { return a }
+    }
+    if a.phrase.ends_with(".end") {
+        a.end = true
+        a.phrase = a.phrase[..a.phrase.len() - 4].trim()
+    }
+    let h = a.phrase.find("#") catch { std.NotFound { .. } => return a }
+    a.nth = std.num.parse_u64(a.phrase[h + 1..].clone()) catch { _ => return a }
+    a.numbered = true
+    a.phrase = a.phrase[..h].trim()
+    a
+}
+
+/// When something is said, on the voice's own clock: the first time from `since` on, or after it if it is what something
+/// lasts `until`. `written` comes without its "@".
+pub fn Voice.when(v: Voice, written: str, since: f64, until: bool) -> f64 fails { Issue } {
+    let a = v.asked(written)
+    let (all, n) = v.times_said(a.phrase)
+    if all.is_empty() {
+        // What is over when the voice is.
+        if bare(a.phrase) == "end" && !a.numbered { return v.long + a.later }
+        fail v.unsaid(a.phrase, n)
+    }
+    let at: Vec<f64> = [if a.end { v.words[i + n - 1].end } else { v.words[i].start } for i in all]
+    let left: Vec<f64> = [t for t in at if if until { t + a.later > since + JUST_THEN } else { t >= since - JUST_THEN }]
+    if a.nth >= 1 && a.nth <= left.len() { return left[a.nth - 1] + a.later }
+    let some: Vec<str> = [number(tidy(t, 2)) for t in at]
+    if some.len() > 6 { some = [x.clone() for x in some[..6]] }
+    let whens = "at ${std.text.join(some, ", ")}${if at.len() > some.len() { "…" } else { "" }} s"
+    if a.nth == 0 { fail Issue { path: "", message: "counts from 1: \"@${a.phrase}#1\" is the first time" } }
+    if left.is_empty() { fail Issue { path: "", message: "${quote(a.phrase)} isn't said any more after ${number(tidy(since, 2))} s, when this begins; it is said $whens" } }
+    fail Issue { path: "", message: "${quote(a.phrase)} is said ${if left.len() == 1 { "once" } else { "${left.len()} times" }}${if since > JUST_THEN { " from ${number(tidy(since, 2))} s on" } else { "" }}, so there is no #${a.nth}; it is said $whens" }
+}
+
+priv fn Voice.unsaid(v: Voice, phrase: str, n: u64) -> Issue {
+    if n == 0 { return Issue { path: "", message: "after the \"@\" comes a word that the voice says" } }
+    let known: Vec<str> = []
+    for w in v.words { if position_of(known, w.key) is .None { known.push(w.key.clone()) } }
+    let closer: Vec<str> = []
+    let wrong = false
+    for w in phrase.split(" ") {
+        let k = bare(w)
+        if k.is_empty() { continue }
+        if v.times_said(k).0.len() > 0 {
+            closer.push(k)
+            continue
+        }
+        wrong = true
+        let s = suggest(k, known)
+        if s.is_empty() { return Issue { path: "", message: "the voice never says ${quote(w)}" } }
+        closer.push(s.replace("\"", ""))
+    }
+    let better = std.text.join(closer, " ")
+    if !wrong { return Issue { path: "", message: "the voice says these words, but never one right after another: ${quote(phrase)}" } }
+    Issue { path: "", message: "the voice never says ${quote(phrase)}", suggestion: if v.times_said(better).0.len() > 0 { quote("@$better") } else { "" } }
+}
+
+// ---- Putting times where words were.
+
+/// Which clock a document runs on. Its time 0 is `zero` on the voice's, and words are looked for from `since` on.
+pub struct Clocked { zero: f64 = 0.0, since: f64 = 0.0 }
+
+/// Turns words into times as it goes through a document.
+pub struct Tier { voice: Option<Voice>, clock: Clocked, ties: Vec<Tied> = [], issues: Vec<Issue> = [] }
+
+priv fn word_in(v: std.json.Value) -> Option<str> {
+    let s = v.as_str() ?? return .None
+    if s.starts_with("@") { .Some(s[1..].clone()) } else { .None }
+}
+
+/// The time of a word on the clock of the document. `start` is where something begins that lasts until then.
+pub fn Tier.time(mut t: Tier, written: str, path: str, start: Option<f64>) -> Option<f64> {
+    let .Some(v) = t.voice else {
+        t.issues.push(Issue { path: path.clone(), message: "\"@$written\" is a moment of a voice, and there is none here: give this file a `voice`, or render the film that has it" })
+        return .None
+    }
+    let since = if start is .Some(s) { t.clock.zero + s } else { t.clock.since }
+    let x = v.when(written, since, start is .Some(_)) catch { Issue { message, suggestion, .. } => {
+        t.issues.push(Issue { path: path.clone(), message, suggestion })
+        return .None
+    } }
+    // What prepares for a word may have to begin before there is anything.
+    let at = tidy(std.f64.max(x - t.clock.zero - (start ?? 0.0), 0.0), 6)
+    t.ties.push(Tied { path: path.clone(), word: "@$written", at: tidy(at, 4) })
+    .Some(at)
+}
+
+/// These fields of an object, with words turned into times. `at` is where it begins, for what lasts.
+priv fn Tier.fields(mut t: Tier, o: std.json.Value, path: str, moments: [str], lasting: [str]) -> Option<str> {
+    let new: Vec<(str, str)> = []
+    let start: f64 = 0.0
+    for k in moments {
+        let .Some(x) = o.get_view(k) else { continue }
+        if word_in(x) is .Some(w) {
+            if t.time(w, "$path.$k", .None) is .Some(s) {
+                new.push((k.clone(), number(s)))
+                if k == "at" { start = s }
+            }
+        } else if x.as_f64() is .Some(s) { if k == "at" { start = s } } else if x.is_array() {
+            let list: Vec<str> = []
+            let any = false
+            for i in 0..x.len() {
+                let .Some(e) = x.at_view(i) else { continue }
+                if word_in(e) is .Some(w) {
+                    any = true
+                    if t.time(w, "$path.$k[$i]", .None) is .Some(s) {
+                        list.push(number(s))
+                        if i == 0 { start = s }
+                    }
+                } else {
+                    list.push(e.encode())
+                    if i == 0 { start = e.as_f64() ?? 0.0 }
+                }
+            }
+            if any { new.push((k.clone(), "[${std.text.join(list, ", ")}]")) }
+        }
+    }
+    for k in lasting { if o.get_view(k) is .Some(x) && word_in(x) is .Some(w) && t.time(w, "$path.$k", .Some(start)) is .Some(s) { new.push((k.clone(), number(s))) } }
+    if new.is_empty() { .None } else { .Some(with_fields(o, new)) }
+}
+
+/// The same for each thing in a list of them.
+priv fn Tier.list(mut t: Tier, doc: std.json.Value, key: str, moments: [str], lasting: [str], mut new: Vec<(str, str)>) fails { Issue } {
+    let .Some(all) = doc.get_view(key) else { return }
+    if !all.is_array() { return }
+    let out: Vec<str> = []
+    let any = false
+    for i in 0..all.len() {
+        let .Some(o) = all.at_view(i) else { continue }
+        let one = t.fields(o.to_owned(), "$key[$i]", moments, lasting)
+        // Falling begins at a moment too.
+        if key == "objects" && o.get_view("physics") is .Some(b) && b.is_object() && t.fields(b.to_owned(), "$key[$i].physics", ["from"], []) is .Some(s) { one = .Some(with_fields(if one is .Some(x) { parse(x)? } else { o.to_owned() }, [("physics", s)])) }
+        if one is .Some(s) {
+            out.push(s)
+            any = true
+        } else { out.push(o.encode()) }
+    }
+    if any { new.push((key.clone(), "[${std.text.join(out, ", ")}]")) }
+}
+
+/// The keys of every track.
+priv fn Tier.tracks(mut t: Tier, doc: std.json.Value, mut new: Vec<(str, str)>) {
+    let .Some(all) = doc.get_view("animate") else { return }
+    let changed: Vec<(str, str)> = []
+    for name in keys_of(all) {
+        let .Some(keys) = all.get_view(name) else { continue }
+        let any = false
+        for k in keys_of(keys) { if k.starts_with("@") { any = true } }
+        if !any { continue }
+        let out: Vec<(str, str)> = []
+        for k in keys_of(keys) {
+            let .Some(v) = keys.get_view(k) else { continue }
+            let key = k.clone()
+            if k.starts_with("@") {
+                let .Some(s) = t.time(k[1..].clone(), "animate.$name.$k", .None) else { continue }
+                key = "${number(s)}s"
+                // Of several that would come before the beginning, the last one counts.
+                if s == 0.0 { out = [x.clone() for x in out if x.0 != key] }
+            }
+            out.push((key, v.encode()))
+        }
+        changed.push((name.clone(), "{${std.text.join(["${quote(x.0)}: ${x.1}" for x in out], ", ")}}"))
+    }
+    if changed.len() > 0 { new.push(("animate", with_fields(all.to_owned(), changed))) }
+}
+
+/// The shots or titles of a film with a number wherever a word stands for a time, to see whether all else is well.
+priv fn numbered_all(doc: std.json.Value, key: str) -> str {
+    let .Some(all) = doc.get_view(key) else { return "" }
+    if !all.is_array() { return all.encode() }
+    let out: Vec<str> = []
+    for i in 0..all.len() {
+        let .Some(o) = all.at_view(i) else { continue }
+        let new: Vec<(str, str)> = []
+        for k in ["at", "length"] { if o.get_view(k) is .Some(x) && word_in(x) is .Some(_) { new.push((k.clone(), "1")) } }
+        out.push(if new.is_empty() { o.encode() } else { with_fields(o.to_owned(), new) })
+    }
+    "[${std.text.join(out, ", ")}]"
+}
+
+/// What a film has besides its shots, with times where it had words, and with the voice among its sounds.
+pub fn Tier.over(mut t: Tier, doc: std.json.Value) -> std.json.Value fails { Issue, Invalid } {
+    t.clock = Clocked {}
+    let new: Vec<(str, str)> = []
+    t.tracks(doc, mut new)
+    t.list(doc, "sounds", ["at"], ["length"], mut new)?
+    t.list(doc, "titles", ["at"], ["length"], mut new)?
+    let out = if new.is_empty() { doc.clone() } else { parse(with_fields(doc, new))? }
+    new = []
+    // The scene of a title has a clock of its own.
+    let titles = child(out, "titles")
+    let all: Vec<str> = []
+    let any = false
+    for i in 0..titles.len() {
+        let x = child_at(titles, i)
+        let scene = child(x, "scene")
+        if scene.is_object() {
+            let at = moment_of(x, "at") ?? 0.0
+            let (timed, ties) = in_time(scene, t.voice, Clocked { zero: at - (moment_of(x, "from") ?? 0.0), since: at }) catch { Invalid { issues } => {
+                for q in in_shot(text(x, .Null, "name"), issues) { t.issues.push(q.clone()) }
+                continue
+            }, _ => ? }
+            for q in ties { t.ties.push(Tied { path: "${text(x, .Null, "name")}: ${q.path}", word: q.word.clone(), at: q.at }) }
+            x = parse(with_fields(x, [("scene", timed.encode())]))?
+            any = true
+        }
+        all.push(x.encode())
+    }
+    if any { new.push(("titles", "[${std.text.join(all, ", ")}]")) }
+    if t.voice is .Some(v) && v.among(out) is .Some(s) { new.push(("sounds", s)) }
+    if new.is_empty() { out } else { parse(with_fields(out, new))? }
+}
+
+/// A scene with times where it had words, and without its voice. `voice` is that of the film it is in, if that has one.
+pub fn in_time(doc: std.json.Value, voice: Option<Voice>, clock: Clocked) -> (std.json.Value, Vec<Tied>) fails { Issue, Invalid } {
+    let t = Tier { voice: heard_again(voice), clock: Clocked { zero: clock.zero, since: clock.since } }
+    let new: Vec<(str, str)> = []
+    t.tracks(doc, mut new)
+    t.list(doc, "sounds", ["at"], ["length"], mut new)?
+    t.list(doc, "objects", ["on_from", "on_until", "clip_start"], [], mut new)?
+    let r = child(doc, "render")
+    if r.is_object() && t.fields(r, "render", [], ["duration"]) is .Some(s) { new.push(("render", s)) }
+    if t.issues.len() > 0 { fail Invalid { issues: move t.issues } }
+    if doc.get_view("voice") is .Some(_) { new.push(("voice", "")) }
+    if new.is_empty() { return (doc.clone(), []) }
+    (parse(with_fields(doc, new))?, move t.ties)
+}
+priv fn heard_again(v: Option<Voice>) -> Option<Voice> {
+    let .Some(x) = v else { return .None }
+    .Some(x.twin())
+}
+pub fn Voice.twin(v: Voice) -> Voice { Voice { file: v.file.clone(), volume: v.volume, from_: v.from_, words: [Said { word: w.word.clone(), key: w.key.clone(), plain: w.plain.clone(), start: w.start, end: w.end, line: w.line } for w in v.words], lines: v.lines.clone(), long: v.long } }
+
+/// What the voice itself sounds like, as one of the `sounds`.
+pub fn Voice.sound(v: Voice) -> str { "{\"name\": \"voice\", \"file\": ${quote(v.file)}, \"volume\": ${number(v.volume)}${if v.from_ > 0.0 { ", \"from\": ${number(v.from_)}" } else { "" }}}" }
+
+/// The sounds of a scene or a film with the voice among them, or nothing if that has no recording.
+pub fn Voice.among(v: Voice, doc: std.json.Value) -> Option<str> {
+    if v.file.is_empty() { return .None }
+    let all = child(doc, "sounds")
+    let list: Vec<str> = [v.sound()]
+    for i in 0..all.len() { list.push(child_at(all, i).encode()) }
+    .Some("[${std.text.join(list, ", ")}]")
+}
+
+/// A scene that stands for itself, with its own voice: that is heard, and the scene lasts until it is over.
+pub fn on_its_own(doc: std.json.Value, dir: str) -> (std.json.Value, Vec<Tied>) needs { std.sys.Fs } fails { Issue, Invalid } {
+    let issues: Vec<Issue> = []
+    let voice = voice_of(doc, dir, mut issues)
+    if doc.get_view("captions") is .Some(_) { issues.push(Issue { path: "captions", message: "are for films; make one of this scene: {\"voice\": …, \"captions\": true, \"shots\": [{\"scene\": \"this.json\"}]}" }) }
+    if issues.len() > 0 { fail Invalid { issues: move issues } }
+    let start = if voice is .Some(v) { v.from_ } else { 0.0 }
+    let (out, ties) = in_time(doc, voice, Clocked { zero: start, since: start })?
+    let .Some(v) = voice else { return (move out, move ties) }
+    let new: Vec<(str, str)> = []
+    if v.among(out) is .Some(s) { new.push(("sounds", s)) }
+    if child(out, "render").get_view("duration") is .None { new.push(("render", with_fields(child(out, "render"), [("duration", number(tidy(std.f64.max(v.long - start, 0.001), 6)))]))) }
+    (if new.is_empty() { move out } else { parse(with_fields(out, new))? }, move ties)
+}
+
+// ---- For hands, which move things that go by a word.
+
+/// The document with the times of its words written down beside its voice, for those who only look at it.
+pub fn noted(doc: std.json.Value, ties: [Tied]) -> std.json.Value {
+    if ties.is_empty() || !child(doc, "voice").is_object() { return doc.clone() }
+    let all: str = "{${std.text.join(["${quote(t.path)}: ${number(t.at)}" for t in ties], ", ")}}"
+    parse(with_fields(doc, [("voice", with_fields(child(doc, "voice"), [("@", all)]))])) catch { Issue { .. } => doc.clone() }
+}
+
+/// A time in such a document, whether it is a number or a word there. `path` is as in `ties`.
+pub fn time_at(doc: std.json.Value, o: std.json.Value, k: str, path: str) -> Option<f64> {
+    if moment_of(o, k) is .Some(x) { return .Some(x) }
+    if word_in(child(o, k)) is .Some(_) { tie_at(doc, path) } else { .None }
+}
+pub fn tie_at(doc: std.json.Value, path: str) -> Option<f64> { moment_of(child(child(doc, "voice"), "@"), path) }
+
+/// The word for a time that is `by` seconds later than `word`, so that it still goes along with the voice.
+pub fn tied_later(word: str, by: f64) -> str {
+    let (stem, later) = (word.clone(), by)
+    // "@covid-19" may be no more than a word.
+    if shift_written(word) is .Some(s) && (s.1.abs() < 10.0 || word.contains(".")) {
+        stem = s.0.clone()
+        later += s.1
+    }
+    let x = tidy(later, 2)
+    if x == 0.0 { stem } else if x < 0.0 { "$stem${number(x)}" } else { "$stem+${number(x)}" }
+}
+
+/// What to write for a time that hands have changed from `was` to `new`.
+pub fn moved_time(old: std.json.Value, was: f64, new: f64) -> str { if word_in(old) is .Some(w) { quote(tied_later("@$w", new - was)) } else { number(tidy(new, 2)) } }
+
+// ---- What there is to say about it.
+
+@derive(std.Json)
+pub struct LineReport { at: f64, text: str }
+@derive(std.Json)
+pub struct VoiceReport {
+    duration: f64
+    lines: Vec<LineReport>
+    /// Where words stand for times, and which times those are.
+    ties: Vec<Tied>
+}
+
+pub fn Voice.told(v: Voice, ties: [Tied]) -> VoiceReport {
+    let lines: Vec<LineReport> = []
+    for i in 0..v.lines.len() { lines.push(LineReport { at: tidy(v.lines[i].0, 2), text: std.text.join([w.word.clone() for w in v.words if w.line == i], " ") }) }
+    VoiceReport { duration: tidy(v.long, 3), lines: move lines, ties: [t.twin() for t in ties] }
+}
+
+// ---- Showing the words.
+
+/// How long captions take to grow to their size, how far their lines are apart, and where their letters stand in a line.
+priv const POP_SECONDS: f64 = 0.133
+priv const CAPTION_LEAD: f64 = 1.1
+
+/// The groups of words that are there at once, each with the number of its first one and how many it has.
+pub fn Voice.groups(v: Voice, most: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for i in 0..v.words.len() {
+        let n = out.len()
+        if n > 0 && out[n - 1].1 < most && v.words[i].line == v.words[i - 1].line { out[n - 1].1 += 1 } else { out.push((i, 1)) }
+    }
+    out
+}
+
+/// Puts the words of the voice over the film. Each is a picture of its own, so nothing is drawn anew while one is said.
+pub fn Stage.captions_in(mut st: Stage, how: std.json.Value, v: Voice, render: std.json.Value, dir: str, a: Args, columns: u32, mut r: Montage, mut issues: Vec<Issue>) needs { std.sys.Fs, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, std.sys.IoError } {
+    if how.is_null() || how.as_bool() == .Some(false) { return }
+    let root = parse(SCHEMA)?
+    let s = child_at(child(child(child(root, "$$defs"), "captions"), "anyOf"), 1)
+    let all: Vec<(u64, std.json.Value, f64, f64)> = []
+    let wide = num(render, .Null, "width").to_f64() / num(render, .Null, "height").to_f64()
+    let unit = std.f64.min(wide, 1.0)
+    let upright = wide < 1.0
+    let size = (moment_of(how, "size") ?? if upright { 0.067 } else { 0.054 }) * unit
+    let up = moment_of(how, "up") ?? if upright { 0.22 } else { 0.09 }
+    let many = (moment_of(how, "words") ?? if upright { 3.0 } else { 5.0 }).to_u64()
+    let most = wide - 2.0 * unit * if upright { 0.055 } else { 0.22 }
+    let (line, pop) = (real(how, s, "width") * size, real(how, s, "pop"))
+    let paint: Vec<str> = [if field(how, s, k) is .Some(x) { x.encode() } else { "null" } for k in ["color", "highlight", "outline"]]
+    let font = text(how, s, "font")
+    let which = st.library.font(font_key(font, dir)) catch { BadFont { message } => {
+        issues.push(Issue { path: "captions.font", message: "$font $message" })
+        return
+    }, std.sys.IoError { .. } => {
+        issues.push(Issue { path: "captions.font", message: "there is no font ${quote(font)}", suggestion: "one of ${std.text.join(FONTS.to_vec(), ", ")}, or a .ttf or .otf file" })
+        return
+    } }
+    let widths: Vec<f64> = []
+    for w in v.words { widths.push(st.library.kit.fonts[which].set(w.word, 0.0, 1.0, .Left, .None).widths[0] * size) }
+    let gap = (st.library.kit.fonts[which].set("n n", 0.0, 1.0, .Left, .None).widths[0] - st.library.kit.fonts[which].set("nn", 0.0, 1.0, .Left, .None).widths[0]) * size
+    let groups = v.groups(std.num.max(many, 1))
+    for g in groups {
+        // Which line each word is on and where it begins there, and how long those are.
+        let places: Vec<(u64, f64)> = []
+        let long: Vec<f64> = [0.0]
+        for i in g.0..g.0 + g.1 {
+            let x = if long[long.len() - 1] > 0.0 { long[long.len() - 1] + gap } else { 0.0 }
+            if x > 0.0 && x + widths[i] > most {
+                long.push(0.0)
+                x = 0.0
+            }
+            places.push((long.len() - 1, x))
+            long[long.len() - 1] = x + widths[i]
+        }
+        // One that is wider than the picture becomes smaller, and the others of its group with it.
+        let widest: f64 = 0.0
+        for l in long { widest = std.f64.max(widest, l) }
+        let less = if widest > most { most / widest } else { 1.0 }
+        let tall = CAPTION_LEAD * size * long.len().to_f64()
+        let middle = up - 0.5 + tall * less * 0.5
+        let last = g.0 + g.1 - 1
+        for i in g.0..last + 1 {
+            let begins = if i == g.0 && (i == 0 || v.words[i - 1].line != v.words[i].line) { std.f64.min(v.words[i].start, v.lines[v.words[i].line].0) } else { v.words[i].start }
+            let ends = if i + 1 < v.words.len() && v.words[i + 1].line == v.words[i].line { v.words[i + 1].start } else { v.lines[v.words[i].line].1 }
+            ends = std.f64.min(ends, r.duration)
+            if ends - begins < 1.0e-6 { continue }
+            if st.wanted is .Some(w) && (begins > w.1 || ends < w.0) { continue }
+            // Counted from the start of the group, so that they are the same drawing wherever in the film they are said.
+            let shapes: Vec<str> = []
+            for pass in 0u64..3 {
+                if pass < 2 && line <= 0.0 { continue }
+                for j in g.0..last + 1 {
+                    let (row, x) = places[j - g.0]
+                    let y = tall * 0.5 - CAPTION_LEAD * size * row.to_f64() - 0.884 * size - if pass == 0 { line * 0.67 } else { 0.0 }
+                    let fill = if pass < 2 { paint[2] } else if i == j { paint[1] } else { paint[0] }
+                    let around = if pass < 2 { ", \"stroke\": ${paint[2]}, \"width\": ${number(line)}" } else { "" }
+                    shapes.push("{\"name\": \"${(["shadow", "line", "word"])[pass]} ${j - g.0}\", \"shape\": \"text\", \"text\": ${quote(v.words[j].word.replace("{}", "{ }"))}, \"font\": ${quote(font)}, \"size\": ${number(size)}, \"align\": \"left\", \"position\": [${number(tidy(x - long[row] * 0.5, 6))}, ${number(tidy(y, 6))}], \"fill\": $fill$around}")
+                }
+            }
+            let grows = if i == g.0 && pop > 0.0 { ", \"animate\": {\"objects.words.scale\": {\"0s\": ${number((1.0 - pop) * less)}, \"${number(POP_SECONDS)}s\": {\"value\": ${number(less)}, \"ease\": \"linear\"}}}" } else { "" }
+            let scene = parse("{\"look\": {\"style\": \"flat\"}, \"render\": {\"width\": ${child(render, "width").encode()}, \"height\": ${child(render, "height").encode()}, \"fps\": ${child(render, "fps").encode()}, \"transparent\": true, \"shutter\": 0}, \"camera\": {\"flat\": true, \"tall\": 1, \"position\": [0, -2, 0], \"look_at\": [0, 0, 0]}, \"meshes\": {\"words\": {\"drawing\": [${std.text.join(shapes, ", ")}]}}, \"objects\": [{\"name\": \"words\", \"shape\": \"words\", \"position\": [0, 0, ${number(tidy(middle, 6))}], \"scale\": ${number(less)}}]$grows}")?
+            all.push((i, move scene, begins, ends - begins))
+        }
+    }
+    // Side by side, for there can be hundreds.
+    st.library.get_ready(dir, root)
+    let docs: Vec<std.json.Value> = [x.1.clone() for x in all]
+    let names: Vec<(u64, str)> = [(k, "words") for k in 0..docs.len()]
+    st.library.build_of(docs, root, names)
+    for x in all {
+        let (i, scene, begins, length) = x
+        let job = st.plan_once(scene, dir, a, columns) catch { Invalid { issues: all } => {
+            for q in all { issues.push(Issue { path: "captions", message: "${q.path}: ${q.message}", suggestion: q.suggestion.clone() }) }
+            return
+        }, _ => ? }
+        r.titles.push(Title { name: "caption ${i + 1}", words: "", job: move job, at: begins, length: length, from_: 0.0, fade: 0.0, shadow: 0.0, caption: true })
+    }
+}
+pub fn Montage.voice_told(r: Montage) -> Option<VoiceReport> { if r.voice is .Some(v) { .Some(v.told(r.ties)) } else { .None } }

@@ -1,0 +1,84 @@
+{
+  "render": {
+    "width": 1920,
+    "height": 1080,
+    "samples": 32,
+    "fps": 24,
+    "duration": 6
+  },
+  "environment": {
+    "sky": {
+      "sun_height": 7,
+      "sun_turn": 8,
+      "haze": 2
+    }
+  },
+  "materials": {
+    "water": {
+      "color": "#0b414a",
+      "roughness": 0.05,
+      "ior": 1.33
+    }
+  },
+  "meshes": {
+    "sea": {
+      "water": {
+        "wind": 9,
+        "toward": -60,
+        "seed": 3
+      }
+    }
+  },
+  "objects": [
+    {
+      "name": "sea",
+      "shape": "sea",
+      "material": "water"
+    }
+  ],
+  "camera": {
+    "position": [
+      0,
+      0,
+      4
+    ],
+    "look_at": [
+      0,
+      40,
+      2.2
+    ],
+    "fov": 40
+  },
+  "animate": {
+    "camera.position": {
+      "0s": [
+        0,
+        0,
+        3.6
+      ],
+      "6s": {
+        "value": [
+          0,
+          5,
+          3.6
+        ],
+        "ease": "linear"
+      }
+    },
+    "camera.look_at": {
+      "0s": [
+        2,
+        40,
+        2
+      ],
+      "6s": {
+        "value": [
+          2,
+          45,
+          2
+        ],
+        "ease": "linear"
+      }
+    }
+  }
+}

@@ -1,0 +1,100 @@
+/// Pictures that are videos. A clip plays along with its scene, or shows the `moment` it is told to.
+namespace kiln
+
+pub fn is_clip(path: str) -> bool {
+    let p = std.text.ascii_lower_str(path)
+    p.ends_with(".mp4") || p.ends_with(".mov") || p.ends_with(".m4v")
+}
+
+/// A place in the GPU's textures where a clip plays. Whoever shows another moment of the same clip has one of its own.
+pub struct Screen { photo: u64, sheet: u32, moment: f64, taken: bool, sent: Option<f64> = .None }
+
+/// The sheet with that moment of a clip. What is on it comes with `send`.
+pub fn Stage.screen(mut st: Stage, photo: u64, moment: f64) -> u32 {
+    let best: Option<u64> = .None
+    for i in 0..st.screens.len() {
+        let c = st.screens[i]
+        if c.photo != photo { continue }
+        if c.moment == moment {
+            st.screens[i].taken = true
+            return c.sheet
+        }
+        // Going on is faster than going back.
+        if !c.taken && (best is .None || (c.moment < moment && c.moment > st.screens[best ?? 0].moment)) { best = .Some(i) }
+    }
+    if best is .Some(i) {
+        st.screens[i].moment = moment
+        st.screens[i].taken = true
+        return st.screens[i].sheet
+    }
+    let p = st.library.photos[photo]
+    let k = st.sheets.len().to_u32()
+    st.sheets.push(Sheet { first: (st.texels_sent + st.texels.len() / 4).to_u32(), w: p.w, h: p.h, flags: p.flags })
+    for _ in 0..p.w.to_u64() * p.h.to_u64() * 4 { st.texels.push(0) }
+    st.screens.push(Screen { photo, sheet: k, moment, taken: true })
+    k
+}
+
+/// Puts the frames of this moment on their sheets.
+pub fn Stage.play(mut st: Stage) needs { Gpu } fails { GpuError } {
+    for i in 0..st.screens.len() {
+        let c = st.screens[i]
+        if !c.taken || c.sent == .Some(c.moment) { continue }
+        let p = st.library.photos[c.photo]
+        let err: [u8; 512] = [0; 512]
+        if Gpu.play(std.bytes.of_str(p.clip), c.moment, st.sheets[c.sheet.to_u64()].first.to_u64(), p.w, p.h, if c.sent is .None { 1 } else { 0 }, mut err) != 0 { fail GpuError { message: message(err) } }
+        st.screens[i].sent = .Some(c.moment)
+    }
+}
+
+priv fn word_at(b: [u8], i: u64) -> u64 { if i + 4 > b.len() { 0 } else { b[i].to_u64() << 24 | b[i + 1].to_u64() << 16 | b[i + 2].to_u64() << 8 | b[i + 3].to_u64() } }
+/// The boxes from `from_` to `to` that are called `name`: where what is in them starts and ends.
+priv fn boxes(b: [u8], from_: u64, to: u64, name: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let want = std.bytes.of_str(name)
+    let at = from_
+    while at + 8 <= to {
+        let (len, head) = (word_at(b, at), 8u64)
+        if len == 1 {
+            len = word_at(b, at + 8) << 32 | word_at(b, at + 12)
+            head = 16
+        }
+        if len == 0 { len = to - at }
+        if len < head || len > to - at { break }
+        if b[at + 4..at + 8] == want { out.push((at + head, at + len)) }
+        at += len
+    }
+    move out
+}
+
+/// How wide and tall a clip is once it stands upright, which is all that a scene needs before it plays.
+pub fn size_of_clip(path: str) -> (u32, u32) needs { std.sys.Fs } fails { BadMesh, std.sys.IoError } {
+    let len = std.sys.Fs.stat(path)?.len
+    let f = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move f)
+    let at: u64 = 0
+    while at + 16 <= len {
+        let head = std.sys.Fs.read_exact_at(f, at, 16)?
+        let much = word_at(head, 0)
+        if much == 1 { much = word_at(head, 8) << 32 | word_at(head, 12) }
+        if much == 0 { much = len - at }
+        if much < 8 || much > len - at { break }
+        if head[4..8] == std.bytes.of_str("moov") && much < 1 << 28 {
+            let b = std.sys.Fs.read_exact_at(f, at, much)?
+            for all in boxes(b, 0, much, "moov") { for t in boxes(b, all.0, all.1, "trak") {
+                let seen = false
+                for m in boxes(b, t.0, t.1, "mdia") { for h in boxes(b, m.0, m.1, "hdlr") { if h.1 >= h.0 + 12 && b[h.0 + 8..h.0 + 12] == std.bytes.of_str("vide") { seen = true } } }
+                if !seen { continue }
+                for k in boxes(b, t.0, t.1, "tkhd") {
+                    if k.1 < k.0 + 44 { continue }
+                    let (w, h) = ((word_at(b, k.1 - 8) >> 16).to_u32(), (word_at(b, k.1 - 4) >> 16).to_u32())
+                    if w == 0 || h == 0 || w > 16384 || h > 16384 { continue }
+                    // Phones film lying down and say how to turn it.
+                    return if word_at(b, k.1 - 44) == 0 { (h, w) } else { (w, h) }
+                }
+            } }
+        }
+        at += much
+    }
+    fail BadMesh { path: "", message: "has no video in it that Kiln can read; use an .mp4 or .mov" }
+}

@@ -1,0 +1,635 @@
+/// The scene format. Validation, defaults and `kiln schema` all read this one document.
+/// `title` on a `$defs` entry is how errors describe it: "expected {title}, got ...".
+namespace kiln
+
+pub const SCHEMA: str = r##"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Kiln scene",
+  "description": "Metres, degrees, right-handed, Z is up.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["objects"],
+  "properties": {
+    "render": {
+      "type": "object", "additionalProperties": false, "description": "Image settings.",
+      "properties": {
+        "width": {"type": "integer", "minimum": 1, "maximum": 16384, "default": 1280},
+        "height": {"type": "integer", "minimum": 1, "maximum": 16384, "default": 720},
+        "samples": {"type": "integer", "minimum": 1, "maximum": 1000000, "default": 128, "description": "Most samples per pixel to take, on average."},
+        "adaptive": {"type": "boolean", "default": true, "description": "Gives noisy parts of the picture more of the samples than calm ones. false gives every pixel the same."},
+        "noise_target": {"type": "number", "minimum": 0, "maximum": 1, "default": 0, "description": "Stop early once `noise` in the report drops below this. 0 takes every sample. 0.01 is clean, 0.03 is a preview."},
+        "max_bounces": {"type": "integer", "minimum": 0, "maximum": 1024, "default": 8, "description": "Longest light path."},
+        "clamp_indirect": {"type": "number", "minimum": 0, "default": 10, "description": "Caps how bright one indirect sample can be, which removes speckles and loses a little light. 0 turns it off."},
+        "filter": {"enum": ["tent", "box"], "default": "tent", "description": "Pixel filter."},
+        "exposure": {"$ref": "#/$defs/exposure", "default": 0, "description": "Stops, or \"auto\"."},
+        "tonemap": {"enum": ["agx", "aces", "standard"], "default": "agx", "description": "How light becomes colours. \"agx\" is gentle, \"aces\" is punchier, as in games, and \"standard\" is plain sRGB and keeps flat colours exact."},
+        "contrast": {"type": "number", "minimum": 0.5, "maximum": 2, "default": 1, "description": "Of the finished picture. 1 leaves it as it is, and 1.15 looks like film."},
+        "saturation": {"type": "number", "minimum": 0, "maximum": 2, "default": 1, "description": "How strong the colours of the finished picture are. 0 is black and white."},
+        "vignette": {"type": "number", "minimum": 0, "maximum": 1, "default": 0, "description": "How much darker the corners are."},
+        "glow": {"type": "number", "minimum": 0, "maximum": 1, "default": 0, "description": "How much light spills around what is brighter than white, such as lamps, screens and highlights. 0.3 is a soft shine and 1 a dream. Give a material `emission_strength` above 1 for it to glow. Not in drawn looks, and only on Macs so far."},
+        "denoise": {"type": "boolean", "default": true, "description": "Smooths out grain that is left, guided by shapes and colours."},
+        "duration": {"type": "number", "unit": "s", "minimum": 0.001, "maximum": 86400, "description": "Seconds of animation. Defaults to the last key in `animate`."},
+        "fps": {"type": "number", "minimum": 1, "maximum": 240, "default": 24},
+        "shutter": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.5, "description": "Motion blur, as the share of a frame the shutter stays open. 0 turns it off."},
+        "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295, "default": 0, "description": "The same scene and seed always give the same image."},
+        "transparent": {"type": "boolean", "default": false, "description": "Leaves out what is behind everything, so that a .png shows only the objects. Planes and other objects stay; the light stays too."}
+      }
+    },
+    "camera": {
+      "type": "object", "additionalProperties": false, "description": "Leave it out to frame the whole scene.",
+      "properties": {
+        "position": {"$ref": "#/$defs/vec3", "unit": "m", "description": "Leave it out to have the camera placed so that `frame` fits."},
+        "look_at": {"$ref": "#/$defs/target", "unit": "m", "description": "A point, or the name of an object to follow. Defaults to the centre of `frame`."},
+        "frame": {"$ref": "#/$defs/names", "default": "all", "description": "What to fit in view: object names, or \"all\", which ignores planes when there is anything else."},
+        "from": {"$ref": "#/$defs/side", "default": [1, -1.6, 0.8], "description": "Which side to view `frame` from: a direction from the subject to the camera, or a side. The front is -y, and right is +x."},
+        "orbit": {"$ref": "#/$defs/vec2", "unit": "°", "default": [0, 0], "description": "Degrees to swing the camera around what it looks at: [to its right, up]. Applied after everything above."},
+        "zoom": {"type": "number", "minimum": 0.001, "maximum": 1000, "default": 1, "description": "2 halves the distance to what the camera looks at."},
+        "pan": {"$ref": "#/$defs/vec2", "default": [0, 0], "description": "Slides the camera [right, up], in picture widths and heights."},
+        "roll": {"type": "number", "unit": "°", "default": 0, "description": "Tilts the camera clockwise."},
+        "up": {"$ref": "#/$defs/vec3", "default": [0, 0, 1]},
+        "fov": {"type": "number", "unit": "°", "minimum": 0.1, "maximum": 179, "default": 35, "description": "Vertical field of view."},
+        "flat": {"type": "boolean", "default": false, "description": "No perspective: far things are as large as near ones, as in side-scrollers and isometric games. {\"flat\": true, \"from\": [1, -1, 0.8165]} is isometric. The lens has no effect then, and `zoom` magnifies."},
+        "tall": {"type": "number", "unit": "m", "minimum": 0.0001, "maximum": 1000000, "description": "Metres from the bottom to the top of a `flat` picture. Left out, it fits `frame`, or shows as much as `fov` does at `look_at`."},
+        "aperture": {"type": "number", "unit": "m", "minimum": 0, "default": 0, "description": "Lens radius. 0 keeps everything in focus."},
+        "focus_distance": {"type": "number", "unit": "m", "minimum": 0.000001, "description": "Defaults to the distance to `look_at`."}
+      }
+    },
+    "physics": {
+      "type": "object", "additionalProperties": false, "description": "For everything that has `physics`.",
+      "properties": {
+        "gravity": {"$ref": "#/$defs/vec3", "unit": "m/s²", "default": [0, 0, -9.81], "description": "Which way things fall, and how fast. [0, 0, -1.62] is the moon, [0, 0, 0] is space."}
+      }
+    },
+    "environment": {
+      "type": "object", "additionalProperties": false, "description": "Background and ambient light.",
+      "properties": {
+        "color": {"$ref": "#/$defs/color", "default": [0.5, 0.5, 0.5]},
+        "top_color": {"$ref": "#/$defs/color", "description": "Colour overhead. `color` is then the horizon and everything below it."},
+        "strength": {"type": "number", "minimum": 0, "default": 1, "description": "0 is black."},
+        "sky": {
+          "type": "object", "additionalProperties": false, "description": "A real sky with its sun, instead of plain colours: {\"sun_height\": 6} is a sunset. `color` then tints it.",
+          "properties": {
+            "sun_height": {"type": "number", "unit": "°", "minimum": -18, "maximum": 90, "default": 40, "description": "Degrees above the horizon. Below 0 it is dusk."},
+            "sun_turn": {"type": "number", "unit": "°", "default": -120, "description": "Where the sun is: 0 straight ahead, along +y, 90 to the right, 180 behind a camera that looks along +y."},
+            "haze": {"type": "number", "minimum": 0, "maximum": 20, "default": 1, "description": "0.3 is mountain air, 5 a milky sky."},
+            "sun_size": {"type": "number", "unit": "°", "minimum": 0.1, "maximum": 90, "default": 0.53, "description": "Degrees across. Larger gives softer shadows."}
+          }
+        },
+        "image": {"type": "string", "description": "A picture of everything around, twice as wide as tall, that lights the scene: a .hdr, or a .png or .jpg, which are less bright. Its middle is straight ahead, along +y."},
+        "rotation": {"type": "number", "unit": "°", "default": 0, "description": "Turns `sky` or `image` to the right, in degrees."},
+        "background": {"$ref": "#/$defs/color", "description": "What the camera sees where there is nothing. The light stays as it is."},
+        "fog": {
+          "type": "object", "additionalProperties": false, "description": "Hides things more the further away they are: {\"distance\": 30}. It doesn't dim the lights, nor show their beams. Not in drawn looks.",
+          "properties": {
+            "color": {"$ref": "#/$defs/color", "description": "Defaults to `background`, or else to `color`."},
+            "distance": {"type": "number", "unit": "m", "minimum": 0.001, "default": 30, "description": "How far one sees: beyond this, next to nothing is left of things."},
+            "from": {"type": "number", "unit": "m", "minimum": 0, "default": 0, "description": "Everything nearer to the camera than this stays clear."},
+            "height": {"type": "number", "unit": "m", "minimum": 0, "default": 0, "description": "Lets it lie on the ground: at this height only a third is left of it. 0 is the same everywhere."},
+            "ground": {"type": "number", "unit": "m", "default": 0, "description": "How high the ground is that it lies on, with `height`."}
+          }
+        }
+      }
+    },
+    "look": {
+      "type": "object", "additionalProperties": false, "description": "How the picture is made: with real light, or drawn. Drawn ones have no grain and take a fraction of the time. Widths are in pixels of a picture 1080 tall, so a look stays the same at any size.",
+      "properties": {
+        "style": {"enum": ["real", "cel", "flat", "comic", "ink", "pixel"], "default": "real", "description": "A ready-made look to start from; \"real\" when left out. Whatever else is here changes it. \"cel\": colours in steps with lines, as in animated films. \"flat\": only colours. \"comic\": dots for shadows. \"ink\": hatching on paper. \"pixel\": pixel art."},
+        "shading": {"enum": ["real", "steps", "flat", "paper"], "description": "\"steps\" has hard shadows of the strongest light, a sun if there is one. \"flat\" has none. \"paper\" leaves out all colours. \"real\" may have lines, large pixels and a palette as well."},
+        "steps": {"type": "integer", "minimum": 2, "maximum": 8, "description": "From shadow to light."},
+        "shadow_color": {"$ref": "#/$defs/color", "description": "What shadows make of white. They tint every other colour the same way."},
+        "shadow_pattern": {"enum": ["none", "hatch", "dots"], "description": "Shadows as lines or dots instead of an even colour."},
+        "pattern_size": {"type": "number", "minimum": 1, "maximum": 1000, "description": "Pixels from one line or dot to the next."},
+        "shine": {"type": "boolean", "description": "A spot of light on what isn't matte."},
+        "paper_color": {"$ref": "#/$defs/color"},
+        "line": {"type": "number", "minimum": 0, "maximum": 100, "description": "How wide lines around things are, in pixels, or in the large ones if `pixel` is set. 0 is none."},
+        "inner_line": {"type": "number", "minimum": 0, "maximum": 100, "description": "The same for edges and folds within a thing. Left out, a bit thinner than `line`. Objects with \"lines\": false have neither."},
+        "line_color": {"$ref": "#/$defs/ink", "description": "\"own\" is a darker version of what each line is on."},
+        "wobble": {"type": "number", "minimum": 0, "maximum": 50, "description": "How far lines stray, in pixels, as if drawn by hand. With `drawings` every one is a bit different."},
+        "pixel": {"type": "integer", "minimum": 0, "maximum": 64, "description": "Pixel art: how many pixels of the picture one large one is wide. Each has one colour and hard edges. 1 is the same without making them larger, for sprites. 0 is a smooth picture."},
+        "colors": {"$ref": "#/$defs/palette", "description": "How many different colours there may be, or which ones. A number picks those that serve the picture best, the same for all of a film."},
+        "dither": {"type": "boolean", "description": "Mixes two of the `colors` in a fine pattern where neither fits."},
+        "drawings": {"type": "number", "minimum": 0, "maximum": 240, "description": "Drawings in a second: 12 holds each for two frames at 24, as animators often do. 0 makes one for every frame."},
+        "focus": {
+          "type": "object", "default": {}, "description": "The objects that the picture is about, by name, and how much, from 0 to 1: {\"piston\": 1}. What is `on` them comes along. Everything else stays in its place and goes pale. To go from one to the next, animate look.focus.piston from 1 to 0 and look.focus.valve from 0 to 1 at the same time.",
+          "additionalProperties": {"type": "number", "minimum": 0, "maximum": 1}
+        },
+        "fade": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.85, "description": "How pale what isn't in `focus` goes. 1 leaves nothing of its own colour. To let the first one stand out slowly, animate this from 0."},
+        "fade_color": {"$ref": "#/$defs/color", "default": "#e7e7e7", "description": "What it goes pale towards. Take one close to the background."}
+      }
+    },
+    "materials": {
+      "type": "object", "description": "Materials by name.", "default": {},
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false,
+        "properties": {
+          "color": {"$ref": "#/$defs/color", "default": [0.8, 0.8, 0.8]},
+          "roughness": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.5, "description": "0 is a mirror, 1 is matte."},
+          "metallic": {"type": "number", "minimum": 0, "maximum": 1, "default": 0},
+          "transmission": {"type": "number", "minimum": 0, "maximum": 1, "default": 0, "description": "1 is clear glass."},
+          "ior": {"type": "number", "minimum": 1, "maximum": 4, "default": 1.5, "description": "Index of refraction. 1 removes the shine."},
+          "sheen": {"type": "number", "minimum": 0, "maximum": 1, "default": 0, "description": "How soft cloth is: wool, felt and velvet have a pale rim where they are seen from the side. 0.5 is a jumper and 1 velvet. Not for glass or metal."},
+          "emission": {"$ref": "#/$defs/color", "default": [1, 1, 1], "description": "Colour of emitted light. Needs `emission_strength`."},
+          "emission_strength": {"type": "number", "minimum": 0, "default": 0, "description": "Above 0, objects with this material light the scene."},
+          "like": {"enum": ["oak", "walnut", "planks", "bricks", "tiles", "concrete", "plaster", "marble", "granite", "terrazzo", "cobbles", "asphalt", "sand", "soil", "snow", "moss", "rust", "brushed steel", "gold", "copper", "linen", "denim", "leather", "bark"], "description": "A ready-made material to start from. Whatever else is here changes it, and a layer with the `name` of one of its own changes that one: {\"like\": \"bricks\", \"layers\": [{\"name\": \"bricks\", \"color\": \"#ddd5c0\"}]}. `kiln example surfaces` shows all of them, and `kiln inspect oak` what is in one."},
+          "tint": {"$ref": "#/$defs/color", "default": [1, 1, 1], "description": "Multiplies the colours of the material and all its layers."},
+          "roughness_scale": {"type": "number", "minimum": 0, "maximum": 1000, "default": 1, "description": "Multiplies the roughness of the material and all its layers: 0.3 polishes a whole wooden floor."},
+          "pattern_scale": {"type": "number", "minimum": 0.0001, "maximum": 10000, "default": 1, "description": "Makes all patterns larger, for things that aren't their real size."},
+          "layers": {
+            "type": "array", "description": "What is painted over the plain material, in order, each layer over everything before it. Patterns are measured in real metres and need no unwrapping. They stick to the object, bend with it, and stay sharp however close the camera is.",
+            "items": {
+              "type": "object", "additionalProperties": false, "required": ["name", "pattern"],
+              "properties": {
+                "name": {"type": "string", "description": "Unique in the material: materials.wall.layers.dirt.cover=0.2."},
+                "pattern": {"enum": ["all", "noise", "cells", "bricks", "wood", "veins", "weave", "speckles", "stripes", "checks", "top", "ramp", "image"], "description": "Where the layer is. \"noise\": cloudy patches, for stains, wear and rough ground. \"cells\": stones or scales that fit together. \"bricks\": rows of bricks, tiles or planks. \"wood\": a board that runs along x. \"veins\": thin lines, as in marble. \"weave\": threads. \"speckles\": separate chips. \"stripes\" across x. \"checks\": every other square. \"top\": what faces up, for dust and snow. \"ramp\": the bottom, fading out upwards, for dirt. \"image\": pictures of your own. \"all\": everywhere."},
+                "color": {"$ref": "#/$defs/color", "description": "Left out, colours stay as they are, and only the rest of the layer counts."},
+                "roughness": {"type": "number", "minimum": 0, "maximum": 1},
+                "metallic": {"type": "number", "minimum": 0, "maximum": 1},
+                "glow": {"type": "number", "minimum": 0, "default": 0, "description": "Light that the layer gives off, in its `color`."},
+                "height": {"type": "number", "unit": "m", "minimum": -10, "maximum": 10, "default": 0, "description": "Metres that the pattern stands out, or in when below 0. It changes how light falls, not the outline."},
+                "amount": {"type": "number", "minimum": 0, "maximum": 1, "default": 1, "description": "0.5 lets half of what is below show through."},
+                "cover": {"type": "number", "minimum": 0, "maximum": 1, "description": "How much of the surface it covers. For \"weave\", how often the threads across are on top: 0.5 is plain cloth and 0.25 denim. For \"veins\", how thick they are."},
+                "soft": {"type": "number", "minimum": 0, "maximum": 1, "description": "0 has hard edges, 1 fades all the way. For \"bricks\" and \"cells\", how round they are."},
+                "size": {"$ref": "#/$defs/span", "unit": "m", "default": 0.1, "description": "Of one patch, stone, thread, ring or brick, in metres. A list stretches it along x, y and z. For \"bricks\" and \"image\" it is [width, height], and one number is the width."},
+                "gap": {"type": "number", "unit": "m", "minimum": 0, "maximum": 100, "default": 0, "description": "Between bricks or cells, in metres. What is below shows there."},
+                "shift": {"$ref": "#/$defs/shift", "default": 0.5, "description": "How far each row of bricks is moved against the last, in bricks. 0 is for tiles, and \"random\" for planks."},
+                "warp": {"type": "number", "minimum": 0, "maximum": 10, "default": 0, "description": "Bends the pattern out of shape. 1 is a lot."},
+                "detail": {"type": "integer", "minimum": 1, "maximum": 10, "default": 4, "description": "How many finer and finer patterns \"noise\", \"veins\", \"top\" and \"ramp\" are made of."},
+                "vary": {"type": "number", "minimum": 0, "maximum": 1, "default": 0, "description": "How different bricks, cells, chips or threads are from each other in brightness."},
+                "each": {"type": "boolean", "default": false, "description": "Stays inside the bricks, cells or chips of the layer before, and is another one in each: grain on planks."},
+                "seed": {"type": "integer", "minimum": 0, "maximum": 100000, "default": 0, "description": "Another number gives another pattern of the same kind."},
+                "position": {"$ref": "#/$defs/vec3", "unit": "m", "default": [0, 0, 0], "description": "Moves the pattern."},
+                "rotation": {"$ref": "#/$defs/vec3", "unit": "°", "default": [0, 0, 0], "description": "Turns the pattern, in degrees. [0, 90, 0] lets wood grain stand upright."},
+                "space": {"enum": ["object", "world"], "default": "object", "description": "\"world\" goes on from one object to the next, such as over walls made of several boxes."},
+                "wrap": {"enum": ["sides", "around"], "default": "sides", "description": "How \"bricks\", \"checks\", \"weave\" and \"image\" go on: seen from the side that each spot faces, or \"around\" z, for towers, mugs and trunks."},
+                "side": {"enum": ["all", "front", "back", "left", "right", "top", "bottom"], "default": "all", "description": "Only where the object faces this way. Front is -y."},
+                "tiled": {"type": "boolean", "default": true, "description": "false shows an \"image\" once, with its middle at `position`, for labels and posters. A `side` keeps it off the others."},
+                "image": {"type": "string", "description": "A .png or .jpg with the colours, relative to the scene file, or a video: an .mp4 or .mov. Where it is see-through, what is below shows."},
+                "moment": {"type": "number", "unit": "s", "minimum": 0, "description": "Which moment of a video shows. Left out, it plays along with the scene and stops at its last picture. Keys start it later, skip, slow it down or hold it: {\"2\": 0, \"7\": {\"value\": 5, \"ease\": \"linear\"}}. For its sound, name the same file in `sounds`."},
+                "roughness_image": {"type": "string", "description": "White is matte. `roughness` multiplies it."},
+                "metallic_image": {"type": "string", "description": "White is metal."},
+                "normal_image": {"type": "string", "description": "A normal map with green upwards (OpenGL, often called nor_gl)."},
+                "normal_strength": {"type": "number", "minimum": -10, "maximum": 10, "default": 1}
+              }
+            }
+          }
+        }
+      }
+    },
+    "meshes": {
+      "type": "object", "description": "Meshes by name: a file to open, a model to build out of `parts`, a flat `drawing`, or `water`.", "default": {},
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false,
+        "properties": {
+          "file": {"type": "string", "description": "A .glb, .obj or .svg path, relative to the scene file. An .svg is 1 m tall and stands on the origin. A .glb brings its materials, textures, bones and clips: `kiln inspect hero.glb` lists them. The materials of an .obj are ignored."},
+          "water": {
+            "type": "object", "additionalProperties": false, "description": "Open sea to the horizon, with waves as wind makes them. They move by themselves, for as long as `render.duration` says. An object with it lies level at its `position`; its material says the colour of the thin tops of waves, and foam comes by itself. Give the camera a `position` above it: 2 m or more, and higher than the waves.",
+            "properties": {
+              "wind": {"type": "number", "unit": "m/s", "minimum": 1, "maximum": 30, "default": 8, "description": "4 is a breeze with small waves, 8 has some white tops, 15 is rough and 22 a storm."},
+              "toward": {"type": "number", "unit": "°", "default": 0, "description": "Where the wind and most waves go: 0 is +x, 90 is +y."},
+              "height": {"type": "number", "unit": "m", "minimum": 0, "maximum": 30, "description": "Of the higher waves, from trough to crest. Left out, it is what the wind makes."},
+              "chop": {"type": "number", "minimum": 0, "maximum": 1.5, "default": 1, "description": "How pointed the tops are."},
+              "foam": {"type": "number", "minimum": 0, "maximum": 3, "default": 1, "description": "How much there is: 0 is none."},
+              "seed": {"type": "integer", "minimum": 0, "maximum": 1000000, "default": 1, "description": "Another number is another sea of the same kind."}
+            }
+          },
+          "up": {"enum": ["z", "y"], "default": "z", "description": "Which axis is up in an .obj file. \"y\" turns it to stand upright here. A .glb always stands upright, and nearly always faces -y, towards the default camera."},
+          "detail": {"type": "number", "unit": "m", "minimum": 0.00001, "maximum": 1000, "description": "For `parts`: the smallest thing worth keeping, in metres. Chosen from the thinnest part when left out. Smaller takes longer and makes more triangles."},
+          "bones": {
+            "type": "object", "description": "For `parts` and `drawing`: where the model can move, by name. A bone with only `at` is a hinge: the parts put on it (their `bone`) become a stiff body of their own, for wheels, doors, lids and machines. A bone with a `to` has a length and bends the body around it, for arms, legs and tails; the skin finds its bones by itself. Give a character bones all the way through, and make it face -y. Objects move them with their `bones`, and `clips` do.",
+            "additionalProperties": {
+              "type": "object", "additionalProperties": false,
+              "properties": {
+                "at": {"$ref": "#/$defs/vec3", "unit": "m", "description": "The point it turns around, in the model. Left out, it is where its parent ends."},
+                "to": {"$ref": "#/$defs/vec3", "unit": "m", "description": "Where it ends, for a bone that bends the body."},
+                "parent": {"type": "string", "description": "The bone it moves along with."},
+                "mirror": {"enum": ["x"], "description": "Makes the other side too: \"left_arm\" gives \"right_arm\". A part on this bone with a mirror gets each side on its own bone."},
+                "bend": {"$ref": "#/$defs/way", "description": "For `reach`: which way its elbow or knee goes when the limb bends, with the model at rest. Left out, it follows the bend that the bones have already, and otherwise knees go to the front and elbows back."},
+                "joints": {"type": "integer", "minimum": 1, "maximum": 500, "description": "For `reach`: how many bones bend, this one included. 2 when left out, as in an arm or a leg; a tail wants more."}
+              }
+            }
+          },
+          "clips": {
+            "type": "object", "description": "For `parts` and `drawing`: movements that objects play with `clip` and `blend`: {\"walk\": {\"left_leg\": {\"rotation\": {\"0s\": [-30, 0, 0], \"0.5s\": [30, 0, 0], \"1s\": [-30, 0, 0]}}}}. Keys work as in `animate`, and values as in the `bones` of an object. A clip lasts until its last key. When a value ends where it began, or some full turns on, it repeats without a stop. One key holds a pose. The mesh's own name moves all of it.",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "morphs": {"type": "object", "description": "How much of its morphs there is: {\"talk\": {\"morphs\": {\"open\": {\"0s\": 0, \"0.1s\": 0.8, \"0.2s\": 0.2, ...}}}}. A clip that has nothing else leaves the body to other clips, so `blend` it over a walk.",
+                  "additionalProperties": {"type": "object", "additionalProperties": {}}}
+              },
+              "additionalProperties": {
+                "type": "object", "additionalProperties": false,
+                "properties": {
+                  "rotation": {"type": "object", "additionalProperties": {}},
+                  "position": {"type": "object", "additionalProperties": {}},
+                  "scale": {"type": "object", "additionalProperties": {}},
+                  "reach": {"type": "object", "additionalProperties": {}, "description": "Where its hand or foot is, as points in the model, instead of turning the joints: {\"left_foot\": {\"reach\": {\"0s\": [0.1, -0.2, 0.05], \"0.5s\": {\"value\": [0.1, 0.2, 0.05], \"ease\": \"linear\"}, ...}}}. For feet that don't slide, let them go back at one speed while they are down, and move the object forward just as fast."}
+                }
+              }
+            }
+          },
+          "morphs": {
+            "type": "object", "description": "For `parts`: other shapes it can take on, such as a smile, a blink or an open mouth, by name. Each says what some parts are like in it: {\"smile\": {\"mouth\": {\"points\": [[-0.05, -0.1, 0.03], [0, -0.12, 0], [0.05, -0.1, 0.03]]}}, \"blink\": {\"eyelids\": {\"rotation\": [0, 0, 0]}}}. Objects mix them with their own `morphs`, and `clips` move them. The surface stretches, but it can't tear: a mouth that opens has to be a thin cut to begin with, and eyes are made open and get covered by their lids. Give each eyelid a part of its own to wink.",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object", "additionalProperties": false,
+                "properties": {
+                  "position": {"$ref": "#/$defs/vec3", "unit": "m"},
+                  "rotation": {"$ref": "#/$defs/vec3", "unit": "°"},
+                  "scale": {"type": "number", "minimum": 0.0001, "maximum": 10000},
+                  "size": {"$ref": "#/$defs/size3", "unit": "m"},
+                  "points": {"$ref": "#/$defs/points", "unit": "m", "description": "As many as the part has."},
+                  "radius": {"$ref": "#/$defs/radii", "unit": "m"},
+                  "outline": {"$ref": "#/$defs/outline", "unit": "m", "description": "As many as the part has."},
+                  "height": {"type": "number", "unit": "m", "exclusiveMinimum": 0, "maximum": 1000000},
+                  "round": {"type": "number", "unit": "m", "minimum": 0, "maximum": 1000},
+                  "top": {"type": "number", "minimum": 0, "maximum": 100},
+                  "twist": {"type": "number", "unit": "°", "minimum": -3600, "maximum": 3600},
+                  "blend": {"type": "number", "unit": "m", "minimum": 0, "maximum": 1000},
+                  "shell": {"type": "number", "unit": "m", "minimum": 0, "maximum": 1000}
+                }
+              }
+            }
+          },
+          "drawing": {
+            "type": "array", "description": "Draws flat shapes, words, pictures and .svg files, for 2D: titles, logos, characters cut out of paper. They stand upright, x across and z up, facing -y, each one in front of those before it. All values can change over time: animate meshes.title.drawing.words.shown, or meshes.logo.drawing.star.fill. With `bones` and `clips` it moves like any model, seen from the front: [0, 90, 0] turns clockwise. An .svg alone needs no list: {\"file\": \"logo.svg\"}.",
+            "items": {
+              "type": "object", "additionalProperties": false, "required": ["name", "shape"],
+              "properties": {
+                "name": {"type": "string", "description": "Unique in the drawing. Reports, `animate` and --set use it."},
+                "shape": {"enum": ["rect", "ellipse", "polygon", "line", "path", "text", "picture", "svg"], "description": "\"rect\" and \"ellipse\" fill `size`, centred. \"polygon\" and \"line\" go through `points`. \"path\" is written as in an .svg, but y goes up. \"text\" has words. \"picture\" is a .png or .jpg, and \"svg\" a whole .svg file, which stands on `position`."},
+                "text": {"type": "string", "description": "The words, with \\n for a new line. The first line stands on `position`. A {} in it shows `value`."},
+                "value": {"type": "number", "minimum": -1e12, "maximum": 1e12, "default": 0, "description": "A number to show in `text` where it says {}. Animate it to count."},
+                "decimals": {"type": "integer", "minimum": 0, "maximum": 6, "default": 0, "description": "How many digits of `value` come after the point."},
+                "separator": {"type": "string", "default": ",", "description": "Between the thousands of `value`."},
+                "font": {"type": "string", "default": "sans", "description": "\"sans\", \"bold\", \"serif\", \"mono\", \"hand\", \"round\", \"poster\", \"pixel\", or a .ttf or .otf file."},
+                "align": {"enum": ["left", "center", "right"], "default": "center", "description": "Which side of the lines is at `position`."},
+                "line_height": {"type": "number", "minimum": 0, "maximum": 20, "default": 1.2, "description": "From one line to the next, in letter sizes."},
+                "letter_gap": {"type": "number", "minimum": -1, "maximum": 20, "default": 0, "description": "Extra room between letters, in letter sizes."},
+                "wrap": {"type": "number", "unit": "m", "exclusiveMinimum": 0, "maximum": 1000000, "description": "Starts a new line before a word that would make one wider than this."},
+                "shown": {"type": "number", "minimum": 0, "maximum": 1, "default": 1, "description": "How much of the words has arrived, one letter after the other: 0 is none and 1 all. Animate it from 0 to 1, best with \"ease\": \"linear\"."},
+                "way": {"enum": ["type", "fade", "rise", "drop", "slide", "pop", "spin", "draw"], "default": "type", "description": "How they arrive. \"draw\" writes their outlines first."},
+                "by": {"enum": ["letter", "word", "line", "all"], "default": "letter", "description": "What arrives at once."},
+                "overlap": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.7, "description": "0 waits for each to be there before the next one starts. 1 moves all together."},
+                "wave": {
+                  "type": "object", "additionalProperties": false, "required": ["height"], "description": "Letters go up and down like a wave. Animate `turns` to move it.",
+                  "properties": {
+                    "height": {"type": "number", "minimum": -100, "maximum": 100, "default": 0.1, "description": "In letter sizes."},
+                    "length": {"type": "number", "minimum": 0.1, "maximum": 1000, "default": 8, "description": "Letters from one crest to the next."},
+                    "turns": {"type": "number", "default": 0, "description": "How many whole waves have gone by."}
+                  }
+                },
+                "follow": {"type": "string", "description": "The name of another shape, whose line the words stand on. It can be invisible: \"stroke\": \"none\"."},
+                "follow_from": {"type": "number", "minimum": -100, "maximum": 100, "default": 0, "description": "Where on that line `align` puts them: 0 is its start, 0.5 its middle, 1 its end. Give `align` \"left\" with 0."},
+                "size": {"$ref": "#/$defs/size2", "unit": "m", "default": 1, "description": "[width, height], or one number for both. For text, the size of the letters: capitals are about 0.7 of it. For a picture one number is its width, and for an svg its height."},
+                "round": {"type": "number", "unit": "m", "minimum": 0, "maximum": 1000000, "default": 0, "description": "Radius of the corners of a rect."},
+                "points": {"$ref": "#/$defs/outline", "unit": "m", "description": "[x, y] points, with y up."},
+                "curve": {"type": "boolean", "default": false, "description": "A smooth line through `points` instead of corners."},
+                "closed": {"type": "boolean", "default": false, "description": "Joins the end of a line to its start."},
+                "path": {"type": "string", "format": "path", "description": "As in an .svg, with y up: \"M -1 0 C -1 1 1 1 1 0 Z\". Keys in `animate` turn one shape into another, whatever they are made of."},
+                "file": {"type": "string", "description": "A .png, .jpg or .svg, relative to the scene file, or for a picture also a video: an .mp4 or .mov. For an svg it can also be its code: \"<svg ...\"."},
+                "moment": {"type": "number", "unit": "s", "minimum": 0, "description": "Which moment of a video shows. Left out, it plays along with the scene and stops at its last picture. Keys start it later, skip, slow it down or hold it: {\"2\": 0, \"7\": {\"value\": 5, \"ease\": \"linear\"}}. For its sound, name the same file in `sounds`."},
+                "only": {"type": "array", "items": {"type": "string"}, "description": "Shows only the things in an svg with these ids. `kiln inspect` lists them."},
+                "without": {"type": "array", "items": {"type": "string"}, "description": "Leaves out the things in an svg with these ids."},
+                "columns": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 1, "description": "For a picture that is a sheet of many: how many go side by side."},
+                "rows": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 1, "description": "How many go below each other."},
+                "frame": {"type": "number", "minimum": -1000000, "maximum": 1000000, "default": 0, "description": "Which of them to show, from 0, starting over after the last. Animate it with \"ease\": \"linear\"."},
+                "sharp": {"type": "boolean", "default": false, "description": "Keeps the pixels of a picture as hard squares, for pixel art."},
+                "fill": {"$ref": "#/$defs/paint", "default": "none", "description": "The inside. Without `fill` and `stroke` a shape is black."},
+                "stroke": {"$ref": "#/$defs/paint", "default": "none", "description": "The line around it."},
+                "width": {"type": "number", "unit": "m", "minimum": 0, "maximum": 1000000, "default": 0.02, "description": "Of the line."},
+                "ends": {"enum": ["round", "square", "flat"], "default": "round", "description": "Of the line."},
+                "corners": {"enum": ["round", "sharp", "cut"], "default": "round", "description": "Of the line."},
+                "dash": {"$ref": "#/$defs/dash", "unit": "m", "description": "Breaks up the line: [on, off]."},
+                "dash_from": {"type": "number", "unit": "m", "minimum": -1000000, "maximum": 1000000, "default": 0, "description": "Where in the pattern it starts. Animate it to make dashes march."},
+                "trim": {"$ref": "#/$defs/part", "default": [0, 1], "description": "Draws only this part of the line: [0, 0.5] is the first half. Animate it from [0, 0] to [0, 1] and the line draws itself."},
+                "opacity": {"type": "number", "minimum": 0, "maximum": 1, "default": 1, "description": "0 can't be seen."},
+                "position": {"$ref": "#/$defs/vec2", "unit": "m", "default": [0, 0], "description": "[across, up]"},
+                "rotation": {"type": "number", "unit": "°", "default": 0, "description": "Clockwise."},
+                "scale": {"$ref": "#/$defs/scale2", "default": 1, "description": "One number, or [across, up]. -1 is a reflection."},
+                "pivot": {"$ref": "#/$defs/vec2", "unit": "m", "default": [0, 0], "description": "The point of the shape that it turns and grows around, seen from its own middle."},
+                "inside": {"type": "string", "description": "The name of another shape. Only what is inside that one shows: a pupil in an eye, a shine on a letter."},
+                "outside": {"type": "string", "description": "The name of another shape, which cuts a hole."},
+                "bone": {"type": "string", "description": "What it moves with, from `bones`. On a hinge it stays stiff, and on a bone with a `to` it bends. In an svg, things whose id is the name of a bone go with that bone by themselves."},
+                "material": {"type": "string", "description": "A name from `materials` instead of `fill`: gold letters, or a glowing sign. For a line, instead of `stroke`."},
+                "depth": {"type": "number", "unit": "m", "minimum": 0, "maximum": 1000000, "default": 0, "description": "How thick it is, for letters and logos in 3D."}
+              }
+            }
+          },
+          "parts": {
+            "type": "array", "description": "Builds a model out of simple solids. Parts apply in order, each to everything before it: add material, cut some away, or melt into it with `blend`. `kiln inspect SCENE NAME` measures the result and says which parts do nothing or hang loose.",
+            "items": {
+              "type": "object", "additionalProperties": false, "required": ["name", "shape"],
+              "properties": {
+                "name": {"type": "string", "description": "Unique in the model. Reports, --set and --shot use it: meshes.mug.parts.handle.blend=0.02."},
+                "shape": {"type": "string", "description": "\"box\", \"sphere\", \"cylinder\" and \"cone\" fill `size`, centred, standing along z. \"torus\" lies flat in `size`. \"tube\" follows `points`. \"extrude\" pushes an `outline` up by `height`. \"lathe\" spins an `outline` around z. Or the name of another built model."},
+                "op": {"enum": ["add", "cut", "keep", "paint"], "default": "add", "description": "\"cut\" takes the shape away from everything before it, \"keep\" throws away all that is outside the shape, \"paint\" only changes the material of the surface inside it."},
+                "blend": {"type": "number", "unit": "m", "minimum": 0, "maximum": 1000, "default": 0, "description": "Melts it into what is there instead of meeting at an edge. In metres: how far the melting reaches."},
+                "material": {"type": "string", "description": "Left out, the object's material shows. A cut with a material gives it to the surface it leaves."},
+                "bone": {"type": "string", "description": "What it moves with, from the model's `bones`. On a hinge it becomes part of a separate stiff body, and blends with, cuts or paints only what is on the same hinge. On a bone that bends, or left out, it is part of the one skin; left out, it follows the bones that run through it."},
+                "size": {"$ref": "#/$defs/size3", "unit": "m", "default": 1, "description": "Along x, y and z. For a torus: [across, across, thickness]."},
+                "round": {"type": "number", "unit": "m", "minimum": 0, "maximum": 1000, "default": 0, "description": "Radius of the rounding on the edges of a box, cylinder, cone or extrude. The size stays the same."},
+                "top": {"type": "number", "minimum": 0, "maximum": 100, "default": 1, "description": "How wide the top is next to the bottom. For a box, cylinder, cone (where it is 0) or extrude."},
+                "twist": {"type": "number", "unit": "°", "minimum": -3600, "maximum": 3600, "default": 0, "description": "Degrees that the top is turned from the bottom, for a box or an extrude."},
+                "outline": {"$ref": "#/$defs/outline", "unit": "m", "description": "For an extrude: [x, y] points around the edge. For a lathe: [radius, height] points from bottom to top; it closes itself along the axis."},
+                "height": {"type": "number", "unit": "m", "exclusiveMinimum": 0, "maximum": 1000000, "default": 1, "description": "Of an extrude, centred."},
+                "points": {"$ref": "#/$defs/points", "unit": "m", "description": "Where a tube goes."},
+                "radius": {"$ref": "#/$defs/radii", "unit": "m", "default": 0.1, "description": "Of a tube: one for all of it, or a list with one per point."},
+                "curve": {"type": "boolean", "description": "Whether the line through `points` or `outline` is smooth. A tube is, unless this is false; an extrude or lathe has corners, unless this is true."},
+                "closed": {"type": "boolean", "default": false, "description": "Joins the end of a tube to its start. For a lathe, the outline becomes a ring that doesn't fill in to the axis."},
+                "shell": {"type": "number", "unit": "m", "minimum": 0, "maximum": 1000, "default": 0, "description": "Hollows it out, leaving walls this thick. Cut a hole to see inside."},
+                "bumps": {
+                  "type": "object", "additionalProperties": false, "required": ["height"], "description": "An uneven surface, such as rock or bark.",
+                  "properties": {
+                    "height": {"type": "number", "unit": "m", "minimum": 0, "maximum": 1000},
+                    "size": {"type": "number", "unit": "m", "exclusiveMinimum": 0, "maximum": 1000000, "default": 0.2, "description": "From one bump to the next."}
+                  }
+                },
+                "position": {"$ref": "#/$defs/vec3", "unit": "m", "default": [0, 0, 0]},
+                "rotation": {"$ref": "#/$defs/vec3", "unit": "°", "default": [0, 0, 0], "description": "About x, then y, then z."},
+                "scale": {"type": "number", "minimum": 0.0001, "maximum": 10000, "default": 1, "description": "One number, mostly for other models. Use `size` for shapes."},
+                "repeat": {
+                  "type": "object", "additionalProperties": false, "required": ["count", "spacing"], "description": "A grid of copies, centred on `position`.",
+                  "properties": {
+                    "count": {"$ref": "#/$defs/count"},
+                    "spacing": {"$ref": "#/$defs/vec3", "unit": "m"}
+                  }
+                },
+                "around": {
+                  "type": "object", "additionalProperties": false, "required": ["count"], "description": "Copies in a circle around an axis through `center`. The first is where `position` puts it, so move it away from the axis.",
+                  "properties": {
+                    "count": {"type": "integer", "minimum": 1, "maximum": 10000},
+                    "axis": {"enum": ["x", "y", "z"], "default": "z"},
+                    "center": {"$ref": "#/$defs/vec3", "unit": "m", "default": [0, 0, 0], "description": "A point on the axis, such as the `at` of a hinge."},
+                    "angle": {"type": "number", "unit": "°", "minimum": -360, "maximum": 360, "default": 360, "description": "From the first copy to the last. 360 spaces them evenly all around."}
+                  }
+                },
+                "mirror": {"enum": ["x", "y", "z", "xy", "xz", "yz", "xyz"], "description": "Adds a reflection on the other side of the model: \"x\" copies left to right, and \"xy\" makes four, such as the legs of a table."}
+              }
+            }
+          }
+        }
+      }
+    },
+    "objects": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["name", "shape"],
+        "properties": {
+          "name": {"type": "string", "description": "Unique. Reports and --set use it."},
+          "shape": {"type": "string", "description": "\"plane\", \"box\", \"sphere\", \"cylinder\", \"cone\", \"torus\", or a name from `meshes`. Built-in shapes are 1 m across, so `scale` is their size in metres."},
+          "material": {"type": "string", "description": "A name from `materials`. Required, except that a .glb or a `drawing` comes with its own, which this replaces. On a model made of `parts` it goes on the parts without one."},
+          "position": {"$ref": "#/$defs/vec3", "unit": "m", "default": [0, 0, 0], "description": "Where `anchor` goes."},
+          "anchor": {"enum": ["origin", "bottom"], "default": "origin", "description": "\"bottom\" puts the lowest point of the rotated, scaled object at `position`, centred. Use it to stand things on a surface."},
+          "grip": {"$ref": "#/$defs/vec3", "default": [0, 0, 0], "description": "The point of this object that goes to `position`, in its own directions and before its scale, such as the handle of a sword."},
+          "on": {"type": "string", "default": "", "description": "Goes along with another object, or with one of its bones: \"tray\", \"hero.right_hand\", \"hero.head\". `position` and `rotation` are then seen from there, as the model stands at rest: x to its left, y to its back, z up, starting where the bone ends (`kiln inspect SCENE MESH` gives that as `end`; for a hand or foot it is the wrist or ankle). It keeps its own size. Give it keys in `animate` to change hands, and \"\" for none."},
+          "on_from": {"type": "number", "unit": "s", "minimum": 0, "maximum": 86400, "description": "Picks it up at this time, in seconds. Until then it stands where `position` says, in the scene, and from then on it goes along from there. Let the hand `reach` it first."},
+          "on_until": {"type": "number", "unit": "s", "minimum": 0, "maximum": 86400, "description": "Lets go at this time, in seconds. From then on it stays where it was."},
+          "rotation": {"$ref": "#/$defs/vec3", "unit": "°", "default": [0, 0, 0], "description": "About x, then y, then z."},
+          "scale": {"$ref": "#/$defs/scale", "default": 1},
+          "shading": {"enum": ["auto", "flat", "smooth"], "default": "auto", "description": "\"auto\" is smooth for spheres and for meshes that come with normals."},
+          "edges": {"type": "number", "unit": "m", "minimum": 0, "maximum": 1000, "description": "How wide the edges of a \"box\" or \"cylinder\" catch the light, as if they were a little round. Only the light on them changes, not the shape. Left out, it goes by the size: a twenty-fifth of the thinnest side, and 2 cm at most. 0 is perfectly sharp, for boxes that should look like one piece."},
+          "lines": {"type": "boolean", "default": true, "description": "Whether it gets lines in a `look` that has them. Drawings get none unless this is true."},
+          "clip": {"type": "string", "default": "", "description": "A clip of the model to play, such as \"walk\". Without one it stands as it was made. It plays over time, so film it, or pick a moment with --time."},
+          "clip_start": {"type": "number", "unit": "s", "minimum": -86400, "maximum": 86400, "default": 0, "description": "When the clip starts, in seconds. Until then it waits in its first pose. Below 0 it is already under way at the start."},
+          "clip_speed": {"type": "number", "minimum": 0, "maximum": 100, "default": 1},
+          "clip_loop": {"type": "boolean", "default": true, "description": "false plays it once and stays in the last pose."},
+          "blend": {"type": "object", "default": {}, "description": "Other clips to mix over `clip`, and how much, from 0 to 1: {\"run\": 0.5}. To go from walking to running, animate objects.hero.blend.run from 0 to 1.",
+            "additionalProperties": {"type": "number", "minimum": 0, "maximum": 1}},
+          "morphs": {"type": "object", "default": {}, "description": "Other shapes it takes on, and how much of each: 0 is none and 1 all of it. {\"smile\": 0.7, \"blink\": 1}. They add up, go past 1 or below 0 for more or the opposite, and win over what the clip says. For models from a .glb (`kiln inspect` lists them) or with `morphs` of their own. To talk or blink, animate objects.hero.morphs.blink.",
+            "additionalProperties": {"type": "number", "minimum": -10, "maximum": 10}},
+          "bones": {"type": "object", "default": {}, "description": "Bones to move by hand, on top of the clip: {\"left_arm\": {\"rotation\": [0, 60, 0]}}. What hangs from a bone moves with it. For models from a .glb or made of parts.",
+            "additionalProperties": {
+              "type": "object", "additionalProperties": false,
+              "properties": {
+                "rotation": {"$ref": "#/$defs/vec3", "unit": "°", "default": [0, 0, 0], "description": "Degrees around the joint. On a model made of parts, about the x, y and z of the model. On a .glb, directions are the character's own as it stands at rest, whatever the file calls them, which is the same for one that faces -y: x bends it forward (arms and legs that hang down swing back), y tips it over to its left, z turns it to its left. [0, 90, 0] brings a left arm that is held out straight down, and [0, -90, 0] a right one."},
+                "position": {"$ref": "#/$defs/vec3", "unit": "m", "default": [0, 0, 0], "description": "How far to move it: to its left, back, and up."},
+                "scale": {"type": "number", "minimum": 0.0001, "maximum": 10000, "default": 1},
+                "reach": {"$ref": "#/$defs/target", "unit": "m", "description": "Puts the hand or foot there, and works out the elbow or knee and the shoulder or hip: a point in the scene, or the name of another object, which it then follows wherever that goes. Name the hand or foot, or the last bone of the arm or leg if there is none. Comes after the clip and `rotation`. A foot stays as level as it was. Out of reach, the limb stretches towards it and the report says how much is missing."},
+                "grip": {"$ref": "#/$defs/vec3", "default": [0, 0, 0], "description": "Which point of the object that `reach` names, in its own directions and before its scale: [0.5, 0, 0] is the side of a box or sphere."},
+                "reach_amount": {"type": "number", "minimum": 0, "maximum": 1, "default": 1, "description": "0 leaves the limb to the clip, 1 goes all the way. Animate it to start or stop reaching without a jump."},
+                "bend": {"$ref": "#/$defs/way", "description": "Where the elbow or knee points while it reaches. Left out, elbows go back and knees to the front."},
+                "joints": {"type": "integer", "minimum": 1, "maximum": 500, "description": "How many bones reach: 2 for an arm or a leg, which is the default. 3 or more also bend the back along with an arm, or curl a tail."}
+              }
+            }
+          },
+          "only": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "Shows only these pieces of a model from a .glb, in their place and with its pose: [\"Helmet\"]. `kiln inspect` lists them under `pieces`. With `without` in one object and this in another, a piece becomes a thing of its own."},
+          "without": {"type": "array", "items": {"type": "string"}, "description": "Leaves out these pieces of a model from a .glb: [\"Backpack\"]. The rest stays where it is."},
+          "repeat": {
+            "type": "object", "additionalProperties": false, "required": ["count", "spacing"],
+            "description": "A grid of copies, centred on `position`. Copies share memory.",
+            "properties": {
+              "count": {"$ref": "#/$defs/count", "description": "Copies along x, y and z."},
+              "spacing": {"$ref": "#/$defs/vec3", "unit": "m", "description": "Distance between copies along each axis."},
+              "vary": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.35, "description": "How much copies differ in how light and how warm their colour is, as real bricks and boards do. 0 makes all the same. Glass, lamps and drawn looks have none of it."}
+            }
+          },
+          "physics": {
+            "type": "object", "additionalProperties": false,
+            "description": "{} makes it a real thing that falls, bounces, rolls and gets knocked over. Everything else in the scene is solid too, stays where it is or follows its keys, clips and bones, and pushes this around: a floor, a swinging bat, a foot. Its keys, or the hand it is `on`, say where it starts; what it does from `from` on can't be keyed. With `repeat`, every copy is a thing of its own. `kiln check` tells what hits what, when, and where things come to rest.",
+            "properties": {
+              "type": {"enum": ["free", "fixed", "none"], "default": "free", "description": "\"fixed\" only gives `friction` and `bounce` to something that isn't free, such as ice. \"none\" lets everything through."},
+              "mass": {"type": "number", "unit": "kg", "minimum": 0.000001, "maximum": 1000000000, "description": "Left out, it weighs what wood of that size does."},
+              "bounce": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.2, "description": "How much of its speed is left after hitting something: 0.8 for a rubber ball, 0 for a sack. Of two things, the larger counts."},
+              "friction": {"type": "number", "minimum": 0, "maximum": 10, "default": 0.6, "description": "0.03 is ice, 1 is rubber."},
+              "velocity": {"$ref": "#/$defs/vec3", "unit": "m/s", "default": [0, 0, 0], "description": "How it is thrown, on top of how fast its keys or the hand moved it just before."},
+              "spin": {"$ref": "#/$defs/vec3", "unit": "°/s", "default": [0, 0, 0], "description": "How it is spun, about x, y and z of the scene."},
+              "from": {"type": "number", "unit": "s", "minimum": 0, "maximum": 86400, "description": "When it is let go. Until then it goes where its keys say and nothing can move it. Left out, that is `on_until`, or the start."},
+              "fit": {"enum": ["auto", "hull", "box", "ball"], "default": "auto", "description": "What it is for others to hit. \"auto\" follows the shape, hollows too, \"hull\" fills the hollows, and \"box\" and \"ball\" are only about as large."},
+              "joints": {"type": "array", "default": [], "description": "What holds it: a hook, a hinge, a rope. Things that are joined don't hit each other.",
+                "items": {
+                  "type": "object", "additionalProperties": false,
+                  "properties": {
+                    "to": {"type": "string", "description": "The other object, or nothing for a point in the scene. Its own name joins every copy of a `repeat` to the one before, which makes a chain; joints to anything else then hold only the first copy. To an object with `repeat`, it is the last copy."},
+                    "type": {"enum": ["ball", "hinge", "fixed", "rope", "spring"], "default": "ball", "description": "\"ball\" turns every way about one point, \"hinge\" about one axis, \"fixed\" not at all. \"rope\" only keeps it from going further away than `length`, and \"spring\" pulls it there. None of them can be seen."},
+                    "at": {"$ref": "#/$defs/vec3", "default": [0, 0, 0], "description": "The point on this object, in its own directions and before its scale: [0, 0, 0.5] is the middle of the top of a box."},
+                    "to_at": {"$ref": "#/$defs/vec3", "description": "The point on the other object, seen the same way, or in the scene if there is no `to`. Left out, it is where `at` is at the start, and for a rope or spring the middle of the other object."},
+                    "axis": {"$ref": "#/$defs/vec3", "default": [0, 0, 1], "description": "Which way a hinge points, in the scene, at the start."},
+                    "opens": {"$ref": "#/$defs/vec2", "unit": "°", "description": "How far a hinge turns, from and to: [0, 90]. Left out, all the way around."},
+                    "length": {"type": "number", "unit": "m", "minimum": 0, "maximum": 1000000, "description": "Of a rope or spring. Left out, it is the distance at the start."},
+                    "speed": {"type": "number", "minimum": 0.01, "maximum": 50, "default": 2, "description": "How many times a second a spring swings: 1 is soft, 10 is hard."},
+                    "damping": {"type": "number", "minimum": 0, "maximum": 10, "default": 0.1, "description": "How soon a spring comes to rest. 0 is never, 1 without swinging."},
+                    "stiffness": {"type": "number", "minimum": 0, "maximum": 100, "default": 0, "description": "Friction of a ball joint or a hinge: 0.02 slows a door down, 1 holds almost everything in place."}
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "lights": {
+      "type": "array", "default": [], "description": "Lights show up in reflections but not in the picture, and cast no shadows. For a lamp you can see, use an object with an emissive material.",
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["type"],
+        "properties": {
+          "name": {"type": "string", "description": "Only needed to refer to it in `animate` or --set. Otherwise use its number, from 0."},
+          "type": {"enum": ["sun", "area", "sphere"], "description": "\"sun\" is infinitely far away, \"area\" is a one-sided rectangle, \"sphere\" is a glowing ball."},
+          "color": {"$ref": "#/$defs/color", "default": [1, 1, 1]},
+          "power": {"type": "number", "unit": "W", "minimum": 0, "default": 100, "description": "Watts. For a sun, watts per square metre: 3 is a bright day."},
+          "position": {"$ref": "#/$defs/vec3", "unit": "m", "description": "Required for area and sphere."},
+          "look_at": {"$ref": "#/$defs/vec3", "unit": "m", "default": [0, 0, 0], "description": "Point an area light faces."},
+          "size": {"$ref": "#/$defs/size", "unit": "m", "default": [1, 1], "description": "Width and height of an area light."},
+          "beam": {"type": "number", "unit": "°", "minimum": 1, "maximum": 180, "default": 180, "description": "How wide the light of an area light spreads, from side to side: 30 is a spotlight, 100 a desk lamp. 180 shines everywhere in front of it. A narrow one is just as bright in the middle."},
+          "beam_edge": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.5, "description": "How soft the rim of the `beam` is: 0 is sharp, and with 1 it fades all the way from the middle."},
+          "radius": {"type": "number", "unit": "m", "minimum": 0.000001, "default": 0.1, "description": "Radius of a sphere light."},
+          "direction": {"$ref": "#/$defs/vec3", "default": [-0.4, 0.5, -1], "description": "Direction sunlight travels."},
+          "angle": {"type": "number", "unit": "°", "minimum": 0.01, "maximum": 90, "default": 0.53, "description": "Apparent size of the sun. Larger gives softer shadows."}
+        }
+      }
+    },
+    "sounds": {
+      "type": "array", "default": [], "description": "What films and the window sound like. Each has a `file`, or is one that Kiln can `make`, or is what falling things sound like as they `hits` others. Without any, all is silent. `kiln listen` tells what is heard when, what is too loud and what drowns.",
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["name"],
+        "properties": {
+          "name": {"type": "string", "description": "Unique among the sounds. Reports, `animate` and --set use it."},
+          "file": {"type": "string", "description": "A recording or music, relative to the scene file: .wav, .mp3, .m4a, .flac, .aif and others."},
+          "make": {"enum": ["hit", "click", "pop", "beep", "chime", "whoosh", "riser", "rumble", "wind", "rain"], "description": "One that needs no file. \"hit\" is one thing knocking on another, see `as` and `size`. \"riser\" builds up to something. \"rumble\", \"wind\" and \"rain\" go on to the end, unless `length` says otherwise."},
+          "hits": {"type": "string", "description": "The name of an object with `physics`, or \"all\": a sound for everything it hits, just then and there. What it is made of, how large it is and how fast it hits decide what that is like. For what moves by keys, use \"make\": \"hit\" and `at`."},
+          "at": {"$ref": "#/$defs/moments", "unit": "s", "default": 0, "description": "When it starts. A list plays it again each time, for steps or a clock: [0.5, 1, 1.5]."},
+          "from": {"type": "number", "unit": "s", "minimum": 0, "maximum": 86400, "default": 0, "description": "Where in the `file` to start."},
+          "length": {"type": "number", "unit": "s", "minimum": 0.001, "maximum": 86400, "description": "How long it plays. Left out, a `file` plays to its end."},
+          "loop": {"type": "boolean", "default": false, "description": "Plays the `file` again and again, for `length` or to the end of the film."},
+          "volume": {"type": "number", "unit": "dB", "minimum": -96, "maximum": 24, "default": 0, "description": "In decibels: -6 is half as strong, -20 is quiet, under other sounds, and -96 is off. It can have keys in `animate`, to make room for a voice."},
+          "fade_in": {"type": "number", "unit": "s", "minimum": 0, "maximum": 3600, "default": 0},
+          "fade_out": {"type": "number", "unit": "s", "minimum": 0, "maximum": 3600, "default": 0, "description": "Before it ends, or before the film does."},
+          "pitch": {"type": "number", "minimum": -48, "maximum": 48, "default": 0, "description": "Higher or lower, in semitones: 12 is an octave up. A `file` gets faster with it."},
+          "pan": {"type": "number", "minimum": -1, "maximum": 1, "default": 0, "description": "-1 is left and 1 right. It can have keys too."},
+          "on": {"type": "string", "description": "The object that it comes from: it is heard where that is in the picture, and fades as that gets further away than what the camera looks at."},
+          "as": {"enum": ["wood", "metal", "glass", "stone", "ceramic", "plastic", "rubber", "cloth", "earth"], "description": "What the thing is made of, for \"hit\" and `hits`. Left out, `hits` goes by the materials of the objects, and \"hit\" is wood."},
+          "size": {"type": "number", "unit": "m", "minimum": 0.001, "maximum": 100, "default": 0.15, "description": "How large the thing is, for \"hit\": larger sounds deeper."},
+          "seed": {"type": "integer", "minimum": 0, "maximum": 100000, "default": 0, "description": "Another number makes another one of the same kind."}
+        }
+      }
+    },
+    "animate": {
+      "type": "object", "default": {},
+      "description": "What changes over time, by path: {\"objects.ball.position\": {\"0s\": [0,0,2], \"0.5s\": [0,0,0]}}. Anything under objects, camera, lights, materials, environment and look can move, and render.exposure and the volume and pan of sounds. Values glide smoothly through their keys and rest at the first and last. To change how a value arrives at a key, write {\"value\": [0,0,0], \"ease\": \"in\"}: smooth, linear, in (speeds up, like falling), out (slows down), in-out, or hold (jumps). It can also be a curve as in CSS, [x1, y1, x2, y2]: [0.65, 0, 0.9, 0.55] is heavy to get going, [0.2, 0.8, 0.8, 0.2] hangs in the middle, and a y above 1 goes too far and comes back. Text such as a material name jumps. Bones too: objects.hero.bones.left_arm.rotation. And parts of models and shapes of drawings: meshes.mug.parts.handle.position, meshes.title.drawing.sun.fill; what kind of part it is, and its `op`, stay.",
+      "additionalProperties": {"type": "object", "additionalProperties": {}}
+    },
+    "voice": {"$ref": "#/$defs/voice", "description": "Someone who speaks, so that times can be words: {\"file\": \"voice.wav\", \"words\": \"words.json\"}, and then \"@motor\" is a time."}
+  },
+  "$defs": {
+    "voice": {
+      "type": "object", "additionalProperties": false, "required": ["words"],
+      "description": "What someone says, and when each word is said. Wherever a time goes, a word can stand then: \"@motor\" is when it is said, and the key of a track, the `at` of a sound or a title and the `length` of a shot all take that. When the voice changes, all of it moves along. \"@three hundred\" is several words, \"@motor#2\" the second time, \"@motor.end\" when it has been said, \"@motor-0.2\" a bit before, and \"@end\" when the voice is over. What lasts, such as a `length` or `duration`, lasts until the word. In a shot, words count from its start on, so the same one can be said before.",
+      "properties": {
+        "file": {"type": "string", "description": "The recording, relative to this file. It is heard without an entry in `sounds`, where it goes by the name \"voice\": \"sounds.voice.volume\" can have keys. Left out, only the times count."},
+        "words": {"type": "string", "description": "A .json file with the time of each word: a list such as [{\"word\": \"hello\", \"start\": 0.5, \"end\": 0.9}] in seconds, what Whisper writes with word timestamps, or a timeline in frames with `fps` and `segments`."},
+        "volume": {"type": "number", "unit": "dB", "minimum": -96, "maximum": 24, "default": 0, "description": "Of the recording, in decibels."},
+        "from": {"type": "number", "unit": "s", "minimum": 0, "maximum": 86400, "default": 0, "description": "Which moment of the recording this begins at. With it, the scene of a later shot of a film can also be opened by itself. In a film the shots say that, and the scene's own voice isn't heard."}
+      }
+    },
+    "captions": {"title": "true, or an object that says how they look", "anyOf": [{"type": "boolean"}, {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "words": {"type": "integer", "minimum": 1, "maximum": 20, "description": "How many are there at once. 3 on an upright picture, 5 on a wide one."},
+        "size": {"type": "number", "minimum": 0.005, "maximum": 1, "description": "Of the letters, as a share of the shorter side of the picture. 0.067 on an upright picture, 0.054 on a wide one."},
+        "color": {"$ref": "#/$defs/paint", "default": "#fff8ea"},
+        "highlight": {"$ref": "#/$defs/paint", "default": "#ffc93c", "description": "Of the word that is being said."},
+        "outline": {"$ref": "#/$defs/paint", "default": "#151515", "description": "Of the line around the letters and the shadow below them."},
+        "width": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.167, "description": "Of that line, in letter sizes. 0 is none, and no shadow either."},
+        "font": {"type": "string", "default": "bold", "description": "\"sans\", \"bold\", \"serif\", \"mono\", \"hand\", \"round\", \"poster\", \"pixel\", or a .ttf or .otf file."},
+        "up": {"type": "number", "minimum": 0, "maximum": 1, "description": "How far above the bottom of the picture they end, as a share of its height. 0.22 on an upright picture, to stay clear of the buttons of phones, and 0.09 on a wide one."},
+        "pop": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.1, "description": "How much smaller they are as they appear, before they grow to their size within a moment. 0 is none."}
+      }}]},
+    "film": {
+      "title": "a film", "type": "object", "additionalProperties": false, "required": ["shots"],
+      "description": "Not part of a scene, but a file of its own: a film that is cut from scenes. Its shots come one after another, so their order and lengths are all there is to it.",
+      "properties": {
+        "render": {"type": "object", "description": "As in a scene, for every shot. Width, height and fps that are left out come from the first one. It has no `duration`, as the shots say that."},
+        "shots": {"type": "array", "items": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "name": {"type": "string", "description": "Defaults to the name of the scene's file."},
+            "scene": {"description": "The file of a scene, by its way from this one, or all of a scene itself. Without it the picture is black, and needs a `length`."},
+            "from": {"type": "number", "unit": "s", "minimum": 0, "default": 0, "description": "The moment of the scene that the shot begins at."},
+            "length": {"type": "number", "unit": "s", "minimum": 0.001, "maximum": 86400, "description": "Defaults to what is left of the scene."},
+            "camera": {"type": "object", "description": "Another view of the scene, for this shot: {\"look_at\": \"ball\", \"fov\": 20} changes those two and stops what moves them. With `position` or `from` it is a camera of its own, and nothing of the scene's is left."},
+            "animate": {"type": "object", "description": "More keys, for this shot, such as those of its camera. Their times are those of the scene."},
+            "fade": {"type": "number", "unit": "s", "minimum": 0, "maximum": 60, "default": 0, "description": "How long it takes to appear over the shot before it, from its start on. That one goes on below meanwhile, past its own length, so nothing else moves. The first one fades in from black, and a last one without a scene fades the film out. The sound goes along."},
+            "silent": {"type": "boolean", "default": false, "description": "Leaves out the sounds of the scene."}
+          }
+        }},
+        "titles": {"type": "array", "description": "What lies over the picture, across the cuts: words, or scenes that one sees through. Later ones are on top.", "items": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "name": {"type": "string", "description": "Defaults to its words, or the name of the scene's file."},
+            "text": {"type": "string", "description": "The words, with \\n for a new line. Long lines wrap by themselves."},
+            "scene": {"description": "Instead of words, the file of a scene, or all of a scene itself, such as a logo that moves. Where nothing is in it one sees the film."},
+            "at": {"type": "number", "unit": "s", "minimum": 0, "default": 0, "description": "When it begins, on the film."},
+            "length": {"type": "number", "unit": "s", "minimum": 0.001, "maximum": 86400, "description": "How long it is there. Words stay 3 seconds if nothing is said, and a scene until it is over."},
+            "from": {"type": "number", "unit": "s", "minimum": 0, "default": 0, "description": "Of a scene: the moment that it begins at."},
+            "fade": {"type": "number", "unit": "s", "minimum": 0, "maximum": 60, "default": 0.5, "description": "How long it takes to come and to go. A scene comes and goes at once if nothing is said."},
+            "place": {"$ref": "#/$defs/place", "default": "middle", "description": "Where the words are. [across, up] is for their middle, or the side that `align` says: [0, 0] is the bottom left of the picture and [1, 1] its top right."},
+            "size": {"type": "number", "minimum": 0.005, "maximum": 1, "default": 0.09, "description": "Of the letters, as a share of the shorter side of the picture. Capitals are about 0.7 of it. Captions want 0.06, and the name of a film 0.12 or more."},
+            "color": {"$ref": "#/$defs/paint", "default": "#ffffff", "description": "Of the words."},
+            "font": {"type": "string", "default": "bold", "description": "\"sans\", \"bold\", \"serif\", \"mono\", \"hand\", \"round\", \"poster\", \"pixel\", or a .ttf or .otf file."},
+            "align": {"enum": ["left", "center", "right"], "description": "Goes by `place` if nothing is said."},
+            "shadow": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.5, "description": "How dark the soft shadow around the words is, so that one can read them on a bright picture."},
+            "way": {"enum": ["fade", "type", "rise", "drop", "slide", "pop", "spin", "draw"], "default": "fade", "description": "How the words arrive."},
+            "by": {"enum": ["letter", "word", "line", "all"], "description": "What arrives at once. All of it if they fade in, and each letter otherwise."},
+            "arrive": {"type": "number", "unit": "s", "minimum": 0.01, "maximum": 600, "default": 1, "description": "How long it takes until all words are there, if they don't come all at once."}
+          }
+        }},
+        "voice": {"$ref": "#/$defs/voice", "description": "Someone who speaks over the film, so that shots, titles and what moves in the scenes can go by the words. A last shot without a `length` lasts until the voice is over."},
+        "captions": {"$ref": "#/$defs/captions", "description": "What the voice says, a few words at a time, with the one being said in another colour: true, or how they look."},
+        "sounds": {"type": "array", "description": "As in a scene, but at times of the film: music that goes on across the cuts. No `on` and no `hits`, as those are about things in a scene."},
+        "animate": {"type": "object", "description": "Keys for the film's own sounds, such as \"sounds.music.volume\"."}
+      }
+    },
+    "place": {"title": "[across, up] from 0 to 1, or one of \"top left\", \"top\", \"top right\", \"left\", \"middle\", \"right\", \"bottom left\", \"bottom\", \"bottom right\"", "anyOf": [
+      {"enum": ["top left", "top", "top right", "left", "middle", "right", "bottom left", "bottom", "bottom right"]},
+      {"type": "array", "items": {"type": "number", "minimum": -1, "maximum": 2}, "minItems": 2, "maxItems": 2}]},
+    "moments": {"title": "a number of seconds, or a list of 1 to 1000 of them", "anyOf": [{"type": "number", "minimum": 0, "maximum": 86400}, {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 86400}, "minItems": 1, "maxItems": 1000}]},
+    "vec3": {"title": "[x, y, z]", "type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+    "size2": {"title": "a number above 0, or [width, height] both above 0", "anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1000000}, {"type": "array", "items": {"type": "number", "exclusiveMinimum": 0, "maximum": 1000000}, "minItems": 2, "maxItems": 2}]},
+    "scale2": {"title": "a number, or [across, up]", "anyOf": [{"type": "number", "minimum": -10000, "maximum": 10000}, {"type": "array", "items": {"type": "number", "minimum": -10000, "maximum": 10000}, "minItems": 2, "maxItems": 2}]},
+    "dash": {"title": "[on, off] in metres, both above 0", "type": "array", "items": {"type": "number", "exclusiveMinimum": 0, "maximum": 1000000}, "minItems": 2, "maxItems": 2},
+    "part": {"title": "[from, to], both from 0 to 1", "type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1}, "minItems": 2, "maxItems": 2},
+    "paint": {"title": "\"#rrggbb\", \"#rrggbbaa\" for one that is partly see-through, [r, g, b] or [r, g, b, a] from 0 to 1, \"none\", or colours that run into each other: {\"colors\": [\"#ff8800\", \"#cc0066\"], \"angle\": 90}", "anyOf": [
+      {"enum": ["none"]},
+      {"type": "string", "pattern": "^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$"},
+      {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1}, "minItems": 3, "maxItems": 4},
+      {"type": "object", "additionalProperties": false, "required": ["colors"], "properties": {
+        "colors": {"$ref": "#/$defs/colors"},
+        "at": {"$ref": "#/$defs/stops", "description": "Where each colour is, from 0 to 1. Evenly spread when left out."},
+        "angle": {"type": "number", "unit": "°", "default": 0, "description": "Which way they go: 0 to the right, 90 up."},
+        "round": {"type": "boolean", "default": false, "description": "From the middle out to all sides."},
+        "center": {"$ref": "#/$defs/vec2", "default": [0.5, 0.5], "description": "Of a round one, as a share of the shape: [0, 0] is its bottom left."},
+        "reach": {"type": "number", "exclusiveMinimum": 0, "maximum": 1000, "default": 1, "description": "Of a round one: 1 goes to the corners."}
+      }}]},
+    "colors": {"title": "a list of 2 to 32 colours", "type": "array", "minItems": 2, "maxItems": 32, "items": {"anyOf": [
+      {"type": "string", "pattern": "^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$"},
+      {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1}, "minItems": 3, "maxItems": 4}]}},
+    "stops": {"title": "a list of 2 to 32 numbers from 0 to 1", "type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1}, "minItems": 2, "maxItems": 32},
+    "vec2": {"title": "[x, y]", "type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+    "target": {"title": "[x, y, z], or an object's name", "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}]},
+    "way": {"title": "[x, y, z], or one of \"front\", \"back\", \"left\", \"right\", \"up\", \"down\" as the model sees them", "anyOf": [{"enum": ["front", "back", "left", "right", "up", "down"]}, {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}]},
+    "side": {"title": "[x, y, z], or one of \"front\", \"back\", \"left\", \"right\", \"top\", \"bottom\"", "anyOf": [{"enum": ["front", "back", "left", "right", "top", "bottom"]}, {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}]},
+    "size": {"title": "[width, height], both above 0", "type": "array", "items": {"type": "number", "exclusiveMinimum": 0}, "minItems": 2, "maxItems": 2},
+    "size3": {"title": "a number above 0, or [x, y, z] all above 0", "anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1000000}, {"type": "array", "items": {"type": "number", "exclusiveMinimum": 0, "maximum": 1000000}, "minItems": 3, "maxItems": 3}]},
+    "outline": {"title": "a list of 2 to 2000 points [x, y]", "type": "array", "items": {"type": "array", "items": {"type": "number", "minimum": -1000000, "maximum": 1000000}, "minItems": 2, "maxItems": 2}, "minItems": 2, "maxItems": 2000},
+    "points": {"title": "a list of 2 to 2000 points [x, y, z]", "type": "array", "items": {"type": "array", "items": {"type": "number", "minimum": -1000000, "maximum": 1000000}, "minItems": 3, "maxItems": 3}, "minItems": 2, "maxItems": 2000},
+    "radii": {"title": "a number above 0, or a list of them", "anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1000000}, {"type": "array", "items": {"type": "number", "exclusiveMinimum": 0, "maximum": 1000000}, "minItems": 2, "maxItems": 2000}]},
+    "count": {"title": "[x, y, z] of whole numbers from 1 to 100000", "type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 100000}, "minItems": 3, "maxItems": 3},
+    "span": {"title": "a number above 0, or a list of 2 or 3 of them", "anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1000000}, {"type": "array", "items": {"type": "number", "exclusiveMinimum": 0, "maximum": 1000000}, "minItems": 2, "maxItems": 3}]},
+    "shift": {"title": "a number from 0 to 1, or \"random\"", "anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["random"]}]},
+    "scale": {"title": "a number, or [x, y, z]", "anyOf": [{"type": "number"}, {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}]},
+    "exposure": {"title": "a number from -32 to 32, or \"auto\"", "anyOf": [{"type": "number", "minimum": -32, "maximum": 32}, {"enum": ["auto"]}]},
+    "names": {"title": "\"all\", or a list of object names", "anyOf": [{"enum": ["all"]}, {"type": "array", "items": {"type": "string"}, "minItems": 1}]},
+    "ink": {"title": "\"own\", \"#rrggbb\", or [r, g, b] from 0 to 1", "anyOf": [
+      {"enum": ["own"]},
+      {"type": "string", "pattern": "^#[0-9a-fA-F]{6}$"},
+      {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1}, "minItems": 3, "maxItems": 3}]},
+    "palette": {"title": "a number from 2 to 256, a list of \"#rrggbb\", or one of \"all\", \"pico-8\", \"sweetie-16\", \"game-boy\", \"nes\", \"grey\", \"black-and-white\"", "anyOf": [
+      {"type": "integer", "minimum": 2, "maximum": 256},
+      {"enum": ["all", "pico-8", "sweetie-16", "game-boy", "nes", "grey", "black-and-white"]},
+      {"type": "array", "items": {"type": "string", "pattern": "^#[0-9a-fA-F]{6}$"}, "minItems": 1, "maxItems": 256}]},
+    "color": {"title": "\"#rrggbb\", or [r, g, b] from 0 to 1 (use a strength or power field for brighter)", "anyOf": [
+      {"type": "string", "pattern": "^#[0-9a-fA-F]{6}$"},
+      {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1}, "minItems": 3, "maxItems": 3}]}
+  }
+}
+"##

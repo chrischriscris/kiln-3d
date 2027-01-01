@@ -1,0 +1,139 @@
+/// Morphs: other shapes that a model can take on in part, such as a smile or a blink.
+namespace kiln
+
+/// How a piece changes on the way to another shape. Only vertices that do are here.
+pub struct Target { who: Vec<u32> = [], by: Vec<math.Vec3> = [], lean: Vec<math.Vec3> = [] }
+
+pub struct Morph {
+    label: str
+    /// Evened out like the names of bones. In a file, meshes that change together have morphs of the same name.
+    name: str
+    /// The node that has it, in a file.
+    bone: u64 = 0
+    /// Its targets among those of the whole model. One that turns something goes through several, because each is a straight line.
+    first: u64 = 0
+    steps: u64 = 1
+    /// How much of it there is when nobody says.
+    rest: f32 = 0.0
+}
+
+/// Keeps what moves.
+pub fn target_of(by: [math.Vec3], lean: [math.Vec3]) -> Target {
+    let out = Target {}
+    for i in 0..by.len() {
+        if by[i].dot(by[i]) + lean[i].dot(lean[i]) < 1.0e-14 { continue }
+        out.who.push(i.to_u32())
+        out.by.push(by[i])
+        out.lean.push(lean[i])
+    }
+    move out
+}
+
+/// Which vertices are in the same place, by number, and how many places there are.
+pub fn welded(verts: [math.Vec3]) -> (Vec<u32>, u64) {
+    let flat: Map<u64, u32> = Map.new()
+    let deep: Map<u64, u32> = Map.new()
+    let out: Vec<u32> = Vec.with_capacity<u32>(verts.len())
+    for v in verts {
+        // Adding 0 makes one of the two zeros.
+        let key = (v.x + 0.0).to_bits().to_u64() | ((v.y + 0.0).to_bits().to_u64() << 32)
+        let row = if flat.lookup(key) is .Some(r) { r } else {
+            let r = flat.len().to_u32()
+            flat.insert(key, r)
+            r
+        }
+        let at = (row.to_u64() << 32) | (v.z + 0.0).to_bits().to_u64()
+        out.push(if deep.lookup(at) is .Some(i) { i } else {
+            let i = deep.len().to_u32()
+            deep.insert(at, i)
+            i
+        })
+    }
+    (move out, deep.len())
+}
+
+/// The way each place faces, going by the triangles around it.
+pub fn even_normals(places: [u32], count: u64, verts: [math.Vec3], tris: [Corners]) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = Vec.filled(count, math.Vec3.ZERO)
+    for t in tris {
+        let a = verts[t.a.to_u64()]
+        let n = verts[t.b.to_u64()].sub(a).cross(verts[t.c.to_u64()].sub(a))
+        for i in [t.a, t.b, t.c] {
+            let k = places[i.to_u64()].to_u64()
+            out[k] = out[k].add(n)
+        }
+    }
+    [n.normalize_or_zero() for n in out]
+}
+
+/// All morphs that someone means with a name: as in the file, or with any spelling of the plain name.
+pub fn Model.morph(m: Model, name: str) -> Vec<u64> {
+    let out: Vec<u64> = [i for i in 0..m.morphs.len() if m.morphs[i].name == name]
+    if out.len() == 0 { out = [i for i in 0..m.morphs.len() if m.morphs[i].label == name] }
+    if out.len() == 0 {
+        let asked = std.text.join(words_of(name), "")
+        out = [i for i in 0..m.morphs.len() if m.morphs[i].name.replace("_", "") == asked]
+    }
+    move out
+}
+
+/// The names of all morphs, each once.
+pub fn Model.morph_names(m: Model) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in m.morphs { if position_of(out, k.name) is .None { out.push(k.name.clone()) } }
+    move out
+}
+
+/// How much there is of every morph: what the clip says, what is blended over it, and what was asked for by hand.
+pub fn Model.face(m: Model, o: Object, time: f64) -> Vec<f32> {
+    let out: Vec<f32> = [k.rest for k in m.morphs]
+    if out.len() == 0 { return move out }
+    if m.clip(o.clip) is .Some(k) { m.clips[k].onto_face(mut out, clip_time(o, m.clips[k].seconds, time), 1.0) }
+    for b in o.blend { if b.1 > 0.0 && m.clip(b.0) is .Some(k) { m.clips[k].onto_face(mut out, clip_time(o, m.clips[k].seconds, time), std.f32.min(b.1, 1.0)) } }
+    for h in o.morphs { for i in m.morph(h.0) { out[i] = h.1 } }
+    move out
+}
+
+/// Morphs that a clip says nothing about stay as they are.
+pub fn Clip.onto_face(k: Clip, mut face: Vec<f32>, t: f32, much: f32) {
+    for c in k.channels { if c.what == .Face { face[c.bone] += (c.at(t).x - face[c.bone]) * much } }
+}
+
+/// How much there is of every target, given how much of every morph.
+pub fn Model.slots(m: Model, face: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..face.len() {
+        let n = m.morphs[i].steps
+        let first = out.len()
+        for _ in 0..n { out.push(0.0) }
+        // Between which two targets it is. Past the ends it goes on straight.
+        let x = face[i] * n.to_f32()
+        let k = std.num.min(std.f32.max(std.f32.floor(x), 0.0).to_u64(), n - 1)
+        out[first + k] = x - k.to_f32()
+        if k > 0 { out[first + k - 1] = 1.0 - out[first + k] }
+    }
+    move out
+}
+
+/// The targets of a model that nobody touched.
+pub fn Model.rest_slots(m: Model) -> Vec<f32> {
+    let face: Vec<f32> = [k.rest for k in m.morphs]
+    m.slots(face)
+}
+
+/// The vertices of a piece with some of each target, and `normals` likewise. `first` is where its targets start in `slots`.
+pub fn Piece.morphed(p: Piece, slots: [f32], first: u64, normals: [math.Vec3], mut verts: Vec<math.Vec3>, mut turned: Vec<math.Vec3>) {
+    verts.clear()
+    turned.clear()
+    verts.append_copy(p.mesh.verts)
+    for n in normals { turned.push(n) }
+    for k in 0..p.targets.len() {
+        let w = slots[first + k]
+        if w == 0.0 { continue }
+        for i in 0..p.targets[k].who.len() {
+            let at = p.targets[k].who[i].to_u64()
+            verts[at] = verts[at].add(p.targets[k].by[i].scale(w))
+            if turned.len() > 0 { turned[at] = turned[at].add(p.targets[k].lean[i].scale(w)) }
+        }
+    }
+}

@@ -1,0 +1,38 @@
+{
+  "render": {"width": 1280, "height": 800, "samples": 64, "fps": 30, "duration": 8},
+  "environment": {"sky": {"sun_height": 38, "sun_turn": 35}},
+  "materials": {
+    "ground": {"color": "#c9c4b8", "roughness": 0.9},
+    "wood": {"like": "oak"},
+    "steel": {"color": "#c4c9d0", "metallic": 1, "roughness": 0.3},
+    "clay": {"color": "#b4553a", "roughness": 0.85},
+    "blue": {"color": "#2d6cdf", "roughness": 0.25},
+    "yellow": {"color": "#f4b52e", "roughness": 0.35},
+    "white": {"color": "#ece8de", "roughness": 0.5}
+  },
+  "meshes": {
+    "bowl": {"parts": [
+      {"name": "outside", "shape": "sphere", "size": 1.1},
+      {"name": "inside", "shape": "sphere", "op": "cut", "size": 1.0},
+      {"name": "above", "shape": "box", "op": "cut", "size": [2, 2, 1], "position": [0, 0, 0.45]},
+      {"name": "foot", "shape": "cylinder", "size": [0.5, 0.5, 0.08], "position": [0, 0, -0.55]}
+    ]}
+  },
+  "objects": [
+    {"name": "ground", "shape": "plane", "material": "ground", "scale": 40},
+    {"name": "ramp", "shape": "box", "material": "wood", "scale": [2.6, 0.5, 0.08], "rotation": [0, 24, 0], "position": [-3.3, 0, 0.62]},
+    {"name": "marble", "shape": "sphere", "material": "blue", "scale": 0.4, "position": [-4.1, 0, 1.4], "physics": {"mass": 25}},
+    {"name": "dominoes", "shape": "box", "material": "white", "scale": [0.09, 0.4, 0.7], "position": [-0.2, 0, 0.35], "repeat": {"count": [10, 1, 1], "spacing": [0.36, 0, 0]}, "physics": {"mass": 6, "friction": 0.4}},
+    {"name": "post", "shape": "cylinder", "material": "wood", "anchor": "bottom", "scale": [0.3, 0.3, 0.45], "position": [1.98, 0, 0]},
+    {"name": "ball", "shape": "sphere", "material": "yellow", "scale": 0.3, "position": [1.98, 0, 0.6], "physics": {"bounce": 0.6, "friction": 0.9}},
+    {"name": "bowl", "shape": "bowl", "material": "blue", "anchor": "bottom", "scale": 0.8, "position": [2.58, 0, 0]},
+    {"name": "bricks", "shape": "box", "material": "clay", "scale": [0.4, 0.2, 0.2], "position": [0.6, 2.4, 0.9], "repeat": {"count": [6, 1, 5], "spacing": [0.402, 0, 0.4]}, "physics": {}},
+    {"name": "bricks between", "shape": "box", "material": "clay", "scale": [0.4, 0.2, 0.2], "position": [0.6, 2.4, 1.1], "repeat": {"count": [5, 1, 5], "spacing": [0.402, 0, 0.4]}, "physics": {}},
+    {"name": "mast", "shape": "box", "material": "steel", "anchor": "bottom", "scale": [0.2, 0.2, 3.5], "position": [2.6, 2.9, 0]},
+    {"name": "arm", "shape": "box", "material": "steel", "scale": [2.3, 0.16, 0.16], "position": [1.55, 2.9, 3.4]},
+    {"name": "chain", "shape": "cylinder", "material": "steel", "scale": [0.06, 0.06, 0.24], "rotation": [90, 0, 0], "position": [0.6, 3.98, 3.3], "repeat": {"count": [1, 9, 1], "spacing": [0, 0.24, 0]},
+     "physics": {"mass": 2, "from": 3, "joints": [{"to": "chain", "at": [0, 0, 0.5]}, {"to": "arm", "at": [0, 0, 0.5]}]}},
+    {"name": "wrecker", "shape": "sphere", "material": "steel", "scale": 0.6, "position": [0.6, 5.3, 3.3], "physics": {"mass": 120, "from": 3, "joints": [{"to": "chain", "at": [0, -0.4, 0]}]}}
+  ],
+  "camera": {"position": [1.6, -7.2, 2.9], "look_at": [-0.35, 1.0, 1.05], "fov": 38}
+}

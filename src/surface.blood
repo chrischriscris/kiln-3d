@@ -1,0 +1,1013 @@
+/// Turns a model into triangles: dual contouring on an octree. Every cell that the surface passes
+/// through gets one corner, put where the planes it sees meet, which keeps edges sharp. Cells whose
+/// surface is flat enough are merged, so flat things cost a few triangles and round ones more.
+namespace kiln
+
+/// References in the tree: solid all through, empty all through, a corner, or a branch.
+const EMPTY: u32 = 0xffff_ffff
+const FULL: u32 = 0xffff_fffe
+const POINT: u32 = 0x8000_0000
+
+/// Cells along a side of the smallest block that is filled in at once.
+const BRICK: u64 = 8
+/// Cells along a side of what one thread takes on.
+const BLOCK: u64 = 32
+
+/// Sums over planes, from which the point nearest to all of them follows.
+@derive(Copy)
+priv struct Planes {
+    xx: f64 = 0.0, xy: f64 = 0.0, xz: f64 = 0.0, yy: f64 = 0.0, yz: f64 = 0.0, zz: f64 = 0.0
+    bx: f64 = 0.0, by: f64 = 0.0, bz: f64 = 0.0, bb: f64 = 0.0
+    px: f64 = 0.0, py: f64 = 0.0, pz: f64 = 0.0, n: f64 = 0.0
+}
+
+/// A corner of the mesh. `mask` has a bit for each corner of its cell that is inside.
+@derive(Copy)
+priv struct Knot { at: math.Vec3, mask: u32, size: u32, list: u32, material: u32, planes: Planes }
+
+@derive(Copy)
+priv struct Point { at: math.Vec3, mask: u32, size: u32, list: u32 }
+
+@derive(Copy)
+priv struct Lattice { origin: math.Vec3, cell: f32, size: u64 }
+
+priv struct Task { x: u64, y: u64, z: u64, live: Vec<u32> }
+
+priv struct Block {
+    root: u32 = 0xffff_ffff
+    branches: Vec<[u32; 8]> = []
+    points: Vec<Point> = []
+    lists: Vec<u32> = []
+    runs: Vec<(u64, u64)> = []
+}
+
+/// What one thread builds.
+priv struct Growing {
+    simple: Vec<bool> = []
+    branches: Vec<[u32; 8]> = []
+    knots: Vec<Knot> = []
+    lists: Vec<u32> = []
+    runs: Vec<(u64, u64)> = []
+    // A brick has 81 rows of nine points. The side can be known before the distance is measured.
+    known: [u32; 81] = [0; 81]
+    inside: [u32; 81] = [0; 81]
+    values: Vec<f32> = Vec.filled(729, FAR)
+    cross: Vec<u32> = Vec.filled(2187, NOTHING)
+    hits: Vec<(math.Vec3, math.Vec3)> = []
+}
+
+@inline(always)
+priv fn Lattice.at(g: Lattice, x: u64, y: u64, z: u64) -> math.Vec3 { v3(g.origin.x + x.to_f32() * g.cell, g.origin.y + y.to_f32() * g.cell, g.origin.z + z.to_f32() * g.cell) }
+
+priv fn Planes.add(mut q: Planes, p: math.Vec3, n: math.Vec3) {
+    let x = n.x.to_f64()
+    let y = n.y.to_f64()
+    let z = n.z.to_f64()
+    let b = x * p.x.to_f64() + y * p.y.to_f64() + z * p.z.to_f64()
+    q.xx += x * x
+    q.xy += x * y
+    q.xz += x * z
+    q.yy += y * y
+    q.yz += y * z
+    q.zz += z * z
+    q.bx += x * b
+    q.by += y * b
+    q.bz += z * b
+    q.bb += b * b
+    q.px += p.x.to_f64()
+    q.py += p.y.to_f64()
+    q.pz += p.z.to_f64()
+    q.n += 1.0
+}
+
+priv fn Planes.join(a: Planes, b: Planes) -> Planes {
+    Planes {
+        xx: a.xx + b.xx, xy: a.xy + b.xy, xz: a.xz + b.xz, yy: a.yy + b.yy, yz: a.yz + b.yz, zz: a.zz + b.zz
+        bx: a.bx + b.bx, by: a.by + b.by, bz: a.bz + b.bz, bb: a.bb + b.bb, px: a.px + b.px, py: a.py + b.py, pz: a.pz + b.pz, n: a.n + b.n
+    }
+}
+
+/// The point that fits the planes best, and how far off it is on average. Directions that the planes
+/// say almost nothing about stay at the middle of the points.
+priv fn Planes.solve(q: Planes, cutoff: f64) -> (math.Vec3, f64) {
+    let mx = q.px / q.n
+    let my = q.py / q.n
+    let mz = q.pz / q.n
+    let a: [f64; 9] = [q.xx, q.xy, q.xz, q.xy, q.yy, q.yz, q.xz, q.yz, q.zz]
+    let v: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    for _ in 0u64..6 {
+        if a[1].abs() + a[2].abs() + a[5].abs() < 1.0e-12 * q.n { break }
+        for k in 0u64..3 {
+            let i: u64 = if k == 2 { 1 } else { 0 }
+            let j: u64 = if k == 0 { 1 } else { 2 }
+            let f = a[i * 3 + j]
+            if f == 0.0 { continue }
+            let w = (a[j * 3 + j] - a[i * 3 + i]) / (2.0 * f)
+            let t = (if w >= 0.0 { 1.0 } else { -1.0 }) / (w.abs() + std.f64.sqrt(w * w + 1.0))
+            let c = 1.0 / std.f64.sqrt(t * t + 1.0)
+            let s = t * c
+            for r in 0u64..3 {
+                let x = a[r * 3 + i]
+                let y = a[r * 3 + j]
+                a[r * 3 + i] = c * x - s * y
+                a[r * 3 + j] = s * x + c * y
+            }
+            for r in 0u64..3 {
+                let x = a[i * 3 + r]
+                let y = a[j * 3 + r]
+                a[i * 3 + r] = c * x - s * y
+                a[j * 3 + r] = s * x + c * y
+            }
+            for r in 0u64..3 {
+                let x = v[r * 3 + i]
+                let y = v[r * 3 + j]
+                v[r * 3 + i] = c * x - s * y
+                v[r * 3 + j] = s * x + c * y
+            }
+        }
+    }
+    // What is left to explain from the middle.
+    let rx = q.bx - (q.xx * mx + q.xy * my + q.xz * mz)
+    let ry = q.by - (q.xy * mx + q.yy * my + q.yz * mz)
+    let rz = q.bz - (q.xz * mx + q.yz * my + q.zz * mz)
+    let top = std.f64.max(a[0], std.f64.max(a[4], a[8]))
+    let x = mx
+    let y = my
+    let z = mz
+    for k in 0u64..3 {
+        let e = a[k * 4]
+        if e < cutoff * top || e <= 0.0 { continue }
+        let s = (v[k] * rx + v[3 + k] * ry + v[6 + k] * rz) / e
+        x += v[k] * s
+        y += v[3 + k] * s
+        z += v[6 + k] * s
+    }
+    let e = q.xx * x * x + q.yy * y * y + q.zz * z * z + 2.0 * (q.xy * x * y + q.xz * x * z + q.yz * y * z) - 2.0 * (q.bx * x + q.by * y + q.bz * z) + q.bb
+    (v3(x.to_f32(), y.to_f32(), z.to_f32()), std.f64.sqrt(std.f64.max(e, 0.0) / q.n))
+}
+
+// Corner i of a cell is at x = bit 2, y = bit 1, z = bit 0. Edges 0-3 run along x, 4-7 along y, 8-11 along z.
+const ENDS: [[u64; 2]; 12] = [[0, 4], [1, 5], [2, 6], [3, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 1], [2, 3], [4, 5], [6, 7]]
+
+/// Whether the corners inside are all connected along edges, and so are those outside: one sheet passes through.
+priv fn one_sheet(mask: u32) -> bool {
+    for side in [mask, mask ^ 255] {
+        if side == 0 { return false }
+        let seen = side ^ (side & (side - 1))
+        for _ in 0u64..7 {
+            for e in ENDS {
+                let a: u32 = 1 << e[0].to_u32()
+                let b: u32 = 1 << e[1].to_u32()
+                if seen & a != 0 && side & b != 0 { seen |= b }
+                if seen & b != 0 && side & a != 0 { seen |= a }
+            }
+        }
+        if seen != side { return false }
+    }
+    true
+}
+
+/// Joins eight cells into one when the surface in them is flat enough and simple enough. `wide` is
+/// what matters around the whole of it, when that is more than what its parts know about.
+priv fn Growing.merge(mut w: Growing, g: Solid, kids: [u32; 8], low: math.Vec3, side: f32, size: u64, wide: [u32], tol: f32) -> u32 {
+    let points: u64 = 0
+    let full: u64 = 0
+    let empty: u64 = 0
+    for k in kids { if k == EMPTY { empty += 1 } else if k == FULL { full += 1 } else if k & POINT != 0 { points += 1 } }
+    if empty == 8 { return EMPTY }
+    if full == 8 { return FULL }
+    if points > 0 && points + full + empty == 8 && !g.crowded(low, side) {
+        // The 27 corners of the eight cells.
+        let sign: [bool; 27] = [false; 27]
+        let good = true
+        let q = Planes {}
+        let material: u32 = 0
+        let list: u32 = 0
+        let first = true
+        for i in 0u64..8 {
+            let k = kids[i]
+            let mask: u32 = 0
+            if k == FULL { mask = 255 } else if k != EMPTY {
+                let n = w.knots[(k & ~POINT).to_u64()]
+                mask = n.mask
+                if !w.simple[mask.to_u64()] || (!first && n.material != material) { good = false }
+                material = n.material
+                list = n.list
+                first = false
+                q = q.join(n.planes)
+            }
+            for c in 0u64..8 { sign[((i >> 2) + (c >> 2)) * 9 + ((i >> 1 & 1) + (c >> 1 & 1)) * 3 + (i & 1) + (c & 1)] = mask >> c.to_u32() & 1 == 1 }
+        }
+        let mask: u32 = 0
+        for c in 0u64..8 { if sign[(c >> 2) * 18 + (c >> 1 & 1) * 6 + (c & 1) * 2] { mask |= 1 << c.to_u32() } }
+        if good && w.simple[mask.to_u64()] && calm(sign) {
+            let (at, off) = q.solve(0.002)
+            let slack = side * 0.001
+            let within = at.x >= low.x - slack && at.y >= low.y - slack && at.z >= low.z - slack && at.x <= low.x + side + slack && at.y <= low.y + side + slack && at.z <= low.z + side + slack
+            if within && off <= tol.to_f64() {
+                let (from_, n) = w.runs[list.to_u64()]
+                let d = if wide.len() > 0 { g.value(at, wide) } else { g.value(at, w.lists[from_..from_ + n]) }
+                if d.abs() <= tol {
+                    if wide.len() > 0 {
+                        list = w.runs.len().to_u32()
+                        w.runs.push((w.lists.len(), wide.len()))
+                        for i in wide { w.lists.push(i) }
+                    }
+                    // They were the last ones added.
+                    w.knots.truncate(w.knots.len() - points)
+                    w.knots.push(Knot { at, mask, size: size.to_u32(), list, material, planes: q })
+                    return POINT | (w.knots.len() - 1).to_u32()
+                }
+            }
+        }
+    }
+    w.branches.push(kids)
+    (w.branches.len() - 1).to_u32()
+}
+
+/// Whether nothing small hides between the outer corners: the middle of every edge, face and the cell agrees with one of its corners.
+priv fn calm(sign: [bool; 27]) -> bool {
+    for x in 0u64..3 { for y in 0u64..3 { for z in 0u64..3 {
+        if x != 1 && y != 1 && z != 1 { continue }
+        let s = sign[x * 9 + y * 3 + z]
+        let same = false
+        for c in 0u64..8 {
+            let a = if x == 1 { (c >> 2) * 2 } else { x }
+            let b = if y == 1 { (c >> 1 & 1) * 2 } else { y }
+            let d = if z == 1 { (c & 1) * 2 } else { z }
+            if sign[a * 9 + b * 3 + d] == s { same = true }
+        }
+        if !same { return false }
+    } } }
+    true
+}
+
+/// Where the surface crosses between two points on either side of it.
+priv fn Solid.crossing(g: Solid, a: math.Vec3, b: math.Vec3, da: f32, db: f32, live: [u32]) -> math.Vec3 {
+    // A distance that is a little off can put both on the same side. Then it is close to the nearer one.
+    if (da < 0.0) == (db < 0.0) { return if da.abs() < db.abs() { a } else { b } }
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    let fl = da
+    let fh = db
+    let t: f32 = 0.5
+    for i in 0u64..12 {
+        // Aim with a straight line, and halve now and then in case it is anything but.
+        t = if i % 3 == 2 { (lo + hi) * 0.5 } else { std.f32.clamp(lo + (hi - lo) * fl / (fl - fh), lo + (hi - lo) * 0.01, hi - (hi - lo) * 0.01) }
+        let d = g.value(a.add(b.sub(a).scale(t)), live)
+        if d.abs() < (da - db).abs() * 1.0e-4 { break }
+        if (d < 0.0) == (fl < 0.0) {
+            lo = t
+            fl = d
+        } else {
+            hi = t
+            fh = d
+        }
+    }
+    a.add(b.sub(a).scale(t))
+}
+
+const SIDE: u64 = 9
+
+/// Nine bits along z, from the bottom up.
+const BRICK_ROW: u32 = 511
+
+/// Takes down the distance at a point, and marks whole stretches whose side it settles.
+@inline(always)
+priv fn Growing.look(mut w: Growing, d: f32, i: u64, j: u64, k: u64, cell: f32) {
+    let row = i * 9 + j
+    let bit: u32 = 1 << k.to_u32()
+    w.values[row * 9 + k] = d
+    w.known[row] |= bit
+    if d < 0.0 { w.inside[row] |= bit }
+    let r = d.abs() * 0.999 / cell
+    if r <= 1.0 { return }
+    let n = std.num.min(r.to_u64(), SIDE - 1)
+    for a in i - std.num.min(i, n)..std.num.min(i + n + 1, SIDE) { for b in j - std.num.min(j, n)..std.num.min(j + n + 1, SIDE) {
+        let at = a * 9 + b
+        if w.known[at] == BRICK_ROW { continue }
+        let da = a.to_f32() - i.to_f32()
+        let db = b.to_f32() - j.to_f32()
+        let left = r * r - da * da - db * db
+        if !(left > 0.0) { continue }
+        // Include a step along z only when its square is strictly below what is left.
+        let h = std.f32.sqrt(least(left, 64.0)).to_u32()
+        if (h * h).to_f32() >= left { h -= 1 }
+        let span = (((1u32 << (2 * h + 1)) - 1) << k.to_u32() >> h) & BRICK_ROW & ~w.known[at]
+        w.known[at] |= span
+        if d < 0.0 { w.inside[at] |= span }
+    } }
+}
+
+/// Fills in eight cells a side.
+priv fn Growing.brick(mut w: Growing, g: Solid, l: Lattice, x: u64, y: u64, z: u64, wide: Vec<u32>, tol: f32) -> u32 {
+    let h = BRICK / 2
+    // Fewer leaves matter to the brick itself than to what looks at it from next door.
+    let (live, _) = g.near(l.at(x + h, y + h, z + h), l.cell * (BRICK + 1).to_f32() * HALF_DIAGONAL, wide)
+    std.slice.fill(mut w.values, FAR)
+    w.known = [0; 81]
+    w.inside = [0; 81]
+    // Nothing changes faster than the distance itself, so everything nearer to a point than the surface is on the same side.
+    // From far apart to close by, that leaves few points to look at.
+    for step in [4u64, 2, 1] {
+        let i: u64 = 0
+        while i < SIDE {
+            let j: u64 = 0
+            while j < SIDE {
+                let row = i * 9 + j
+                let todo: u32 = if step == 4 { 0x111 } else if step == 2 { 0x155 } else { BRICK_ROW }
+                while todo & ~w.known[row] != 0 {
+                    let k = (todo & ~w.known[row]).trailing_zeros().to_u64()
+                    w.look(g.value(l.at(x + i, y + j, z + k), live), i, j, k, l.cell)
+                }
+                j += step
+            }
+            i += step
+        }
+    }
+    let any: u32 = 0
+    let all = BRICK_ROW
+    for row in w.inside {
+        any |= row
+        all &= row
+    }
+    if any == 0 { return EMPTY }
+    if all == BRICK_ROW { return FULL }
+    let list = w.runs.len().to_u32()
+    w.runs.push((w.lists.len(), wide.len()))
+    w.lists.append_copy(wide)
+    // Differences between neighbouring rows give all the crossings on a row at once.
+    std.slice.fill(mut w.cross, NOTHING)
+    w.hits.clear()
+    let e = l.cell * 0.01
+    for i in 0..SIDE { for j in 0..SIDE {
+        let row = i * 9 + j
+        let side = w.inside[row]
+        let crosses: [u32; 3] = [if i < 8 { side ^ w.inside[row + 9] } else { 0 }, if j < 8 { side ^ w.inside[row + 1] } else { 0 }, (side ^ (side >> 1)) & 255]
+        for axis in 0u64..3 {
+            let bits = crosses[axis]
+            while bits != 0 {
+                let k = bits.trailing_zeros().to_u64()
+                bits &= bits - 1
+                let a = row * 9 + k
+                let b = a + (if axis == 0 { 81u64 } else if axis == 1 { 9 } else { 1 })
+                let pa = l.at(x + i, y + j, z + k)
+                let pb = l.at(x + i + (if axis == 0 { 1u64 } else { 0 }), y + j + (if axis == 1 { 1u64 } else { 0 }), z + k + (if axis == 2 { 1u64 } else { 0 }))
+                for q in [(a, pa), (b, pb)] { if w.values[q.0] == FAR { w.values[q.0] = g.value(q.1, live) } }
+                let p = g.crossing(pa, pb, w.values[a], w.values[b], live)
+                w.cross[a * 3 + axis] = w.hits.len().to_u32()
+                w.hits.push((p, g.normal(p, live, e)))
+            }
+        }
+    } }
+    w.octant(g, l, x, y, z, 0, 0, 0, BRICK, list, tol)
+}
+
+/// Builds the cells of a brick from the smallest up. `i`, `j` and `k` count from the brick's corner.
+priv fn Growing.octant(mut w: Growing, g: Solid, l: Lattice, x: u64, y: u64, z: u64, i: u64, j: u64, k: u64, size: u64, list: u32, tol: f32) -> u32 {
+    if size == 2 {
+        // Nine rows tell whether all eight cells can be skipped.
+        let here = 7u32 << k.to_u32()
+        let any: u32 = 0
+        let all = here
+        for a in i..i + 3 { for b in j..j + 3 {
+            let row = w.inside[a * 9 + b]
+            any |= row
+            all &= row
+        } }
+        if any & here == 0 { return EMPTY }
+        if all == here { return FULL }
+    }
+    if size > 1 {
+        let h = size / 2
+        let kids: [u32; 8] = [0; 8]
+        for c in 0u64..8 { kids[c] = w.octant(g, l, x, y, z, i + (c >> 2) * h, j + (c >> 1 & 1) * h, k + (c & 1) * h, h, list, tol) }
+        return w.merge(g, kids, l.at(x + i, y + j, z + k), l.cell * size.to_f32(), size, [], tol)
+    }
+    let row = i * 9 + j
+    let z0 = k.to_u32()
+    let mask = ((w.inside[row] >> z0) & 3) | (((w.inside[row + 1] >> z0) & 3) << 2) | (((w.inside[row + 9] >> z0) & 3) << 4) | (((w.inside[row + 10] >> z0) & 3) << 6)
+    if mask == 0 { return EMPTY }
+    if mask == 255 { return FULL }
+    let q = Planes {}
+    for e in 0u64..12 {
+        let c = ENDS[e][0]
+        let hit = w.cross[((i + (c >> 2)) * 81 + (j + (c >> 1 & 1)) * 9 + k + (c & 1)) * 3 + e / 4]
+        if hit == NOTHING { continue }
+        let (p, n) = w.hits[hit.to_u64()]
+        q.add(p, n)
+    }
+    let low = l.at(x + i, y + j, z + k)
+    let (from_, n) = w.runs[list.to_u64()]
+    let at = math.Vec3.ZERO
+    let best = FAR
+    let h = l.cell * 0.5
+    // Planes that hardly differ can meet far from the surface. Trusting them less is then closer.
+    for cutoff in [0.01f64, 0.1, 0.5, 2.0] {
+        let (p, _) = q.solve(cutoff)
+        // Half a cell of leeway lets corners reach an edge that only just passes them by.
+        p = v3(std.f32.clamp(p.x, low.x - h, low.x + l.cell + h), std.f32.clamp(p.y, low.y - h, low.y + l.cell + h), std.f32.clamp(p.z, low.z - h, low.z + l.cell + h))
+        let d = g.value(p, w.lists[from_..from_ + n]).abs()
+        if d < best * 0.5 {
+            best = d
+            at = p
+        }
+        if best <= tol { break }
+    }
+    let material: u32 = 0
+    if g.materials > 1 {
+        material = g.spot(at, w.lists[from_..from_ + n]).material
+    }
+    w.knots.push(Knot { at, mask, size: 1, list, material, planes: q })
+    POINT | (w.knots.len() - 1).to_u32()
+}
+
+/// Half the diagonal of a cube of one.
+const HALF_DIAGONAL: f32 = 0.8661
+
+/// Builds a cube of cells, skipping what the surface can't reach.
+priv fn Growing.cube(mut w: Growing, g: Solid, l: Lattice, x: u64, y: u64, z: u64, size: u64, live: [u32], tol: f32) -> u32 {
+    let h = size / 2
+    let reach = l.cell * size.to_f32() * HALF_DIAGONAL
+    // Lists reach a little further than the cube, because corners get looked at from next door.
+    let (near, d) = g.near(l.at(x + h, y + h, z + h), reach * 2.5, live)
+    if d.abs() > reach { return if d < 0.0 { FULL } else { EMPTY } }
+    if size == BRICK { return w.brick(g, l, x, y, z, near, tol) }
+    let kids: [u32; 8] = [0; 8]
+    for c in 0u64..8 { kids[c] = w.cube(g, l, x + (c >> 2) * h, y + (c >> 1 & 1) * h, z + (c & 1) * h, h, near, tol) }
+    w.merge(g, kids, l.at(x, y, z), l.cell * size.to_f32(), size, near, tol)
+}
+
+/// The top of the tree, down to blocks, which become tasks. References to blocks are their number.
+priv fn split(g: Solid, l: Lattice, x: u64, y: u64, z: u64, size: u64, live: [u32], mut tasks: Vec<Task>, mut top: Vec<[u32; 8]>) -> u32 {
+    let h = size / 2
+    let reach = l.cell * size.to_f32() * HALF_DIAGONAL
+    let (near, d) = g.near(l.at(x + h, y + h, z + h), reach * 2.5, live)
+    if d.abs() > reach { return if d < 0.0 { FULL } else { EMPTY } }
+    if size == BLOCK {
+        tasks.push(Task { x, y, z, live: move near })
+        return POINT | (tasks.len() - 1).to_u32()
+    }
+    let kids: [u32; 8] = [0; 8]
+    for c in 0u64..8 { kids[c] = split(g, l, x + (c >> 2) * h, y + (c >> 1 & 1) * h, z + (c & 1) * h, h, near, mut tasks, mut top) }
+    top.push(kids)
+    (top.len() - 1).to_u32()
+}
+
+// How neighbours in the tree meet, after Ju and others, "Dual Contouring of Hermite Data".
+const CELL_FACES: [[u64; 3]; 12] = [[0, 4, 0], [1, 5, 0], [2, 6, 0], [3, 7, 0], [0, 2, 1], [4, 6, 1], [1, 3, 1], [5, 7, 1], [0, 1, 2], [2, 3, 2], [4, 5, 2], [6, 7, 2]]
+const CELL_EDGES: [[u64; 5]; 6] = [[0, 1, 2, 3, 0], [4, 5, 6, 7, 0], [0, 4, 1, 5, 1], [2, 6, 3, 7, 1], [0, 2, 4, 6, 2], [1, 3, 5, 7, 2]]
+const FACE_FACES: [[u64; 3]; 12] = [[4, 0, 0], [5, 1, 0], [6, 2, 0], [7, 3, 0], [2, 0, 1], [6, 4, 1], [3, 1, 1], [7, 5, 1], [1, 0, 2], [3, 2, 2], [5, 4, 2], [7, 6, 2]]
+const FACE_EDGES: [[u64; 6]; 12] = [
+    [1, 4, 0, 5, 1, 1], [1, 6, 2, 7, 3, 1], [0, 4, 6, 0, 2, 2], [0, 5, 7, 1, 3, 2], [0, 2, 3, 0, 1, 0], [0, 6, 7, 4, 5, 0], [1, 2, 0, 6, 4, 2], [1, 3, 1, 7, 5, 2],
+    [1, 1, 0, 3, 2, 0], [1, 5, 4, 7, 6, 0], [0, 1, 5, 0, 4, 1], [0, 3, 7, 2, 6, 1],
+]
+const EDGE_EDGES: [[u64; 4]; 6] = [[3, 2, 1, 0], [7, 6, 5, 4], [5, 1, 4, 0], [7, 3, 6, 2], [6, 4, 2, 0], [7, 5, 3, 1]]
+const SHARED: [[u64; 4]; 3] = [[3, 2, 1, 0], [7, 5, 6, 4], [11, 10, 9, 8]]
+
+priv struct Net { branches: Vec<[u32; 8]>, points: Vec<Point>, tris: Vec<Corners> = [], quads: Vec<[u32; 4]> = [] }
+
+@inline(always)
+priv fn is_branch(r: u32) -> bool { r & POINT == 0 }
+/// The part of `r` on that side: a branch's child, or all of anything else.
+@inline(always)
+priv fn Net.kid(n: Net, r: u32, c: u64) -> u32 { if is_branch(r) { n.branches[r.to_u64()][c] } else { r } }
+
+priv fn Net.cell(mut n: Net, r: u32) {
+    if !is_branch(r) { return }
+    let k = n.branches[r.to_u64()]
+    for c in k { n.cell(c) }
+    for f in CELL_FACES { n.face(k[f[0]], k[f[1]], f[2]) }
+    for e in CELL_EDGES { n.edge([k[e[0]], k[e[1]], k[e[2]], k[e[3]]], e[4]) }
+}
+
+priv fn Net.face(mut n: Net, a: u32, b: u32, dir: u64) {
+    if a >= FULL || b >= FULL || (!is_branch(a) && !is_branch(b)) { return }
+    for i in dir * 4..dir * 4 + 4 {
+        let f = FACE_FACES[i]
+        n.face(n.kid(a, f[0]), n.kid(b, f[1]), f[2])
+    }
+    for i in dir * 4..dir * 4 + 4 {
+        let e = FACE_EDGES[i]
+        let order: [u32; 4] = if e[0] == 0 { [a, a, b, b] } else { [a, b, a, b] }
+        n.edge([n.kid(order[0], e[1]), n.kid(order[1], e[2]), n.kid(order[2], e[3]), n.kid(order[3], e[4])], e[5])
+    }
+}
+
+priv fn Net.edge(mut n: Net, r: [u32; 4], dir: u64) {
+    for x in r { if x >= FULL { return } }
+    if !is_branch(r[0]) && !is_branch(r[1]) && !is_branch(r[2]) && !is_branch(r[3]) {
+        // The smallest cell knows whether the surface crosses the edge they share.
+        let least_size: u32 = 0xffff_ffff
+        let crosses = false
+        let flip = false
+        for i in 0u64..4 {
+            let p = n.points[(r[i] & ~POINT).to_u64()]
+            if p.size < least_size {
+                least_size = p.size
+                let e = ENDS[SHARED[dir][i]]
+                let a = p.mask >> e[0].to_u32() & 1
+                let b = p.mask >> e[1].to_u32() & 1
+                crosses = a != b
+                flip = a == 1
+            }
+        }
+        if !crosses { return }
+        let a = r[0] & ~POINT
+        let b = r[1] & ~POINT
+        let c = r[2] & ~POINT
+        let d = r[3] & ~POINT
+        // Around the edge: a, b, d, c.
+        n.quads.push(if flip { [a, c, d, b] } else { [a, b, d, c] })
+        return
+    }
+    for i in dir * 2..dir * 2 + 2 {
+        let e = EDGE_EDGES[i]
+        n.edge([n.kid(r[0], e[0]), n.kid(r[1], e[1]), n.kid(r[2], e[2]), n.kid(r[3], e[3])], dir)
+    }
+}
+
+/// How a finished corner of a triangle looks.
+@derive(Copy)
+priv struct Finish { normal: math.Vec3, own: bool, material: u32, part: u32, paint: u32 }
+
+/// What to say about a model made from parts.
+pub struct Built {
+    /// Cubic metres.
+    volume: f64
+    /// The parts in each piece that hangs together.
+    pieces: Vec<Vec<str>>
+    /// The same without what is on hinges, which has every reason to be apart.
+    loose: Vec<Vec<str>>
+    notes: Vec<str>
+    cell: f32
+    /// Each part, and how much of the surface it made.
+    parts: Vec<(str, f64)>
+    /// How much of the surface goes with each bone.
+    follows: Vec<f64>
+    /// What it was built from, and whether in a hurry.
+    now: str = ""
+    rough: bool = false
+}
+
+/// What comes up while building, over all the bodies of a model.
+priv struct Tally { area: f64 = 0.0, volume: f64 = 0.0, touched: Vec<f64>, follows: Vec<f64>, pieces: Vec<Vec<str>> = [], loose: Vec<Vec<str>> = [], notes: Vec<str> = [], cell: f32 = 1.0e18 }
+
+const MOST_CELLS: u64 = 1024
+
+/// How small things in it get if nobody chooses.
+pub fn Solid.usual_detail(g: Solid) -> f32 {
+    if g.detail > 0.0 { return g.detail }
+    let s = g.bounds().size()
+    let room = most(s.x, most(s.y, s.z))
+    std.f32.min(room / 100.0, std.f32.max(g.thin / 2.5, room / 256.0))
+}
+
+/// Builds every body of a model, and ties each to its bones.
+pub fn Solid.build(g: Solid, name: str) -> Model needs { std.tasks.Tasks } { g.build_with(name, []) }
+
+/// The same with its morphs.
+pub fn Solid.build_with(g: Solid, name: str, wishes: [Wish]) -> Model needs { std.tasks.Tasks } {
+    let m = rig_of(g.sticks, name)
+    m.morphs = morphs_of(wishes)
+    let stirs: Vec<bool> = Vec.filled(wishes.len(), false)
+    m.path = name.clone()
+    let all = Tally { touched: Vec.filled(g.parts.len(), 0.0), follows: Vec.filled(m.bones.len(), 0.0) }
+    let bodies: Vec<u32> = []
+    for i in g.first..g.leaves.len() {
+        let b = g.body_of(g.leaves[i])
+        let known = false
+        for k in bodies { if k == b { known = true } }
+        if !known { bodies.push(b) }
+    }
+    let bones: Vec<u64> = [i for i in 0..g.sticks.len() if g.sticks[i].bends]
+    let gone: Vec<str> = []
+    let jobs: Vec<Bit> = []
+    for b in bodies {
+        let whole = g.on(b)
+        let turned: Vec<Vec<Solid>> = [[p.solid.on(b) for p in w.phases] for w in wishes]
+        let bits: Vec<Vec<bool>> = if wishes.len() > 0 { whole.split_up(turned, wishes) } else { [[true for _ in whole.leaves]] }
+        // All of them as fine as if they were one.
+        let long = most(whole.bounds().size().x, most(whole.bounds().size().y, whole.bounds().size().z))
+        for bit in bits {
+            let own = whole.some(bit.clone(), b)
+            if bits.len() > 1 && own.detail == 0.0 { own.detail = std.f32.min(long / 100.0, std.f32.max(own.thin / 2.5, long / 256.0)) }
+            let there: Vec<Vec<Solid>> = [[t.some(bit.clone(), b) for t in w] for w in turned]
+            for q in 0..wishes.len() { for i in own.first..own.leaves.len() {
+                let l = own.leaves[i]
+                if l.op == .Paint || !holds(wishes[q].phases[0].parts, l.part) { continue }
+                let room = l.bounds
+                for t in there[q] { room = room.join(t.leaves[i].bounds) }
+                let s = l.bounds.size()
+                own.busy.push((room, most(s.x, most(s.y, s.z)) / 24.0))
+            } }
+            jobs.push(Bit { body: b, own: move own, there: move there })
+        }
+    }
+    let hang = m.bones.len() - 1
+    let shaped = std.tasks.par_map_dynamic(jobs, 1) { j => j.own.shaped(j.body, hang, j.there, wishes) }
+    shaped.reverse()
+    for b in bodies {
+        let first = m.pieces.len()
+        let before = all.area
+        // They come out in the order they went in.
+        for j in jobs { if j.body == b {
+            let from_ = m.pieces.len()
+            let one = shaped.pop() catch { std.NotFound => break }
+            all.take(one.tally, b)
+            for q in 0..wishes.len() { if one.stirs[q] { stirs[q] = true } }
+            for p in one.parts { m.parts.push(Part { piece: from_ + p.piece, bone: p.bone, skin: .None }) }
+            let Shaped { pieces, .. } = move one
+            m.pieces.append_move(move pieces)
+        } }
+        if m.pieces.len() == first && b != NOTHING { gone.push("nothing is left of what is on ${quote(g.sticks[b.to_u64()].name)} after its cuts") }
+        if b != NOTHING {
+            all.follows[b.to_u64()] += all.area - before
+            // What hangs from a hinge is measured from it.
+            let at = g.sticks[b.to_u64()].at
+            for k in first..m.pieces.len() { for i in 0..m.pieces[k].mesh.verts.len() { m.pieces[k].mesh.verts[i] = m.pieces[k].mesh.verts[i].sub(at) } }
+        } else if bones.len() == 0 { all.follows[m.bones.len() - 1] += all.area - before } else {
+            let whole = g.on(b)
+            let grips = whole.grips(bones)
+            for k in first..m.pieces.len() {
+                let held = std.tasks.par_map(m.pieces[k].mesh.verts) { v => whole.weigh(grips, bones, v) }
+                for t in m.pieces[k].mesh.tris {
+                    let a = m.pieces[k].mesh.verts[t.a.to_u64()]
+                    let size = m.pieces[k].mesh.verts[t.b.to_u64()].sub(a).cross(m.pieces[k].mesh.verts[t.c.to_u64()].sub(a)).length().to_f64() / 6.0
+                    for c in [t.a, t.b, t.c] { for q in 0u64..4 { all.follows[bones[held[c.to_u64()].0[q].to_u64()]] += size * held[c.to_u64()].1[q].to_f64() } }
+                }
+                for h in held {
+                    m.pieces[k].joints.push(h.0)
+                    m.pieces[k].weights.push(h.1)
+                }
+                m.parts[k].skin = .Some(0)
+            }
+        }
+    }
+    m.hold(g)
+
+    let notes: Vec<str> = []
+    if m.pieces.len() == 0 { notes.push("nothing is left of it after its cuts") } else {
+        notes = move gone
+        for i in 0..g.parts.len() {
+            if all.touched[i] > all.area * 1.0e-6 { continue }
+            let l = g.leaf_of(i.to_u32())
+            notes.push("part ${quote(g.parts[i])} changes nothing: ${match l { .Cut => "there is nothing where it cuts", .Paint => "it doesn't reach the surface", .Keep => "everything is already inside it", .Add => "it is hidden inside other parts, or cut away" }}")
+        }
+        for i in 0..g.sticks.len() {
+            let parent = false
+            for k in g.sticks { if k.parent == i.to_u32() { parent = true } }
+            if parent || all.follows[i] > all.area * 1.0e-6 { continue }
+            notes.push("bone ${quote(g.sticks[i].name)} moves nothing: ${if g.sticks[i].bends { "no part is near it, or others are nearer; put it inside one, or give a part this \"bone\"" } else { "it is a hinge, so give some parts this \"bone\"" }}")
+        }
+    }
+    for q in 0..wishes.len() { if !stirs[q] && m.pieces.len() > 0 { notes.push("morph ${quote(wishes[q].name)} moves nothing: its parts are the same in it, or can't be seen") } }
+    for n in all.notes { notes.push(n.clone()) }
+    let whole = std.f64.max(all.area, 1.0e-30)
+    m.built = .Some(Built {
+        volume: all.volume, pieces: all.pieces.clone(), loose: all.loose.clone(), notes: move notes, cell: all.cell, follows: [f / whole for f in all.follows]
+        parts: [(g.parts[i].clone(), all.touched[i] / whole) for i in 0..g.parts.len()]
+    })
+    m.settle()
+    move m
+}
+
+/// The same out of what an earlier `build_with` found.
+pub fn Solid.build_again(g: Solid, name: str, wishes: [Wish], move kept: Kept) -> Model {
+    let m = rig_of(g.sticks, name)
+    let Kept { pieces, parts, built } = move kept
+    m.morphs = morphs_of(wishes)
+    m.path = name.clone()
+    m.pieces = move pieces
+    m.parts = move parts
+    m.built = .Some(move built)
+    m.hold(g)
+    m.settle()
+    move m
+}
+
+/// Ties the bones that bend to what is around them.
+priv fn Model.hold(mut m: Model, g: Solid) {
+    let bones: Vec<u64> = [i for i in 0..g.sticks.len() if g.sticks[i].bends]
+    if bones.len() > 0 { m.skins.push(Skin { joints: [b.to_u32() for b in bones], inverse: [math.Transform.from_translation(g.sticks[b].at.neg()) for b in bones] }) }
+}
+
+priv fn holds(list: [u32], x: u32) -> bool {
+    for i in list { if i == x { return true } }
+    false
+}
+
+/// A bit of a model to build by itself, and what it is like in every phase of every morph.
+priv struct Bit { body: u32, own: Solid, there: Vec<Vec<Solid>> }
+
+/// What came of it.
+priv struct Shaped { pieces: Vec<Piece> = [], parts: Vec<Part> = [], tally: Tally, stirs: Vec<bool> }
+
+priv fn Tally.take(mut a: Tally, b: Tally, body: u32) {
+    a.area += b.area
+    a.volume += b.volume
+    for i in 0..a.touched.len() { a.touched[i] += b.touched[i] }
+    for k in b.pieces { a.pieces.push(k.clone()) }
+    if body == NOTHING && a.loose.len() == 0 { a.loose = b.pieces.clone() }
+    for n in b.notes { a.notes.push(n.clone()) }
+    a.cell = least(a.cell, b.cell)
+}
+
+priv fn Solid.shaped(g: Solid, body: u32, hang: u64, there: [Vec<Solid>], wishes: [Wish]) -> Shaped needs { std.tasks.Tasks } {
+    let out = Shaped { tally: Tally { touched: Vec.filled(g.parts.len(), 0.0), follows: [] }, stirs: Vec.filled(wishes.len(), false) }
+    g.shape(if body == NOTHING { hang } else { body.to_u64() }, mut out)
+    if wishes.len() == 0 { return move out }
+    let sheet = g.hide(out.pieces, out.tally.cell)
+    let jobs: Vec<(u64, u64)> = []
+    for q in 0..wishes.len() { for h in 0..there[q].len() { jobs.push((q, h)) } }
+    let done = std.tasks.par_map_dynamic(jobs, 1) { j => g.sway(there[j.0][j.1], wishes[j.0].phases[j.1].parts, sheet, out.pieces, out.tally.cell) }
+    for i in 0..jobs.len() { for k in 0..done[i].len() {
+        if done[i][k].who.len() > 0 { out.stirs[jobs[i].0] = true }
+        out.pieces[k].targets.push(done[i][k].clone())
+    } }
+    move out
+}
+
+/// Turns one body into triangles.
+priv fn Solid.shape(g: Solid, hang: u64, mut out: Shaped) needs { std.tasks.Tasks } {
+    let b = g.bounds()
+    let s = b.size()
+    let long = most(s.x, most(s.y, s.z))
+    // Off the round numbers people use, so that flat sides don't fall exactly between cells.
+    let room = long * 1.0371
+    let cells: u64 = 64
+    let want = if g.detail > 0.0 { g.detail * 0.5 } else { std.f32.min(room / 200.0, std.f32.max(g.thin / 5.0, room / 512.0)) }
+    while cells < MOST_CELLS && room / cells.to_f32() > want { cells *= 2 }
+    let cell = room / cells.to_f32()
+    let l = Lattice { origin: b.center().sub(v3(room * 0.50137, room * 0.49871, room * 0.50093)), cell, size: cells }
+    let tol = cell * 0.05
+    let all: Vec<u32> = [i.to_u32() for i in g.first..g.leaves.len()]
+    let tasks: Vec<Task> = []
+    let n = Net { branches: [], points: [] }
+    let root = split(g, l, 0, 0, 0, cells, all, mut tasks, mut n.branches)
+
+    let simple: Vec<bool> = [one_sheet(m.to_u32()) for m in 0u64..256]
+    let blocks = std.tasks.par_map_dynamic(tasks, 1) { t =>
+        let w = Growing { simple: simple.clone() }
+        let r = w.cube(g, l, t.x, t.y, t.z, BLOCK, t.live, tol)
+        Block { root: r, points: [Point { at: k.at, mask: k.mask, size: k.size, list: k.list } for k in w.knots], branches: move w.branches, lists: move w.lists, runs: move w.runs }
+    }
+
+    // Put the blocks in one tree.
+    let lists: Vec<u32> = []
+    let runs: Vec<(u64, u64)> = []
+    let roots: Vec<u32> = []
+    let tops = n.branches.len()
+    for k in blocks {
+        let dp = n.points.len().to_u32()
+        let db = n.branches.len().to_u32()
+        let dl = lists.len()
+        let dr = runs.len().to_u32()
+        for c in k.branches { n.branches.push([moved_ref(c[0], db, dp), moved_ref(c[1], db, dp), moved_ref(c[2], db, dp), moved_ref(c[3], db, dp), moved_ref(c[4], db, dp), moved_ref(c[5], db, dp), moved_ref(c[6], db, dp), moved_ref(c[7], db, dp)]) }
+        for p in k.points { n.points.push(Point { at: p.at, mask: p.mask, size: p.size, list: p.list + dr }) }
+        for r in k.runs { runs.push((r.0 + dl, r.1)) }
+        lists.append_copy(k.lists)
+        roots.push(moved_ref(k.root, db, dp))
+    }
+    for i in 0..tops { for c in 0u64..8 {
+        let r = n.branches[i][c]
+        if r < FULL && r & POINT != 0 { n.branches[i][c] = roots[(r & ~POINT).to_u64()] }
+    } }
+    n.cell(if root < FULL && root & POINT != 0 { roots[(root & ~POINT).to_u64()] } else { root })
+    finish(g, hang, mut out, n, lists, runs, cell, cells)
+}
+
+priv fn moved_ref(r: u32, branches: u32, points: u32) -> u32 { if r >= FULL { r } else if r & POINT != 0 { r + points } else { r + branches } }
+
+/// Where the leaves that matter around a point are listed.
+priv fn list_of(runs: [(u64, u64)], p: Point) -> (u64, u64) {
+    let (a, n) = runs[p.list.to_u64()]
+    (a, a + n)
+}
+/// The same for anywhere between a few points. The largest cell knows the most.
+priv fn list_between(runs: [(u64, u64)], points: [Point], ids: [u32]) -> (u64, u64) {
+    let best = points[ids[0].to_u64()]
+    for i in ids { if points[i.to_u64()].size > best.size { best = points[i.to_u64()] } }
+    list_of(runs, best)
+}
+
+/// A triangle on its way into a piece: corners, normals and material.
+@derive(Copy)
+priv struct Shard {
+    p: [math.Vec3; 3], n: [math.Vec3; 3]
+    /// Where to share corners in the piece, or `NOTHING` for a corner of its own.
+    id: [u32; 3]
+    /// The mesh's own corners, or `NOTHING` where it was cut.
+    v: [u32; 3]
+    material: u32
+}
+
+priv fn finish(g: Solid, hang: u64, mut all: Shaped, net: Net, lists: [u32], runs: [(u64, u64)], cell: f32, net_size: u64) needs { std.tasks.Tasks } {
+    let points = net.points
+    // Cut each four-sided face along the diagonal that lies closer to the surface.
+    let halves = std.tasks.par_map(net.quads) { q =>
+        let (from_, to) = list_between(runs, points, q)
+        let p: [math.Vec3; 4] = [points[q[0].to_u64()].at, points[q[1].to_u64()].at, points[q[2].to_u64()].at, points[q[3].to_u64()].at]
+        g.value(p[0].add(p[2]).scale(0.5), lists[from_..to]).abs() > g.value(p[1].add(p[3]).scale(0.5), lists[from_..to]).abs()
+    }
+    let tris: Vec<Corners> = []
+    for i in 0..net.quads.len() {
+        let q = net.quads[i]
+        let pair: [Corners; 2] = if halves[i] { [Corners { a: q[0], b: q[1], c: q[3] }, Corners { a: q[1], b: q[2], c: q[3] }] } else { [Corners { a: q[0], b: q[1], c: q[2] }, Corners { a: q[0], b: q[2], c: q[3] }] }
+        for t in pair { if t.a != t.b && t.b != t.c && t.c != t.a { tris.push(t) } }
+    }
+    let e = cell * 0.01
+    let normals = std.tasks.par_map(points) { p =>
+        let (from_, to) = list_of(runs, p)
+        let (live, _) = g.near(p.at, e * 2.0, lists[from_..to])
+        g.normal(p.at, live, e)
+    }
+    let looks = std.tasks.par_map(tris) { t =>
+        let ids: [u32; 3] = [t.a, t.b, t.c]
+        let p: [math.Vec3; 3] = [points[t.a.to_u64()].at, points[t.b.to_u64()].at, points[t.c.to_u64()].at]
+        let mid = p[0].add(p[1]).add(p[2]).scale(1.0 / 3.0)
+        let reach = most(p[0].sub(mid).length(), most(p[1].sub(mid).length(), p[2].sub(mid).length()))
+        let (from_, to) = list_between(runs, points, ids)
+        let (live, _) = g.near(mid, reach + e * 2.0, lists[from_..to])
+        let out: [Finish; 3] = [Finish { normal: math.Vec3.ZERO, own: false, material: NOTHING, part: 0, paint: NOTHING }; 3]
+        for k in 0u64..3 {
+            // A corner on an edge belongs to several sides. A step into the triangle tells which one this is.
+            let near = p[k].add(mid.sub(p[k]).scale(0.1))
+            let m = g.normal(near, live, e)
+            let v = normals[ids[k].to_u64()]
+            let own = m.dot(v) < 0.998
+            // Away from edges, all triangles around a corner have to agree on its material.
+            let s = g.spot(if own { near } else { p[k] }, live)
+            out[k] = Finish { normal: if own { m } else { v }, own, material: s.material, part: s.part, paint: s.paint }
+        }
+        out
+    }
+
+    let shards: Vec<Shard> = Vec.with_capacity<Shard>(tris.len())
+    let cuts: Map<u64, math.Vec3> = Map.new()
+    for i in 0..tris.len() {
+        let t = tris[i]
+        let f = looks[i]
+        let s = Shard { p: [points[t.a.to_u64()].at, points[t.b.to_u64()].at, points[t.c.to_u64()].at], n: [f[0].normal, f[1].normal, f[2].normal], id: [if f[0].own { NOTHING } else { t.a }, if f[1].own { NOTHING } else { t.b }, if f[2].own { NOTHING } else { t.c }], v: [t.a, t.b, t.c], material: f[0].material }
+        let face = s.p[1].sub(s.p[0]).cross(s.p[2].sub(s.p[0]))
+        let size = face.length().to_f64() / 6.0
+        all.tally.area += size * 3.0
+        all.tally.volume += s.p[0].dot(face).to_f64() / 6.0
+        for k in f {
+            if k.part.to_u64() < all.tally.touched.len() { all.tally.touched[k.part.to_u64()] += size }
+            if k.paint != NOTHING && k.paint.to_u64() < all.tally.touched.len() { all.tally.touched[k.paint.to_u64()] += size }
+        }
+        if f[0].material == f[1].material && f[1].material == f[2].material { shards.push(s) } else {
+            let (from_, to) = list_between(runs, points, [t.a, t.b, t.c])
+            cut_shard(g, s, [f[0].material, f[1].material, f[2].material], lists[from_..to], mut shards, mut cuts)
+        }
+    }
+
+    if cuts.len() > 0 { match_cuts(mut shards, cuts) }
+
+    // One piece per material, with corners shared where they look the same.
+    let owners: Vec<u32> = []
+    let seen: Vec<Map<u32, u32>> = []
+    for s in shards {
+        let k: u64 = 0
+        while k < owners.len() && owners[k] != s.material { k += 1 }
+        if k == owners.len() {
+            owners.push(s.material)
+            seen.push(Map.new())
+            all.pieces.push(Piece { mesh: Mesh {}, material: s.material.to_u64() })
+            all.parts.push(Part { piece: k, bone: hang, skin: .None })
+        }
+        let at: [u32; 3] = [0; 3]
+        for c in 0u64..3 {
+            let known: Option<u32> = if s.id[c] == NOTHING { .None } else { seen[k].lookup(s.id[c]) }
+            at[c] = if known is .Some(v) { v } else {
+                let v = all.pieces[k].mesh.verts.len().to_u32()
+                all.pieces[k].mesh.verts.push(s.p[c])
+                all.pieces[k].mesh.normals.push(s.n[c])
+                if s.id[c] != NOTHING { seen[k].insert(s.id[c], v) }
+                v
+            }
+        }
+        all.pieces[k].mesh.tris.push(Corners { a: at[0], b: at[1], c: at[2] })
+    }
+
+    if g.thin < cell * 1.5 {
+        let inner = false
+        for i in g.first..g.leaves.len() { if g.leaves[i].part == g.thin_part && g.leaves[i].body is .Group { .. } { inner = true } }
+        let t = precise(g.thin.to_f64())
+        // The finest there is, in cells along the longest side.
+        let finest = cell * net_size.to_f32() / MOST_CELLS.to_f32()
+        all.tally.notes.push("${if inner { "something in part" } else { "part" }} ${quote(g.parts[g.thin_part.to_u64()])} is $t m thin, too thin for this detail, so it may have holes or be missing: ${if g.thin >= finest * 1.5 { "set \"detail\": $t" } else { "next to the whole model it is too small to build, so make it an object of its own" }}")
+    }
+    all.tally.pieces = apart(g, tris, looks, points)
+    all.tally.cell = cell
+}
+
+priv fn Solid.leaf_of(g: Solid, part: u32) -> Op {
+    for i in g.first..g.leaves.len() { if g.leaves[i].part == part { return g.leaves[i].op } }
+    .Add
+}
+
+priv fn edge_key(a: u32, b: u32) -> u64 { if a < b { (a.to_u64() << 32) | b.to_u64() } else { (b.to_u64() << 32) | a.to_u64() } }
+
+/// Cuts triangles whose neighbour was cut on the edge they share, so that no corner sits in the middle of an edge.
+priv fn match_cuts(mut shards: Vec<Shard>, cuts: Map<u64, math.Vec3>) {
+    let i: u64 = 0
+    while i < shards.len() {
+        let s = shards[i]
+        let split = false
+        for k in 0u64..3 {
+            let l = (k + 1) % 3
+            let m = (k + 2) % 3
+            if s.v[k] == NOTHING || s.v[l] == NOTHING { continue }
+            let .Some(p) = cuts.lookup(edge_key(s.v[k], s.v[l])) else { continue }
+            let t = p.sub(s.p[k]).length() / most(s.p[l].sub(s.p[k]).length(), 1.0e-12)
+            let n = s.n[k].add(s.n[l].sub(s.n[k]).scale(t)).normalize_or_zero()
+            shards[i] = Shard { p: [s.p[k], p, s.p[m]], n: [s.n[k], n, s.n[m]], id: [s.id[k], NOTHING, s.id[m]], v: [s.v[k], NOTHING, s.v[m]], material: s.material }
+            shards.push(Shard { p: [p, s.p[l], s.p[m]], n: [n, s.n[l], s.n[m]], id: [NOTHING, s.id[l], s.id[m]], v: [NOTHING, s.v[l], s.v[m]], material: s.material })
+            split = true
+            break
+        }
+        // What is left may have another such edge.
+        if !split { i += 1 }
+    }
+}
+
+/// Cuts a triangle where its material changes, so that the border is a clean line.
+priv fn cut_shard(g: Solid, s: Shard, m: [u32; 3], live: [u32], mut out: Vec<Shard>, mut cuts: Map<u64, math.Vec3>) {
+    // The corner unlike the others. With three materials, the first two get told apart and the third follows the second.
+    let lone: u64 = if m[1] == m[2] { 0 } else if m[0] == m[2] { 1 } else { 2 }
+    let j = (lone + 1) % 3
+    let k = (lone + 2) % 3
+    let edge: [math.Vec3; 2] = [math.Vec3.ZERO; 2]
+    let bent: [math.Vec3; 2] = [math.Vec3.ZERO; 2]
+    let ends: [u64; 2] = [j, k]
+    for q in 0u64..2 {
+        // Always from the same end, so that the triangle next door cuts in the same place.
+        let u = s.p[lone]
+        let v = s.p[ends[q]]
+        let swap = u.x > v.x || (u.x == v.x && (u.y > v.y || (u.y == v.y && u.z > v.z)))
+        let from_ = if swap { ends[q] } else { lone }
+        let to = if swap { lone } else { ends[q] }
+        let a: f32 = 0.0
+        let b: f32 = 1.0
+        for _ in 0u64..12 {
+            let t = (a + b) * 0.5
+            if g.spot(s.p[from_].add(s.p[to].sub(s.p[from_]).scale(t)), live).material == m[from_] { a = t } else { b = t }
+        }
+        let t = (a + b) * 0.5
+        let key = edge_key(s.v[lone], s.v[ends[q]])
+        edge[q] = if cuts.lookup(key) is .Some(p) { p } else {
+            let p = s.p[from_].add(s.p[to].sub(s.p[from_]).scale(t))
+            cuts.insert(key, p)
+            p
+        }
+        bent[q] = s.n[from_].add(s.n[to].sub(s.n[from_]).scale(t)).normalize_or_zero()
+    }
+    out.push(Shard { p: [s.p[lone], edge[0], edge[1]], n: [s.n[lone], bent[0], bent[1]], id: [s.id[lone], NOTHING, NOTHING], v: [s.v[lone], NOTHING, NOTHING], material: m[lone] })
+    out.push(Shard { p: [edge[0], s.p[j], s.p[k]], n: [bent[0], s.n[j], s.n[k]], id: [NOTHING, s.id[j], s.id[k]], v: [NOTHING, s.v[j], s.v[k]], material: m[j] })
+    out.push(Shard { p: [edge[0], s.p[k], edge[1]], n: [bent[0], s.n[k], bent[1]], id: [NOTHING, s.id[k], NOTHING], v: [NOTHING, s.v[k], NOTHING], material: m[k] })
+}
+
+priv fn root_of(mut up: Vec<u32>, i: u32) -> u32 {
+    let k = i
+    while up[k.to_u64()] != k {
+        up[k.to_u64()] = up[up[k.to_u64()].to_u64()]
+        k = up[k.to_u64()]
+    }
+    k
+}
+
+/// The parts in each piece that doesn't touch the rest, largest piece first. Hollows don't count.
+priv fn apart(g: Solid, tris: [Corners], looks: [[Finish; 3]], points: [Point]) -> Vec<Vec<str>> {
+    let up: Vec<u32> = [i.to_u32() for i in 0..points.len()]
+    for t in tris {
+        for o in [t.b, t.c] {
+            let a = root_of(mut up, t.a)
+            let b = root_of(mut up, o)
+            if a != b { up[a.to_u64()] = b }
+        }
+    }
+    let size: Map<u32, u64> = Map.new()
+    let volume: Vec<f64> = []
+    let names: Vec<Vec<u32>> = []
+    for i in 0..tris.len() {
+        let t = tris[i]
+        let r = root_of(mut up, t.a)
+        let k = if size.lookup(r) is .Some(k) { k } else {
+            size.insert(r, volume.len())
+            volume.push(0.0)
+            names.push([])
+            volume.len() - 1
+        }
+        let a = points[t.a.to_u64()].at
+        volume[k] += a.dot(points[t.b.to_u64()].at.cross(points[t.c.to_u64()].at)).to_f64() / 6.0
+        let part = looks[i][0].part
+        let known = false
+        for q in names[k] { if q == part { known = true } }
+        if !known { names[k].push(part) }
+    }
+    let order: Vec<u64> = [k for k in 0..volume.len() if volume[k] > 0.0]
+    order.sort_by { a, b => if volume[a] > volume[b] { .Less } else if volume[a] < volume[b] { .Greater } else { a.cmp(b) } }
+    [[g.parts[p.to_u64()].clone() for p in names[k] if p.to_u64() < g.parts.len()] for k in order]
+}

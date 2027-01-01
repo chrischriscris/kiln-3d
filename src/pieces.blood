@@ -1,0 +1,214 @@
+/// The pieces of a model out of a file: which it has, and hands that take them away or out.
+namespace kiln
+
+/// What each piece is called: as in the file, and with its material if one thing in it is made of several.
+pub fn Model.piece_names(m: Model) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in m.parts {
+        let many: u64 = 0
+        for q in m.parts { if q.bone == p.bone { many += 1 } }
+        let name = m.bones[p.bone].label.clone()
+        if name.is_empty() { name = "piece" }
+        let k = m.pieces[p.piece].material
+        if many > 1 && k < m.material_names.len() { name = "$name ${m.material_names[k]}" }
+        out.push(free_name(out, name))
+    }
+    out
+}
+
+/// Which pieces an object leaves out, or nothing if it shows them all.
+pub fn Model.left_out(m: Model, o: Object) -> Vec<bool> {
+    if o.only.len() == 0 && o.without.len() == 0 { return [] }
+    [o.only.len() > 0 && position_of(o.only, n) is .None || position_of(o.without, n) is .Some(_) for n in m.piece_names()]
+}
+
+/// What `only` and `without` name has to be there.
+pub fn check_pieces(o: std.json.Value, m: Model, path: str, mut out: Vec<Issue>) {
+    let only = child(o, "only")
+    let without = child(o, "without")
+    if only.is_null() && without.is_null() { return }
+    if m.ours() {
+        out.push(Issue { path: "$path.${if only.is_null() { "without" } else { "only" }}", message: "is for models out of a .glb; what is made here has its parts in `meshes`" })
+        return
+    }
+    let names = m.piece_names()
+    for f in [("only", only), ("without", without)] {
+        for i in 0..f.1.len() {
+            let n = list_word(f.1, i)
+            if position_of(names, n) is .None { out.push(Issue { path: "$path.${f.0}[$i]", message: "the model has no piece called ${quote(n)}; `kiln inspect ${m.path}` lists them", suggestion: suggest(n, names) }) }
+        }
+    }
+}
+
+priv fn list_word(v: std.json.Value, i: u64) -> str { if v.at_view(i) is .Some(x) && x.as_str() is .Some(n) { n.clone() } else { "" } }
+pub fn words_of_list(v: std.json.Value) -> Vec<str> { [list_word(v, i) for i in 0..v.len()] }
+priv fn words_text(all: [str]) -> str { "[${std.text.join([quote(n) for n in all], ", ")}]" }
+
+// ---- Changes to the text.
+
+/// Those of `all` that a thing shows.
+priv fn pieces_left(o: std.json.Value, all: [str]) -> Vec<str> {
+    let only = words_of_list(child(o, "only"))
+    let without = words_of_list(child(o, "without"))
+    [n.clone() for n in all if (only.len() == 0 || position_of(only, n) is .Some(_)) && position_of(without, n) is .None]
+}
+
+/// Takes a piece away. None if there is nothing else.
+pub fn piece_removed(doc: std.json.Value, name: str, piece: str, all: [str]) -> Option<Vec<Change>> {
+    let o = object_of(doc, name)
+    if pieces_left(o, all).len() < 2 { return .None }
+    let only = words_of_list(child(o, "only"))
+    if only.len() > 0 {
+        let left: Vec<str> = [n.clone() for n in only if n != piece]
+        return .Some([change(["objects", name.clone(), "only"], words_text(left))])
+    }
+    let gone = words_of_list(child(o, "without"))
+    gone.push(piece.clone())
+    .Some([change(["objects", name.clone(), "without"], words_text(gone))])
+}
+
+/// Makes a piece a thing of its own, which goes on doing what the model does. With `beside` it is another one like it,
+/// that far from it, and the model keeps its own.
+pub fn piece_taken_out(scene: str, doc: std.json.Value, name: str, piece: str, all: [str], beside: Option<math.Vec3>, places: u32) -> Option<(str, Vec<Change>)> {
+    let make: Vec<Change> = []
+    if beside is .None {
+        let .Some(gone) = piece_removed(doc, name, piece, all) else { return .None }
+        make = move gone
+    }
+    let (other, own) = copied(scene, doc, name, beside ?? math.Vec3.ZERO, places) catch { Issue { .. } => return .None }
+    let new = free_name(names_of(doc), piece.replace(".", "_"))
+    let sets: Vec<Change> = [change(["name"], quote(new)), change(["only"], words_text([piece.clone()]))]
+    if object_of(doc, name).get_view("without") is .Some(_) { sets.push(Change { path: ["without"], text: .None }) }
+    let stem = "objects.$other."
+    for c in own {
+        if c.path[0] == "objects" {
+            let made = try { edited(c.text ?? "{}", sets)?.0 } catch { Issue { .. } => return .None }
+            make.push(Change { path: ["objects", new.clone()], text: .Some(made), at: c.at })
+        } else { make.push(Change { path: ["animate", "objects.$new.${c.path[1][stem.len()..]}"], text: c.text.clone() }) }
+    }
+    .Some((new, move make))
+}
+
+/// Shows all of its pieces again.
+pub fn pieces_back(doc: std.json.Value, name: str) -> Vec<Change> {
+    let o = object_of(doc, name)
+    [Change { path: ["objects", name.clone(), f.clone()], text: .None } for f in ["only", "without"] if o.get_view(f) is .Some(_)]
+}
+
+// ---- Hands.
+
+pub const ROW_PIECE: u32 = 90
+pub const ROW_PIECE_OUT: u32 = 91
+pub const ROW_PIECES_BACK: u32 = 92
+
+/// Whether the pieces of a model out of a file are what one has in hand.
+pub fn Showing.has_pieces_out(s: Showing) -> bool {
+    let .Some(t) = s.touch else { return false }
+    t.inside && !t.bones && makeup(s.plain, t.name) == .Pieces
+}
+
+/// The pieces of a thing, whether it shows them or not.
+priv fn Showing.all_pieces(s: Showing, i: u64) -> Vec<str> { if s.model_at(i) is .Some(k) { s.stage.library.models[k].piece_names() } else { [] } }
+pub fn Showing.pieces_of(s: Showing, i: u64) -> Vec<str> { pieces_left(object_of(s.plain, s.world.things[i].name), s.all_pieces(i)) }
+/// Whether there is anything to pick in it.
+pub fn Showing.has_pieces(s: Showing, i: u64) -> bool { makeup(s.plain, s.world.things[i].name) == .Pieces && s.all_pieces(i).len() > 1 }
+
+priv fn Showing.limb_at(s: Showing, f: First) -> u64 {
+    let seat = (f.back >> 1).to_u64()
+    if seat < s.world.limbs.len() { s.world.limbs[seat].to_u64() } else { 0 }
+}
+
+/// The piece of a thing under a finger, or right beside it.
+priv fn Showing.piece_under(s: Showing, i: u64, x: f32, y: f32, now: u64) -> Option<str> needs { Gpu } fails { GpuError } {
+    let n: u32 = 15
+    let (rx, ry) = (BESIDE * s.density / s.width.to_f32(), BESIDE * s.density / s.height.to_f32())
+    let all = look(s.params(s.view(now), s.width, s.height).part_of(x - rx, y - ry, x + rx, y + ry, n, n))?
+    let best: Option<u64> = .None
+    let far: f32 = 1.0e9
+    for k in 0..all.len() {
+        if all[k].object.to_u64() != i { continue }
+        let (dx, dy) = ((k % n.to_u64()).to_f32() - 7.0, (k / n.to_u64()).to_f32() - 7.0)
+        if dx * dx + dy * dy < far {
+            far = dx * dx + dy * dy
+            best = .Some(s.limb_at(all[k]))
+        }
+    }
+    let names = s.all_pieces(i)
+    if best is .Some(q) && q < names.len() { .Some(names[q].clone()) } else { .None }
+}
+
+pub fn Showing.tap_pieces(mut s: Showing, i: u64, e: Deed, now: u64) -> bool needs { Gpu, Window } fails { GpuError } {
+    let .Some(n) = s.piece_under(i, e.x, e.y, now)? else { return false }
+    s.pick_part(n, .None)
+    s.show_card(now)
+    true
+}
+
+/// Draws a line around what one sees of the piece in hand.
+pub fn Showing.mark_piece(mut s: Showing, i: u64, p: Params, room: Option<(f32, f32, f32, f32)>, well: bool) needs { Gpu, Window } fails { GpuError } {
+    s.knobs = []
+    Window.knobs([])
+    s.show_dots([], [])
+    let .Some(q) = position_of(s.all_pieces(i), s.part()) else { return }
+    if s.grid_for(room ?? (0.0, 0.0, 1.0, 1.0), well) is .Some(g) {
+        let in_: Vec<bool> = [f.object.to_u64() == i && s.limb_at(f) == q for f in look(p.part_of(g.x0, g.y0, g.x1, g.y1, g.w, g.h))?]
+        s.draw_outline(in_, g, well)
+    } else { Window.outline([], 0, 0, 0.0, 0.0, 0.0, 0.0) }
+}
+
+pub fn Showing.pieces_card(s: Showing, i: u64) -> str {
+    let name = s.world.things[i].name.clone()
+    let names = s.pieces_of(i)
+    let at = position_of(names, s.part())
+    let rows: Vec<str> = []
+    let all: Vec<str> = [said(n) for n in names]
+    if at is .None { all.insert(0, "None") catch { std.NotFound { .. } => {} } }
+    if all.len() > 1 { rows.push(pick_row(ROW_PIECE, "Piece", all, at ?? 0)) }
+    let buttons: Vec<(u32, str)> = []
+    if at is .Some(_) && names.len() > 1 { buttons.push((ROW_PIECE_OUT, "Take Out")) }
+    if names.len() < s.all_pieces(i).len() { buttons.push((ROW_PIECES_BACK, "Show All Pieces")) }
+    if buttons.len() > 0 { rows.push(button_row("piece", buttons)) }
+    card_text(if at is .Some(k) { said(names[k]) } else { "Pieces" }, said(name), if at is .None { "Click a piece to take it out or delete it" } else { "" }, rows, if at is .Some(_) { "shape" } else { "none" }, false)
+}
+
+pub fn Showing.set_piece(mut s: Showing, e: Deed, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let .Some(i) = s.touched() else { return }
+    let name = s.world.things[i].name.clone()
+    if e.held == ROW_PIECE {
+        let names = s.pieces_of(i)
+        let k = e.x.to_u64()
+        // "None" is only there as long as none is picked.
+        if s.part().is_empty() {
+            if k == 0 { return }
+            k -= 1
+        }
+        if k < names.len() { s.pick_part(names[k], .None) }
+        s.show_card(now)
+    } else if e.held == ROW_PIECE_OUT { s.take_piece(false, a, now) } else if e.held == ROW_PIECES_BACK {
+        let _ = s.make("Show All of ${said(name)}", name, pieces_back(s.plain, name), a, now)
+        s.show_card(now)
+    }
+}
+
+/// Makes the piece in hand a thing of its own, or another one like it.
+pub fn Showing.take_piece(mut s: Showing, stay: bool, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let .Some(i) = s.touched() else { return }
+    let part = s.part()
+    if part.is_empty() { return }
+    let b = s.world.things[i].bounds.size()
+    let right = s.params(s.view(now), 8, 8).cam_right
+    let step = if right.x.abs() > right.y.abs() { v3((if right.x > 0.0 { b.x } else { -b.x }) * 1.15, 0.0, 0.0) } else { v3(0.0, (if right.y > 0.0 { b.y } else { -b.y }) * 1.15, 0.0) }
+    let .Some((new, make)) = piece_taken_out(s.written, s.plain, s.world.things[i].name, part, s.all_pieces(i), if stay { .Some(step) } else { .None }, places_for(b)) else { return }
+    if s.make("${if stay { "Duplicate" } else { "Take Out" }} ${said(part)}", new, make, a, now) { s.take(new) }
+}
+
+pub fn Showing.delete_piece(mut s: Showing, a: Args, now: u64) -> bool needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let .Some(i) = s.touched() else { return false }
+    let name = s.world.things[i].name.clone()
+    let part = s.part()
+    // The last one is all there is of it.
+    let .Some(make) = piece_removed(s.plain, name, part, s.all_pieces(i)) else { return false }
+    s.pick_part("", .None)
+    if !s.make("Delete ${said(part)}", name, make, a, now) { s.pick_part(part, .None) }
+    true
+}

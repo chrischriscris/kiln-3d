@@ -1,0 +1,163 @@
+namespace kiln
+
+/// A straight arm along x, bent in the middle.
+const ARM: str = "\"bones\": {\"upper\": {\"at\": [0, 0, 0], \"to\": [1, 0, 0]}, \"lower\": {\"parent\": \"upper\", \"to\": [2, 0, 0]}}, \"parts\": [{\"name\": \"arm\", \"shape\": \"tube\", \"points\": [[0, 0, 0], [2, 0, 0]], \"radius\": 0.1}]"
+
+priv fn rigged(mesh: str) -> Solid needs { std.test.Asserts } fails { Issue } {
+    let issues: Vec<Issue> = []
+    let g = read_solid(parse("{\"m\": {$mesh}}")?, "m", ["red", "blue"], mut issues)
+    assert std.text.join([i.text() for i in issues], "\n") == ""
+    g
+}
+
+/// A scene with one object `a`, of this mesh, at a moment.
+priv fn staged(mesh: str, fields: str, time: f64) -> Box3 needs { std.sys.Fs, std.tasks.Tasks } fails { Issue, Invalid, BadMesh, std.sys.IoError } {
+    let st = Stage {}
+    let script = open_script(parse("{\"materials\": {\"red\": {}, \"blue\": {}}, \"meshes\": {\"m\": {$mesh}}, \"objects\": [{\"name\": \"a\", \"shape\": \"m\", \"material\": \"red\"$fields}]}")?, ".", mut st.library)?
+    let _ = st.pose(script.at(0.37))?
+    st.pose(script.at(time))?.things[0].bounds
+}
+
+priv fn near_to(a: math.Vec3, b: math.Vec3, by: f32) -> bool { a.sub(b).length() < by }
+
+/// The skin of a model with one bone turned, and the same at rest.
+priv fn skin_with(m: Model, bone: str, by: math.Vec3) -> (Vec<math.Vec3>, Vec<math.Vec3>) {
+    let o = Object {
+        name: "a", shape: .File(0), material: 0, position: math.Vec3.ZERO, bottom: false, rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, shading: .Auto, count: [1, 1, 1], spacing: math.Vec3.ZERO
+        clip: "", clip_start: 0.0, clip_speed: 1.0, clip_loop: true, blend: [], bones: [Bend { name: bone.clone(), rotation: turn_of(by), position: math.Vec3.ZERO, scale: 1.0 }]
+    }
+    let still: Vec<math.Vec3> = []
+    let moved: Vec<math.Vec3> = []
+    let verts: Vec<math.Vec3> = []
+    let packed: Vec<u32> = []
+    for p in m.parts {
+        if p.skin is .None { continue }
+        m.pieces[p.piece].bent(m.pieces[p.piece].mesh.verts, m.pull(0, m.pose(o, 0.0, [])), [], mut verts, mut packed)
+        moved.append_copy(verts)
+        still.append_copy(m.pieces[p.piece].mesh.verts)
+    }
+    (move still, move moved)
+}
+
+test "rig: an arm bends at its joint and nowhere else" {
+    provide { std.tasks.PoolTasks } {
+        let m = rigged(ARM)?.build("m")
+        assert torn(m) == 0
+        for w in m.pieces[0].weights { assert (w[0] + w[1] + w[2] + w[3] - 1.0).abs() < 1.0e-4 && w[0] >= w[1] }
+        let (still, moved) = skin_with(m, "lower", v3(0.0, -90.0, 0.0))
+        let rings: u64 = 0
+        for i in 0..still.len() {
+            let p = still[i]
+            if p.x < 0.6 { assert near_to(p, moved[i], 0.02) }
+            // x from the elbow has become z.
+            if p.x > 1.4 { assert near_to(moved[i], v3(1.0 - p.z, p.y, p.x - 1.0), 0.02) }
+            if (p.x - 1.0).abs() < 0.15 { rings += 1 }
+        }
+        // A straight tube needs corners only where it bends.
+        assert rings > 60
+        assert m.triangles() < 20000
+    }
+}
+
+test "rig: an arm that hangs next to a chest leaves it alone" {
+    provide { std.tasks.PoolTasks } {
+        let m = rigged("\"bones\": {\"spine\": {\"at\": [0, 0, 0], \"to\": [0, 0, 1]}, \"left_arm\": {\"parent\": \"spine\", \"at\": [0.28, 0, 0.95], \"to\": [0.34, 0, 0.3], \"mirror\": \"x\"}}, \"parts\": [{\"name\": \"chest\", \"shape\": \"box\", \"size\": [0.4, 0.3, 1], \"round\": 0.05, \"position\": [0, 0, 0.5]}, {\"name\": \"arms\", \"shape\": \"tube\", \"points\": [[0.15, 0, 0.93], [0.28, 0, 0.93], [0.34, 0, 0.3]], \"curve\": false, \"radius\": 0.05, \"mirror\": \"x\", \"blend\": 0.02}]")?.build("m")
+        assert m.bones.len() == 4 && m.bones[2].name == "right_arm" && near_to(m.rest[2].translation, v3(-0.28, 0.0, 0.95), 1.0e-5)
+        let (still, moved) = skin_with(m, "left_arm", v3(0.0, -90.0, 0.0))
+        for i in 0..still.len() {
+            let p = still[i]
+            // The chest below the shoulder, and all of the other side.
+            if p.x < 0.201 && p.z < 0.6 || p.x < 0.0 { assert near_to(p, moved[i], 0.004) }
+            // The hand goes from hanging down to pointing out.
+            if p.x > 0.28 && p.z < 0.6 { assert near_to(moved[i], v3(0.28 + 0.95 - p.z, p.y, 0.95 + p.x - 0.28), 0.03) }
+        }
+    }
+}
+
+const CART: str = "\"bones\": {\"left_wheel\": {\"at\": [0.6, 0, 0], \"mirror\": \"x\"}}, \"parts\": [{\"name\": \"box\", \"shape\": \"box\", \"size\": 1}, {\"name\": \"wheels\", \"shape\": \"box\", \"size\": [0.1, 1, 0.2], \"position\": [0.6, 0, 0], \"mirror\": \"x\", \"bone\": \"left_wheel\"}, {\"name\": \"bore\", \"shape\": \"box\", \"op\": \"cut\", \"size\": [4, 0.1, 0.1], \"mirror\": \"x\", \"bone\": \"left_wheel\", \"material\": \"blue\"}]"
+
+test "rig: hinges carry stiff bodies of their own" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let m = rigged(CART)?.build("m")
+        assert torn(m) == 0 && m.skins.len() == 0 && m.bones.len() == 3
+        // The bore went through the wheels and spared the box.
+        let .Some(b) = m.built else { return }
+        assert (b.volume - 1.0 - 2.0 * (0.02 - 0.001)).abs() < 0.002
+        assert b.notes.len() == 0 && b.pieces.len() == 3 && b.loose.len() == 1
+        assert (b.follows[0] - b.follows[1]).abs() < 0.002 && (b.follows[0] + b.follows[1] + b.follows[2] - 1.0).abs() < 1.0e-4
+        // One wheel a quarter turn: its length of 1 now stands up. It may sit anywhere within a cell.
+        let still = staged(CART, "", 0.0)?
+        assert near_to(still.max, v3(0.65, 0.5, 0.5), 0.003)
+        let up = staged(CART, ", \"bones\": {\"left_wheel\": {\"rotation\": [90, 0, 0], \"position\": [1, 0, 0.2]}}", 0.0)?
+        assert near_to(up.max, v3(1.65, 0.5, 0.7), 0.003) && near_to(up.min, v3(-0.65, -0.5, -0.5), 0.003)
+        // The name of the mesh moves everything.
+        assert near_to(staged(CART, ", \"bones\": {\"m\": {\"position\": [0, 0, 3]}}", 0.0)?.max, v3(0.65, 0.5, 3.5), 0.003)
+    }
+}
+
+const DOOR: str = "\"bones\": {\"hinge\": {\"at\": [0, 0, 0]}}, \"parts\": [{\"name\": \"leaf\", \"shape\": \"box\", \"size\": [1, 0.1, 0.1], \"position\": [0.5, 0, 0], \"bone\": \"hinge\"}], \"clips\": {\"open\": {\"hinge\": {\"rotation\": {\"0s\": [0, 0, 0], \"2s\": [0, 0, 90]}}}, \"spin\": {\"hinge\": {\"rotation\": {\"0s\": [0, 0, 0], \"4s\": [0, 0, 360]}}}, \"high\": {\"hinge\": {\"position\": {\"0s\": [0, 0, 5]}, \"scale\": {\"0s\": 2}}}}"
+
+test "rig: clips play, loop without a stop and hold poses" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // Full turns go at one speed: an eighth of the way is 45 degrees.
+        let eighth = staged(DOOR, ", \"clip\": \"spin\"", 0.5)?
+        assert (eighth.max.x - eighth.max.y).abs() < 0.003 && eighth.max.x > 0.7
+        assert near_to(staged(DOOR, ", \"clip\": \"spin\"", 5.0)?.max, v3(0.05, 1.0, 0.05), 0.003)
+        // Anything else starts and ends at rest.
+        assert staged(DOOR, ", \"clip\": \"open\", \"clip_loop\": false", 0.1)?.max.y < 0.07
+        assert near_to(staged(DOOR, ", \"clip\": \"open\", \"clip_loop\": false", 9.0)?.max, v3(0.05, 1.0, 0.05), 0.003)
+        assert near_to(staged(DOOR, ", \"clip\": \"high\"", 2.0)?.max, v3(2.0, 0.1, 5.1), 0.006)
+        assert near_to(staged(DOOR, ", \"blend\": {\"high\": 1}", 0.0)?.max, v3(2.0, 0.1, 5.1), 0.006)
+    }
+}
+
+test "rig: mistakes are explained" {
+    let part = "\"parts\": [{\"name\": \"a\", \"shape\": \"box\"}]"
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        assert grumbles("\"m\": {\"bones\": {\"a\": {}}, $part}").contains("needs \"at\"")
+        assert grumbles("\"m\": {\"bones\": {\"a\": {\"at\": [0, 0, 0], \"parent\": \"b\"}, \"b\": {\"at\": [0, 0, 0], \"parent\": \"a\"}}, $part}").contains("leads back to the bone itself")
+        assert grumbles("\"m\": {\"bones\": {\"arm\": {\"at\": [0, 0, 0], \"mirror\": \"x\"}}, $part}").contains("starts with left_ or right_")
+        assert grumbles("\"m\": {\"bones\": {\"arm\": {\"at\": [0, 0, 0]}, \"b\": {\"at\": [0, 0, 0], \"parent\": \"arn\"}}, $part}").contains("did you mean \"arm\"?")
+        assert grumbles("\"m\": {\"bones\": {\"arm\": {\"at\": [0, 0, 0], \"to\": [0, 0, 0]}}, $part}").contains("no length")
+        assert grumbles("\"m\": {\"bones\": {\"arm\": {\"pivot\": [0, 0, 0]}}, $part}").contains("did you mean \"at\"?")
+        assert grumbles("\"m\": {\"parts\": [{\"name\": \"a\", \"shape\": \"box\", \"bone\": \"arm\"}]}").contains("the model has no bones")
+        assert grumbles("\"m\": {\"bones\": {\"h\": {\"at\": [0, 0, 0]}}, \"parts\": [{\"name\": \"a\", \"shape\": \"box\", \"bone\": \"h\"}, {\"name\": \"b\", \"shape\": \"box\", \"op\": \"cut\"}]}").contains("all on hinges")
+        assert grumbles("\"m\": {\"bones\": {\"h\": {\"at\": [0, 0, 0]}}, $part, \"clips\": {\"go\": {\"g\": {}}}}").contains("no bone called \"g\"")
+        assert grumbles("\"m\": {\"bones\": {\"h\": {\"at\": [0, 0, 0]}}, $part, \"clips\": {\"go\": {\"h\": {\"rotation\": {\"0s\": 5}}}}}").contains("expected [x, y, z]")
+        assert grumbles("\"m\": {\"file\": \"a.obj\", \"bones\": {}}").contains("made of parts")
+        let one = "{\"materials\": {\"red\": {}}, \"meshes\": {\"m\": {$DOOR}}, \"objects\": [{\"name\": \"o\", \"shape\": \"m\", \"material\": \"red\"@}]&}"
+        assert complaints(one.replace("@", ", \"clip\": \"opened\"").replace("&", "")).contains("did you mean \"open\"?")
+        assert complaints(one.replace("@", ", \"bones\": {\"hing\": {}}").replace("&", "")).contains("did you mean \"hinge\"?")
+        assert complaints(one.replace("@", "").replace("&", ", \"animate\": {\"objects.o.bones.hing.rotation\": {\"0s\": [0, 0, 0]}}")).contains("did you mean \"hinge\"?")
+        assert complaints(one.replace("@", "").replace("&", ", \"animate\": {\"objects.o.bones.hinge.rotation\": {\"0s\": [0, 0, 0]}}")) == "none"
+        assert complaints(FIGURE) == "none"
+        let out: Vec<str> = []
+        rigged("\"bones\": {\"h\": {\"at\": [0, 0, 0]}}, $part")?.build("m").built_warnings("m", mut out)
+        assert out.len() == 1 && out[0].contains("bone \"h\" moves nothing")
+    }
+}
+
+test "rig: an exported character moves the same" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let st = Stage {}
+        let doc = parse(FIGURE)?
+        let script = open_script(doc, ".", mut st.library)?
+        let s = script.at(0.0)
+        let names = keys_of(child(doc, "materials"))
+        for i in [1u64, 4] {
+            let .File(f) = s.objects[i].shape else { continue }
+            let .Some(k) = s.files[f].model else { continue }
+            std.sys.Fs.write("${s.files[f].name}.glb", write_glb(st.library.models[k], s.files[f].name, names, s.materials, s.objects[i].material, [], false))?
+        }
+        let back = Stage {}
+        let again = open_script(assign(assign(doc, "meshes.hero={\"file\": \"hero.glb\"}")?, "meshes.mill={\"file\": \"mill.glb\"}")?, ".", mut back.library)?
+        for t in [0.0f64, 0.2, 0.7, 1.4] {
+            let a = st.pose(script.at(t))?
+            let b = back.pose(again.at(t))?
+            for i in 1u64..7 { assert near_to(a.things[i].bounds.min, b.things[i].bounds.min, 0.0005) && near_to(a.things[i].bounds.max, b.things[i].bounds.max, 0.0005) }
+        }
+        let warnings: Vec<str> = []
+        st.model_warnings(s, mut warnings)
+        assert std.text.join(warnings, "\n") == ""
+    }
+}

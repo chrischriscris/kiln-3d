@@ -1,0 +1,454 @@
+/// Drawings in the window: words on the card, pictures that are dropped in, and hands on things that one sees straight
+/// from the front, as in a flat film.
+namespace kiln
+
+/// What a new flat scene has: paper, seen from the front.
+pub const BARE_FLAT: str = r##"{
+  "look": {"style": "flat"},
+  "render": {"width": 1280, "height": 720, "fps": 24},
+  "environment": {"color": "#f4f3ef"},
+  "camera": {"flat": true, "from": "front", "look_at": [0, 0, 0], "tall": 2.25},
+  "objects": []
+}
+"##
+
+/// Ways for words to arrive, as people call them. The first is none.
+const ARRIVALS: [(str, str); 9] = [("", "At Once"), ("type", "Typed"), ("fade", "Fading In"), ("rise", "Rising"), ("drop", "Falling"), ("slide", "Sliding"), ("pop", "Popping Up"), ("spin", "Spinning"), ("draw", "Drawn")]
+/// So many texts of one drawing have a field on the card.
+const MOST_WORDS: u64 = 4
+const CENTER_NEAR: f32 = 0.02
+
+/// Whether one looks straight at drawings. Things then move across and up, and turn like the hand of a clock.
+pub fn Params.frontal(p: Params) -> bool { p.flat != 0 && p.cam_fwd.normalize_or_zero().y > 0.9995 }
+
+/// The drawing that a thing is, and the mesh that has it.
+pub fn drawing_of(doc: std.json.Value, name: str) -> Option<(str, std.json.Value)> {
+    let mesh = text(object_of(doc, name), .Null, "shape")
+    let d = child(child(child(doc, "meshes"), mesh), "drawing")
+    if d.len() == 0 { .None } else { .Some((mesh, d)) }
+}
+
+/// Everything in a drawing that has words: its name, and what it says.
+pub fn texts_in(shapes: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..shapes.len() { if shapes.at_view(i) is .Some(s) && text(s, .Null, "shape") == "text" { out.push((text(s, .Null, "name"), text(s, .Null, "text"))) } }
+    out
+}
+
+/// What is written in one place, for another one.
+priv fn moved_words(scene: str, from_: [str], move to: Vec<str>) -> Change { Change { path: move to, text: .Some(written_at(scene, from_) ?? "{}") } }
+
+/// The mesh that only this thing has, and the changes that make it one if others have it too.
+priv fn own_mesh(scene: str, doc: std.json.Value, name: str, mesh: str) -> (str, Vec<Change>) {
+    let n: u64 = 0
+    let all = child(doc, "objects")
+    for i in 0..all.len() { if all.at_view(i) is .Some(o) && text(o, .Null, "shape") == mesh { n += 1 } }
+    if n < 2 { return (mesh.clone(), []) }
+    let new = free_name(keys_of(child(doc, "meshes")), mesh)
+    let make = [change(["meshes", new.clone()], written_at(scene, ["meshes", mesh.clone()]) ?? "{}"), change(["objects", name.clone(), "shape"], quote(new))]
+    let out: Vec<Change> = [Change { path: c.path.clone(), text: c.text.clone() } for c in make]
+    // Who poses the whole of a model calls it by the model's name.
+    let own = child(child(doc, "meshes"), mesh)
+    if child(child(own, "bones"), mesh).is_null() {
+        let clips = child(own, "clips")
+        for k in keys_of(clips) { if !child(child(clips, k), mesh).is_null() { out.push(moved_words(scene, ["meshes", mesh.clone(), "clips", k.clone(), mesh.clone()], ["meshes", new.clone(), "clips", k.clone(), new.clone()])) } }
+        for k in keys_of(clips) { if !child(child(clips, k), mesh).is_null() { out.push(Change { path: ["meshes", new.clone(), "clips", k.clone(), mesh.clone()], text: .None }) } }
+        if !child(child(object_of(doc, name), "bones"), mesh).is_null() {
+            out.push(moved_words(scene, ["objects", name.clone(), "bones", mesh.clone()], ["objects", name.clone(), "bones", new.clone()]))
+            out.push(Change { path: ["objects", name.clone(), "bones", mesh.clone()], text: .None })
+        }
+        let posed = "objects.$name.bones.$mesh."
+        for k in keys_of(child(doc, "animate")) { if k.starts_with(posed) {
+            out.push(moved_words(scene, ["animate", k.clone()], ["animate", "objects.$name.bones.$new.${k[posed.len()..]}"]))
+            out.push(Change { path: ["animate", k.clone()], text: .None })
+        } }
+    }
+    let start = "meshes.$mesh."
+    for k in keys_of(child(doc, "animate")) { if k.starts_with(start) { out.push(change(["animate", "meshes.$new.${k[start.len()..]}"], written_at(scene, ["animate", k.clone()]) ?? "{}")) } }
+    (new, out)
+}
+
+/// Sets fields of a shape in the drawing that a thing is. Only that thing changes.
+pub fn shape_set(scene: str, doc: std.json.Value, name: str, shape: str, fields: [(str, str)]) -> Vec<Change> {
+    let .Some(d) = drawing_of(doc, name) else { return [] }
+    let (mesh, out) = own_mesh(scene, doc, name, d.0)
+    let out = move out
+    for f in fields { out.push(change(["meshes", mesh.clone(), "drawing", shape.clone(), f.0.clone()], f.1)) }
+    out
+}
+
+/// Which of `ARRIVALS` some words have.
+priv fn arrival_of(doc: std.json.Value, mesh: str, shape: std.json.Value) -> u64 {
+    if child(child(doc, "animate"), "meshes.$mesh.drawing.${text(shape, .Null, "name")}.shown").is_null() { return 0 }
+    let way = text(shape, .Null, "way")
+    for i in 1..ARRIVALS.len() { if ARRIVALS[i].0 == way { return i } }
+    1
+}
+
+/// Lets words arrive in another way, over a time that suits how many there are. Gives when they are all there.
+pub fn arriving(scene: str, doc: std.json.Value, name: str, shape: str, which: u64) -> (f64, Vec<Change>) {
+    let .Some(d) = drawing_of(doc, name) else { return (0.0, []) }
+    let said_now = ""
+    for w in texts_in(d.1) { if w.0 == shape { said_now = w.1.clone() } }
+    let (mesh, out) = own_mesh(scene, doc, name, d.0)
+    let out = move out
+    let track = "meshes.$mesh.drawing.$shape.shown"
+    let tracks = child(doc, "animate")
+    // A copy of the mesh got a copy of the track.
+    let there = !child(tracks, "meshes.${d.0}.drawing.$shape.shown").is_null()
+    if which == 0 || which >= ARRIVALS.len() {
+        if there { out.push(Change { path: if keys_of(tracks).len() == 1 { ["animate"] } else { ["animate", track] }, text: .None }) }
+        return (0.0, out)
+    }
+    out.push(change(["meshes", mesh, "drawing", shape.clone(), "way"], quote(ARRIVALS[which].0)))
+    if there { return (-1.0, out) }
+    let long = tidy(std.f64.clamp(0.3 + said_now.len().to_f64() * 0.06, 0.6, 3.0), 1)
+    out.push(change(["animate", track], "{\"0s\": 0, \"${moment_text(long)}\": {\"value\": 1, \"ease\": \"linear\"}}"))
+    (long, out)
+}
+
+/// The one colour that a drawing goes by: its shape, the field there, and what it is. None if there are several, or if it
+/// changes over time.
+pub fn flat_color(doc: std.json.Value, name: str) -> Option<(str, str, math.Vec3)> {
+    let .Some(d) = drawing_of(doc, name) else { return .None }
+    if !text(object_of(doc, name), .Null, "material").is_empty() { return .None }
+    let i: u64 = 0
+    if d.1.len() > 1 {
+        if texts_in(d.1).len() != 1 { return .None }
+        while d.1.at_view(i) is .Some(s) && text(s, .Null, "shape") != "text" { i += 1 }
+    }
+    let .Some(s) = d.1.at_view(i) else { return .None }
+    let kind = text(s, .Null, "shape")
+    if kind == "svg" || kind == "picture" || !text(s, .Null, "material").is_empty() { return .None }
+    let own = text(s, .Null, "name")
+    for k in ["fill", "stroke"] {
+        let v = child(s.to_owned(), k)
+        if v.is_null() || v.as_str() == .Some("none") { continue }
+        if !child(child(doc, "animate"), "meshes.${d.0}.drawing.$own.$k").is_null() { return .None }
+        if v.as_str() is .Some(h) { return if hex_color(h) is .Some(c) { .Some((own, k.clone(), c)) } else { .None } }
+        return if v.is_array() && v.len() == 3 { .Some((own, k.clone(), color(write_field(k, v), .Null, k))) } else { .None }
+    }
+    .Some((own, "fill", math.Vec3.ZERO))
+}
+
+/// Whether a thing is words and nothing else.
+pub fn is_lettering(doc: std.json.Value, name: str) -> bool { if drawing_of(doc, name) is .Some(d) { texts_in(d.1).len() == d.1.len() } else { false } }
+
+// ---- Six versions.
+
+const INKS: [(str, str); 10] = [("Ink", "#1d1d1f"), ("White", "#ffffff"), ("Tomato", "#e4572e"), ("Sea", "#17768f"), ("Sun", "#f2a900"), ("Plum", "#6d2e6b"), ("Leaf", "#2f7d4f"), ("Rose", "#d6457a"), ("Sky", "#7cc6e8"), ("Cream", "#ffe5b4")]
+
+priv fn other_fonts(shapes: std.json.Value) -> Vec<str> {
+    let mine = if shapes.at_view(0) is .Some(s) { text(s, .Null, "font") } else { "" }
+    [f.clone() for f in FONTS if f != (if mine.is_empty() { "sans" } else { mine })]
+}
+
+priv fn in_font(scene: str, doc: std.json.Value, name: str, shapes: std.json.Value, font: str) -> Vec<Change> {
+    let .Some(d) = drawing_of(doc, name) else { return [] }
+    let (mesh, out) = own_mesh(scene, doc, name, d.0)
+    let out = move out
+    for w in texts_in(shapes) { out.push(change(["meshes", mesh.clone(), "drawing", w.0.clone(), "font"], quote(font))) }
+    out
+}
+
+/// Flat words in other letters and colours, of which none is too close to what is behind them.
+priv fn six_letterings(scene: str, doc: std.json.Value, name: str, shapes: std.json.Value, seed: u64) -> Vec<Version> fails { Issue } {
+    if !is_lettering(doc, name) { fail Issue { path: said(name), message: "it is drawn as it should be" } }
+    let back = luminance(color(child(doc, "environment"), .Null, "color"))
+    let clear: Vec<(str, str)> = []
+    for i in INKS {
+        let l = luminance(hex_color(i.1) ?? math.Vec3.ZERO)
+        if (std.f32.max(l, back) + 0.05) / (std.f32.min(l, back) + 0.05) > 2.0 { clear.push((i.0.clone(), i.1.clone())) }
+    }
+    let fonts = other_fonts(shapes)
+    let order = shuffled(fonts.len(), seed, 700)
+    let inks = shuffled(clear.len(), seed, 800)
+    let out: Vec<Version> = []
+    for i in 0u64..6 {
+        let ink = clear[inks[i % inks.len()]]
+        let font = fonts[order[i % order.len()]].clone()
+        let (now, then) = onward(scene, in_font(scene, doc, name, shapes, font))?
+        let make: Vec<Change> = []
+        for w in texts_in(shapes) { for c in shape_set(now, then, name, w.0, [("fill", quote(ink.1))]) { make.push(c.clone()) } }
+        out.push(version("${said(font)}, ${std.text.ascii_lower_str(ink.0)}", scene, edited(now, make)?.0))
+    }
+    out
+}
+
+// ---- On the card.
+
+/// Rows for the words of a drawing, its letters, and how they arrive.
+priv fn word_rows(doc: std.json.Value, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(d) = drawing_of(doc, name) else { return out }
+    let all = texts_in(d.1)
+    for i in 0..std.num.min(all.len(), MOST_WORDS) {
+        // What changes over time has no single text.
+        let moves = !child(child(doc, "animate"), "meshes.${d.0}.drawing.${all[i].0}.text").is_null()
+        if !moves { out.push("{\"id\": ${ROW_WORDS.to_u64() + i}, \"kind\": \"words\", \"name\": ${quote(said(all[i].0))}, \"value\": ${quote(all[i].1)}}") }
+    }
+    if all.len() != 1 { return out }
+    for i in 0..d.1.len() {
+        let .Some(s) = d.1.at_view(i) else { continue }
+        if text(s, .Null, "name") != all[0].0 { continue }
+        let font = text(s, .Null, "font")
+        let fonts: Vec<str> = [said(f) for f in FONTS]
+        let at = position_of(FONTS, if font.is_empty() { "sans" } else { font }) ?? fonts.len()
+        if at == fonts.len() { fonts.push(std.path.file_name(font) ?? font.clone()) }
+        out.push(pick_row(ROW_FONT, "Font", fonts, at))
+        let ways: Vec<str> = [a.1.clone() for a in ARRIVALS]
+        out.push(pick_row(ROW_ARRIVAL, "Comes in", ways, arrival_of(doc, d.0, s.to_owned())))
+    }
+    out
+}
+
+pub fn pick_row(id: u32, name: str, choices: [str], at: u64) -> str { "{\"id\": $id, \"kind\": \"choice\", \"name\": ${quote(name)}, \"choices\": [${std.text.join([quote(c) for c in choices], ", ")}], \"value\": $at}" }
+
+/// Shows words as someone types them, and keeps them once they are done.
+pub fn Showing.write_words(mut s: Showing, e: Deed, words: str, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let .Some(i) = s.touched() else { return }
+    let name = s.world.things[i].name.clone()
+    let .Some(d) = drawing_of(s.plain, name) else { return }
+    let all = texts_in(d.1)
+    let k = (e.held - ROW_WORDS).to_u64()
+    if k >= all.len() { return }
+    if all[k].1 == words {
+        // Typed back to what it was.
+        s.drop_trial(now)
+        return
+    }
+    s.try_out("Write ${said(name)}", name, shape_set(s.written, s.plain, name, all[k].0, [("text", quote(words))]), now)
+    if e.dy > 0.5 { s.settle_trial(a, now, true) }
+}
+
+/// Does what someone chose on the card about words. Gives whether that was it.
+pub fn Showing.set_letters(mut s: Showing, name: str, e: Deed, a: Args, now: u64) -> bool needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    if e.held != ROW_FONT && e.held != ROW_ARRIVAL { return false }
+    let .Some(d) = drawing_of(s.plain, name) else { return true }
+    let all = texts_in(d.1)
+    let k = e.x.to_u64()
+    if all.len() == 0 { return true }
+    if e.held == ROW_FONT {
+        if k < FONTS.len() { let _ = s.make("Font of ${said(name)}", name, shape_set(s.written, s.plain, name, all[0].0, [("font", quote(FONTS[k]))]), a, now) }
+        return true
+    }
+    let (long, make) = arriving(s.written, s.plain, name, all[0].0, k)
+    if make.len() == 0 || !s.make(if k == 0 { "Show ${said(name)} at Once" } else { "Bring In ${said(name)}" }, name, make, a, now) { return true }
+    s.settle_time()
+    // Not at the beginning, where there is nothing to see yet.
+    if long > 0.0 { s.go_to(long, now) }
+    true
+}
+
+// ---- Putting them in.
+
+/// Where a flat thing goes for someone who sees everything from the front: before all else, and how large it should be.
+pub fn Showing.front_spot(s: Showing, p: Params, x: f32, y: f32, exactly: bool, now: u64) -> (math.Vec3, f32) {
+    let v = s.view(now)
+    let size = round_length(0.3 * v.tall)
+    let near = v.look_at.y
+    let spots: Vec<math.Vec3> = []
+    for t in s.world.things { if !t.is_plane && !empty_box(t.bounds) && t.bounds.min.y > p.cam_pos.y {
+        near = std.f32.min(near, t.bounds.min.y)
+        spots.push(t.bounds.center())
+    } }
+    if near < v.look_at.y || spots.len() > 0 { near -= size * 0.04 }
+    let at = meets(p, x, y, v3(v.look_at.x, near, v.look_at.z), math.Vec3.Y) ?? v3(v.look_at.x, near, v.look_at.z)
+    if exactly { return (at, size) }
+    // In the middle, or a bit lower than what is there already.
+    let tries: u64 = 0
+    while tries < 6 {
+        let taken = false
+        for q in spots { if (q.x - at.x).abs() < size * 0.3 && (q.z - at.z).abs() < size * 0.3 { taken = true } }
+        if !taken { break }
+        at = at.add(v3(size * 0.4, 0.0, -size * 0.6))
+        tries += 1
+    }
+    (at, size)
+}
+
+/// How a drawing that goes to a spot stands there, as fields of its object. It faces whoever looks.
+priv fn Showing.standing(s: Showing, p: Params, at: math.Vec3, size: f32) -> str {
+    let places = places_for(math.Vec3.ONE.scale(size))
+    let there = listed_text([tidy(at.x.to_f64(), places), tidy(at.y.to_f64(), places + 1), tidy(at.z.to_f64(), places)])
+    if p.frontal() { return "\"position\": $there" }
+    let turn = std.f64.round((std.f32.atan2(-p.cam_fwd.x, p.cam_fwd.y) * 180.0 / std.f32.PI).to_f64() / 15.0) * 15.0
+    if p.cam_fwd.x.abs() + p.cam_fwd.y.abs() < 1.0e-3 { turn = 0.0 }
+    "\"anchor\": \"bottom\", \"position\": $there${if turn == 0.0 { "" } else { ", \"rotation\": [0, 0, ${number(turn)}]" }}"
+}
+
+/// Puts words in, ready to be typed over: thick letters where light falls on things, else flat ones.
+pub fn Showing.put_words(mut s: Showing, x: f32, y: f32, exactly: bool, a: Args, now: u64) needs { Gpu, Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { GpuError } {
+    let (at, size) = s.room_for(x, y, exactly, now)?
+    let p = s.params(s.view(now), s.width, s.height)
+    let name = free_name(names_of(s.plain), "text")
+    let mesh = free_name(keys_of(child(s.plain, "meshes")), "text")
+    let tall = precise(size.to_f64() * 0.8)
+    let make: Vec<Change> = []
+    let wears = ""
+    let paint = ""
+    if s.scene.look.is_drawn() {
+        let back = color(child(s.plain, "environment"), .Null, "color")
+        paint = "\"fill\": ${if luminance(back) > 0.2 { "\"#1d1d1f\"" } else { "\"#ffffff\"" }}"
+        // The middle of small letters is where the hand is.
+        if p.frontal() { at.z -= tall.to_f32() * 0.35 }
+    } else {
+        let (m, more) = material_for(s.plain, "clay", CLAY)
+        for c in more { make.push(c.clone()) }
+        wears = "\"material\": ${quote(m)}, "
+        paint = "\"depth\": ${number(precise(tall * 0.2))}"
+    }
+    make.push(change(["meshes", mesh.clone()], "{\"drawing\": [{\"name\": \"words\", \"shape\": \"text\", \"text\": \"Text\", \"font\": \"bold\", \"size\": ${number(tall)}, $paint}]}"))
+    make.push(change(["objects", name.clone()], "{\"name\": ${quote(name)}, \"shape\": ${quote(mesh)}, $wears${s.standing(p, at, size)}}"))
+    if !s.make("Add Text", name, make, a, now) { return }
+    s.take(name)
+    s.to_write = true
+}
+
+/// Whether a file is something to look at that is flat.
+pub fn is_picture(file: str) -> bool {
+    let f = std.text.ascii_lower_str(file)
+    f.ends_with(".svg") || f.ends_with(".png") || f.ends_with(".jpg") || f.ends_with(".jpeg")
+}
+pub fn is_font(file: str) -> bool {
+    let f = std.text.ascii_lower_str(file)
+    f.ends_with(".ttf") || f.ends_with(".otf")
+}
+
+/// Copies a file next to the scene, so that both stay together. Gives where it is from there.
+pub fn Showing.bring(s: Showing, file: str, folder: str) -> Option<str> needs { Window, std.sys.Fs } {
+    let leaf = std.path.file_name(file) ?? "file"
+    let dot = leaf.len()
+    while dot > 0 && leaf.byte(dot - 1) != '.' { dot -= 1 }
+    let stem: str = if dot > 1 { leaf[..dot - 1].clone() } else { leaf.clone() }
+    let there = std.path.join(s.dir, folder)
+    try {
+        let bytes = std.sys.Fs.read(file)?
+        std.sys.Fs.make_dir_all(there)?
+        // Another one may have had the same name.
+        let n: u64 = 1
+        let to = leaf.clone()
+        while std.sys.Fs.exists(std.path.join(there, to))? && std.sys.Fs.read(std.path.join(there, to))? != bytes {
+            n += 1
+            to = "$stem $n${leaf[stem.len()..]}"
+        }
+        std.sys.Fs.write(std.path.join(there, to), bytes)?
+        .Some("$folder/$to")
+    } catch {
+        std.sys.IoError { path, .. } => {
+            Window.note(std.bytes.of_str("$leaf can't be copied to ${if path.is_empty() { there } else { path }}"))
+            .None
+        }
+    }
+}
+
+/// Puts a picture or an .svg in the scene, upright.
+pub fn Showing.put_picture(mut s: Showing, file: str, x: f32, y: f32, exactly: bool, a: Args, now: u64) needs { Gpu, Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { GpuError } {
+    let .Some(copy) = s.bring(file, "Pictures") else { return }
+    let (at, size) = s.room_for(x, y, exactly, now)?
+    let p = s.params(s.view(now), s.width, s.height)
+    let leaf = std.path.file_name(copy) ?? "picture"
+    let word = std.text.join(words_of(leaf.split(".")[0]), "_")
+    let mesh = free_name(keys_of(child(s.plain, "meshes")), if word.is_empty() { "picture" } else { word })
+    let name = free_name(names_of(s.plain), mesh)
+    let svg = std.text.ascii_lower_str(copy).ends_with(".svg")
+    let tall = precise(size.to_f64() * 1.6)
+    // An .svg stands on its place, and a picture has its middle there.
+    if svg && p.frontal() { at.z -= tall.to_f32() * 0.5 }
+    // On a floor its feet should be down, not the empty edge below them.
+    let (wide, empty) = if svg { (1.0f64, 0.0f64) } else { s.stage.library.room_in(std.path.join(s.dir, copy)) }
+    if !p.frontal() { at.z -= (tall * empty).to_f32() }
+    let make = [
+        change(["meshes", mesh.clone()], "{\"drawing\": [{\"name\": \"all\", \"shape\": ${if svg { "\"svg\"" } else { "\"picture\"" }}, \"file\": ${quote(copy)}, \"size\": ${number(precise(tall * wide))}}]}")
+        change(["objects", name.clone()], "{\"name\": ${quote(name)}, \"shape\": ${quote(mesh)}, ${s.standing(p, at, size)}}")]
+    if s.make("Add ${said(name)}", name, make, a, now) { s.take(name) }
+}
+
+/// Gives the touched words another font, from a file.
+pub fn Showing.put_font(mut s: Showing, file: str, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let leaf = std.path.file_name(file) ?? file.clone()
+    let words: Vec<(str, str)> = []
+    let name = ""
+    if s.touch is .Some(t) {
+        name = t.name.clone()
+        if drawing_of(s.plain, name) is .Some(d) { words = texts_in(d.1) }
+    }
+    if words.len() == 0 {
+        Window.note(std.bytes.of_str("Select some text first, and $leaf becomes its font"))
+        return
+    }
+    let .Some(copy) = s.bring(file, "Fonts") else { return }
+    let .Some(d) = drawing_of(s.plain, name) else { return }
+    let (mesh, make) = own_mesh(s.written, s.plain, name, d.0)
+    let make = move make
+    for w in words { make.push(change(["meshes", mesh.clone(), "drawing", w.0.clone(), "font"], quote(copy))) }
+    let _ = s.make("Font of ${said(name)}", name, make, a, now)
+}
+
+// ---- Hands, seen from the front.
+
+/// Turns a thing like the hand of a clock, for someone in front of it.
+pub fn tilted_by(doc: std.json.Value, name: str, degrees: f64, step: f64) -> Vec<Change> {
+    let moving = track_of(doc, name, "rotation") is .Some(_)
+    altered(doc, name, "rotation", 0.0) { v =>
+        let y = v[1] + degrees
+        if step > 0.0 { y = std.f64.round(y / step) * step }
+        if !moving { y = y - 360.0 * std.f64.floor((y + 180.0) / 360.0) }
+        [v[0], tidy(y, 1), v[2]]
+    }
+}
+
+/// Whether a thing turns that way: one looks at its front, and it stands straight.
+pub fn turns_flat(p: Params, doc: std.json.Value, name: str) -> bool { p.frontal() && as_list(child(object_of(doc, name), "rotation"), 0.0)[2] == 0.0 }
+
+/// Where the foot of a thing goes for this pointer, across and up. `straight` keeps to one of the two.
+pub fn Pull.goal_in_front(q: Pull, fx: f32, fy: f32, straight: bool) -> math.Vec3 {
+    let .Some(m) = meets(q.p, fx, fy, q.foot, math.Vec3.Y) else { return q.by }
+    let (dx, dz) = (m.x - q.foot.x, m.z - q.foot.z)
+    if straight { if dx.abs() > dz.abs() { dz = 0.0 } else { dx = 0.0 } }
+    // What stands on something doesn't leave it by a slip of the hand.
+    if q.ground is .Some(_) && dz.abs() < CENTER_NEAR * 2.0 * q.p.cam_up.length() { dz = 0.0 }
+    v3(dx, q.by.y, dz)
+}
+
+/// The knobs of a thing seen from the front: one on a ring around its middle, one above it.
+priv fn front_knobs(p: Params, b: Box3, point: f32) -> Vec<f32> {
+    let c = b.center()
+    let size = b.size()
+    let half = std.f32.sqrt(size.x * size.x + size.z * size.z) * 0.5
+    // Next to something long, all of a ring would go through the whole picture.
+    let part = std.f32.min(1.6, 0.6 * p.cam_up.length() / std.f32.max(half, 1.0e-6))
+    let arc: Vec<f32> = []
+    let knob: (f32, f32) = (0.0, 0.0)
+    for k in 0u64..41 {
+        let angle = (k.to_f32() / 40.0 - 0.5) * part
+        let .Some(q) = place_of(p, c.add(v3(std.f32.cos(angle) * half, 0.0, std.f32.sin(angle) * half))) else { return [] }
+        arc.push(q.0)
+        arc.push(q.1)
+        if k == 20 { knob = q }
+    }
+    let .Some(top) = place_of(p, v3(c.x, c.y, b.max.z)) else { return [] }
+    let out: Vec<f32> = [knob.0, knob.1, top.0, top.1 - 34.0 * point, top.0, top.1 - 5.0 * point]
+    out.append_copy(arc)
+    out
+}
+
+/// Which way the pointer is from the middle of what turns, in degrees like a clock.
+priv fn clock_way(p: Params, x: f32, y: f32, middle: math.Vec3) -> f32 { if meets(p, x, y, middle, math.Vec3.Y) is .Some(m) { -std.f32.atan2(m.z - middle.z, m.x - middle.x) * 180.0 / std.f32.PI } else { 0.0 } }
+
+/// Goes on turning a thing like the hand of a clock, around its middle.
+pub fn Showing.pull_clock(mut s: Showing, mut q: Pull, e: Deed, step: f64, now: u64) {
+    let middle = q.foot.add(v3(0.0, 0.0, q.extent.z * 0.5))
+    let to = clock_way(q.p, e.x, e.y, middle)
+    q.degrees += to - q.last - 360.0 * std.f32.round((to - q.last) / 360.0)
+    q.last = to
+    let make = tilted_by(s.plain, q.name, q.degrees.to_f64(), step)
+    let o = object_of(s.plain, q.name)
+    if text(o, .Null, "anchor") != "bottom" && text(o, .Null, "on").is_empty() {
+        let was = as_list(child(o, "rotation"), 0.0)[1]
+        let turned = if step > 0.0 { (std.f64.round((was + q.degrees.to_f64()) / step) * step - was).to_f32() } else { q.degrees }
+        let at = s.scene_place(q.name).sub(middle)
+        for c in moved_by(s.plain, q.name, math.Quat.from_rotation_y(turned * std.f32.PI / 180.0).mul_vec3(at).sub(at), places_for(q.extent)) { make.push(c.clone()) }
+    }
+    s.try_out("Turn ${said(q.name)}", q.name, narrowed(move make, s.key_moment()), now)
+}

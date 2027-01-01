@@ -1,0 +1,1318 @@
+/// The window as a service, and what goes on in it: a picture that is rough while things move, and gets better as soon
+/// as they rest. This runs beside the window, never in it, so the window doesn't wait for the picture.
+namespace kiln
+
+/// What happened in the window. Places go from 0 to 1 across the picture, and ways are in picture heights.
+@repr(C)
+@derive(Copy)
+pub struct Deed { kind: u32 = 0, held: u32 = 0, x: f32 = 0.0, y: f32 = 0.0, dx: f32 = 0.0, dy: f32 = 0.0 }
+
+/// It is this many pixels now, `x` by `y`, and `dx` of them make a point.
+pub const SIZE: u32 = 1
+/// Hands move the picture: around, sideways, or nearer by `dx`, where 1 is e times as near.
+pub const TURN: u32 = 2
+pub const SLIDE: u32 = 3
+pub const NEARER: u32 = 4
+/// They want to look at what is there, or at what they touch if `held` is 1.
+pub const GO_TO: u32 = 5
+pub const HOME: u32 = 6
+pub const PLAY: u32 = 7
+/// To the moment `x`.
+pub const SEEK: u32 = 8
+pub const COPY_CAMERA: u32 = 9
+/// Whether anyone can see it: `x` is 1 or 0.
+pub const SEEN: u32 = 10
+/// Nobody needs the window any more. If `x` is 1, all that goes on in the background has to stop too.
+pub const CLOSED: u32 = 11
+/// A finger or button goes down, moves on by `dx` and `dy`, and lets go. `held` is 1 while shift is.
+pub const PRESS: u32 = 12
+pub const DRAG: u32 = 13
+pub const RELEASE: u32 = 14
+/// It came and went in one place.
+pub const TAP: u32 = 15
+/// Esc: out of whatever is going on.
+pub const BACK: u32 = 16
+/// Something on the card, by its number `held`, has the value `x` now, or for a colour `x`, `y`, `dx`. `dy` is 1 once it
+/// stays that way.
+pub const SET: u32 = 17
+/// They picked this ball, or want to see all of them.
+pub const BALL: u32 = 18
+pub const MORE: u32 = 19
+pub const NUMBERS: u32 = 20
+pub const DUPLICATE: u32 = 21
+pub const DELETE: u32 = 22
+pub const UNDO: u32 = 23
+pub const REDO: u32 = 24
+/// They want thing `held` of `THINGS` in the scene: at that place in the picture if `dy` is 1, else wherever there is room.
+pub const PUT: u32 = 25
+/// A new scene, another one, or this one under another name. The words say which. A file may be a model as well, which
+/// goes to that place if `dy` is 1.
+pub const NEW: u32 = 26
+pub const OPEN: u32 = 27
+pub const RENAME: u32 = 28
+/// They want to see all scenes.
+pub const SCENES: u32 = 29
+/// They say something to the agent, want it to stop, want another one, or to start over.
+pub const SAY: u32 = 30
+pub const STOP: u32 = 31
+pub const WHO: u32 = 32
+pub const FRESH: u32 = 33
+/// They want something made in the background: a film, a quick one, or a large picture, by `held`. And they want a job to
+/// stop, to go on, or to be forgotten. The words say which.
+pub const MAKE: u32 = 34
+pub const JOB: u32 = 35
+pub const COMPUTER: u32 = 36
+/// They open or close every detail, by `x`, go on to another part of the scene there, or set something. The words say
+/// which, and for a setting also what to, on a line of its own. `held` is what to do with it, and `dy` is 1 once it stays.
+pub const DETAILS: u32 = 37
+pub const SUBJECT: u32 = 38
+pub const FIELD: u32 = 39
+/// Six versions of what is touched: `held` says what they want. Pictures of them are `x` by `y`, or `x` is one of them.
+pub const SIX: u32 = 40
+/// Keys and curves of what moves, and the sun: `held` says what they want. It stays that way once `dy` is 1, except for a
+/// curve, whose four numbers are in `x`, `y`, `dx` and `dy`.
+pub const KEY: u32 = 41
+pub const SUN: u32 = 42
+/// Words for a text of the touched thing: `held` is its row. They stay once `dy` is 1.
+pub const WORDS: u32 = 43
+/// They pick up the pencil or put it down, by `held` 0, or are done with a line of corners, by 1.
+pub const PENCIL: u32 = 44
+/// They hold something as it is, or let go of it, by `x`: `held` of what the card has, or the setting that the words say.
+pub const HOLD: u32 = 45
+/// About a question of the agent, before and after, and drawing around something: `held` says what they want.
+pub const ASK: u32 = 46
+pub const COMPARE: u32 = 47
+pub const CIRCLE: u32 = 48
+/// How they want to see the scene, by `held`: with its light, with its light only while nothing moves, or plain.
+pub const VIEW: u32 = 49
+pub const VIEW_RENDERED: u32 = 0
+pub const VIEW_WHEN_STILL: u32 = 1
+pub const VIEW_PLAIN: u32 = 2
+/// As films without rays look, at full size and as fast as they play.
+pub const VIEW_FILM: u32 = 3
+/// Which keys to fly with are down now: `held` has them as `KEY_FORWARDS` and so on.
+pub const FLY: u32 = 50
+/// Another model for the agent, or how hard it thinks. The words say which.
+pub const MODEL: u32 = 51
+pub const EFFORT: u32 = 52
+/// Gets Intel's denoiser, or takes it away.
+pub const DENOISER: u32 = 53
+/// The scene's camera goes to where one looks from.
+pub const SET_CAMERA: u32 = 54
+/// About the sounds: `held` says what they want.
+pub const SOUND: u32 = 55
+/// About the shots of a film: `held` says what they want.
+pub const SHOT: u32 = 56
+/// About the titles over a film: `held` says what they want.
+pub const TITLING: u32 = 57
+/// They want to know where this spot is, and have it to paste.
+pub const SPOT: u32 = 58
+
+/// A window: `native/window.m` on a Mac, `native/gnome` on Linux. `open` and `run` are for the main thread, all others for any one other. They do
+/// nothing while no window is open.
+pub shareable extern service Window {
+    /// A window for a picture of this shape. A `quiet` one doesn't come to the front.
+    fn open(name: [u8], width: u32, height: u32, quiet: u32, mut err: [u8]) -> i32 = "kiln_window_open"
+    /// Comes back after `close`.
+    fn run() = "kiln_window_run"
+    fn close() = "kiln_window_close"
+    /// Waits for something to happen, but no longer than `ms`. Gives 1 if it did.
+    fn next(mut out: [Deed], ms: u32) -> i32 = "kiln_window_next"
+    /// Shows RGBA8 pixels, stretched to fill it. With `fade` they come gently.
+    fn show(pixels: [u8], width: u32, height: u32, fade: u32) -> i32 = "kiln_window_show"
+    /// How far the picture is, from 0 to 1.
+    fn progress(done: f32) = "kiln_window_progress"
+    /// Whether someone looks from elsewhere than the scene's camera.
+    fn away(yes: u32) = "kiln_window_away"
+    /// The moment shown. Without a `duration` there is nothing to play.
+    fn clock(time: f64, duration: f64, playing: u32) = "kiln_window_clock"
+    /// Says what is wrong, or that all is well again if there is no title.
+    fn say(title: [u8], text: [u8]) = "kiln_window_say"
+    /// Says something in passing.
+    fn note(text: [u8]) = "kiln_window_note"
+    /// Whether Intel's denoiser is here.
+    fn denoiser(here: u32) = "kiln_window_denoiser"
+    /// Draws a line around what is touched. `far` says how far each spot is from it, in twentieths of a point, and 255
+    /// is too far or inside. It goes to this part of the picture. Nothing takes the line away.
+    fn outline(far: [u8], width: u32, height: u32, x: f32, y: f32, wide: f32, tall: f32) = "kiln_window_outline"
+    /// Draws the knobs that turn and size a thing: where the two are, where the stem of the second starts, and the arc
+    /// that the first goes along. Nothing takes them away.
+    fn knobs(places: [f32]) = "kiln_window_knobs"
+    /// Shows the card that this JSON describes, beside that part of the picture, or takes it away. Then `x` is 1 if the
+    /// thing is still in hand. A card that is there
+    /// already stays where it is.
+    fn card(json: [u8], x: f32, y: f32, wide: f32, tall: f32) = "kiln_window_card"
+    /// What ball `id` looks like, as RGBA8.
+    fn ball(id: u32, pixels: [u8], width: u32, height: u32) = "kiln_window_ball"
+    /// What can be undone and done again, by name.
+    fn steps(undo: [u8], redo: [u8]) = "kiln_window_steps"
+    /// The words that came with what happened last, and how many bytes they have.
+    fn words(mut out: [u8]) -> i32 = "kiln_window_words"
+    /// Makes it the window of an app, with its tools and menus.
+    fn furnish() = "kiln_window_furnish"
+    /// Shows the scenes that this JSON lists.
+    fn scenes(json: [u8]) = "kiln_window_scenes"
+    fn retitle(name: [u8]) = "kiln_window_retitle"
+    /// Shows the conversation with the agent that this JSON has.
+    fn talk(json: [u8]) = "kiln_window_talk"
+    /// Shows what the agent is thinking ("thought") or saying ("mate") right now.
+    fn live(who: [u8], text: [u8]) = "kiln_window_live"
+    /// Shows what is being made in the background, as this JSON has it, and the last frame of one, as a .png.
+    fn jobs(json: [u8]) = "kiln_window_jobs"
+    fn frame(job: [u8], png: [u8]) = "kiln_window_frame"
+    /// Which computers there are to make things on, and which is chosen, as this JSON has it.
+    fn computers(json: [u8]) = "kiln_window_computers"
+    /// Starts the background Kiln: this program, for things in this folder.
+    fn rouse(program: [u8], memory: [u8]) = "kiln_window_rouse"
+    /// Saves the picture that is shown as a small .jpg.
+    fn keep(path: [u8]) = "kiln_window_keep"
+    /// Shows every detail, as this JSON has it, and where in the picture each thing is: from the left, from the top, and
+    /// how wide and tall.
+    fn details(json: [u8]) = "kiln_window_details"
+    fn sights(places: [f32]) = "kiln_window_sights"
+    /// Shows six versions to choose from, by the names that this JSON has, or takes them away. Then what one of them looks
+    /// like, as RGBA8.
+    fn six(json: [u8]) = "kiln_window_six"
+    fn tile(which: u32, pixels: [u8], width: u32, height: u32) = "kiln_window_tile"
+    /// Shows the keys of what one has in hand on the strip, as this JSON has it.
+    fn course(json: [u8]) = "kiln_window_course"
+    /// Frame `which` of `many` on the strip, as RGBA8.
+    fn still(which: u32, many: u32, pixels: [u8], width: u32, height: u32) = "kiln_window_still"
+    /// Plays this sound over and over from moment `first` on, two numbers for each of 48000 moments in a second. None at
+    /// all makes it quiet.
+    fn sound(heard: [f32], first: u64) = "kiln_window_sound"
+    /// Shows the sound under the strip, as this JSON has it: first all of it as heights from 0 to 255, then what is picked.
+    fn lanes(json: [u8], shapes: [u8]) = "kiln_window_lanes"
+    /// Shows the shots of a film over the strip, as this JSON has them, or the film that one can go back to.
+    fn shots(json: [u8]) = "kiln_window_shots"
+    /// Draws the way of a thing: how many keys it has, their places, and those of the dots between them.
+    fn way(places: [f32], picked: i32) = "kiln_window_way"
+    /// Draws dots that hands can take hold of: where each is and how it looks, by threes. Lines go under them, by the
+    /// places of both ends.
+    fn dots(spots: [f32], lines: [f32]) = "kiln_window_dots"
+    /// Draws the line that a hand is making, before it is in the picture: its places, its colour, and how wide it is in
+    /// points. `how` is 1 for one that goes around, and 2 more for one that gets filled.
+    fn ink(places: [f32], red: f32, green: f32, blue: f32, wide: f32, how: u32) = "kiln_window_ink"
+    /// Shows the questions of an agent, as this JSON has them, and where each belongs in the picture.
+    fn asks(json: [u8]) = "kiln_window_asks"
+    fn ask_spots(places: [f32]) = "kiln_window_ask_spots"
+    /// Compares with another moment, as this JSON has it, or stops that. Then the picture of that moment, as in `show`.
+    fn compare(json: [u8]) = "kiln_window_compare"
+    fn before(pixels: [u8], width: u32, height: u32, fade: u32) -> i32 = "kiln_window_before"
+    /// Whether the pencil is in hand, by 1, or only a line around something is drawn, by 2. No movement is left out then.
+    fn pencil(yes: u32) = "kiln_window_pencil"
+    /// Draws the sundial: the sun, the middle, 73 places around and 37 along the day. Then what there is to say about the
+    /// light, as JSON. No text says that nothing changed, and an empty one takes all of it away.
+    fn sun(json: [u8], places: [f32]) = "kiln_window_sun"
+    /// Whether the scene is a `flat` one, where one gets around differently, and whether it was just opened.
+    fn ways(flat: u32, opened: u32) = "kiln_window_ways"
+    /// Puts text on the clipboard.
+    fn copy(text: [u8]) = "kiln_window_copy"
+    /// Has the button for that show another way to see the scene.
+    fn view(which: u32) = "kiln_window_view"
+    /// Saves what the window looks like as a .png.
+    fn shot(path: [u8], mut err: [u8]) -> i32 = "kiln_window_shot"
+}
+
+/// How long a picture may take while things move, and how long the GPU may be busy at a time while they rest, so that
+/// the next movement doesn't have to wait.
+const FRAME_NANOS: u64 = 15_000_000
+const BITE_NANOS: u64 = 8_000_000
+/// Still for this long means that the hands have stopped.
+pub const REST_NANOS: u64 = 70_000_000
+pub const FLIGHT_NANOS: u64 = 380_000_000
+/// How often to see whether files changed.
+const LOOK_NANOS: u64 = 250_000_000
+/// Sizes of rough pictures go in steps of this many to a halving of width and height. The roughest has a long side of `ROUGHEST`.
+const STEPS_PER_HALF: f32 = 4.0
+const ROUGHEST: u32 = 640
+/// Where even that takes longer than `SLOW_NANOS`, it may shrink to `SMALLEST`: a small graphics chip had better be blurry
+/// than stand still.
+const SMALLEST: u32 = 320
+const SLOW_NANOS: u64 = 45_000_000
+/// More pixels than this don't show, and take a lot of memory.
+const MOST_PIXELS: f32 = 4_200_000.0
+
+/// A file that the scene is made of, as it was when it was read.
+pub struct Origin { path: str, there: bool = false, modified: i64 = 0, len: u64 = 0 }
+
+@derive(Copy)
+priv struct Flight { from_: View, to: Option<View>, start: u64 }
+
+/// A still picture in the making: `at` of its `units` are done, and then every pixel has `goal` samples.
+priv struct Still { p: Params, effort: Effort, goal: u32 = 1, units: Vec<Unit> = [], at: u64 = 0, batch: u64 = 256, spent: u64 = 0 }
+
+/// Everything the window shows and how it looks at it.
+pub struct Showing {
+    stage: Stage
+    job: Job
+    /// Every file in it, the scene's own first.
+    sources: Vec<Origin>
+    scene: Scene
+    world: World
+    /// Where the scene's camera is, and where one looks from by hand instead.
+    camera: View
+    own: Option<View> = .None
+    flight: Option<Flight> = .None
+    /// What the hands hold, since which movement, and when they last moved.
+    pivot: Option<math.Vec3> = .None
+    grip: Deed = Deed {}
+    moved: u64 = 0
+    /// The keys that one flies with, and what the window knows of how to get around: 0 is nothing yet.
+    wings: Wings = Wings {}
+    ways: u32 = 0
+    width: u32 = 0
+    height: u32 = 0
+    /// How rough pictures are while things move: 0 is not at all.
+    rough: f32 = 6.0
+    /// How it shows the scene: `VIEW_RENDERED`, `VIEW_WHEN_STILL`, `VIEW_PLAIN` or `VIEW_FILM`.
+    light: u32 = 0
+    /// Whether hands changed something since the light around was made that `VIEW_FILM` goes by.
+    relight: bool = false
+    /// For rough pictures: what the last one was of, when that was, how many there were, how many of them went on with
+    /// the light of the one before, and whether anything but the camera changed since.
+    was: Option<Params> = .None
+    sketched: u64 = 0
+    shown: u32 = 0
+    in_a_row: u32 = 0
+    changed: bool = true
+    /// Where everything stood in it, and how many corners there were.
+    places: Vec<Option<math.Transform>> = []
+    corners: u64 = 0
+    /// Whether the last of them was followed by a finer one.
+    crisp: bool = false
+    /// How long they take on average, and which one was the first of this size.
+    pace: f32 = 0.0
+    /// The long side that no picture gets smaller than here.
+    least: f32 = 640.0
+    resized: u32 = 0
+    /// Whether a rough picture is due, and the still one that comes after.
+    due: bool = true
+    still: Option<Still> = .None
+    finished: bool = false
+    /// How long Intel's denoiser takes for a thousand pixels, in nanoseconds. The first time it has to get ready too.
+    sieving: u64 = 600_000
+    /// Whether the GPU has yet to get the world.
+    unsent: bool = true
+    samples: u32 = 0
+    stops: Option<f32> = .None
+    time: f64 = 0.0
+    /// When playing began, had it begun at the first moment.
+    playing: Option<u64> = .None
+    seen: bool = true
+    looked: u64 = 0
+    /// When to read a scene again that had a mistake. Someone may have been in the middle of writing it.
+    doubt: Option<u64> = .None
+    complaining: bool = false
+    closed: bool = false
+    /// Whether what goes on in the background has to end with the window.
+    stop_all: bool = false
+    /// Triangles after the first reading. Edits only ever add some.
+    first_load: u64 = 0
+    /// The scene as it is written, and what that means together with the command line.
+    written: str = ""
+    plain: std.json.Value = .Null
+    dir: str = "."
+    /// Pixels in a point.
+    density: f32 = 1.0
+    touch: Option<Touch> = .None
+    press: Option<Deed> = .None
+    pull: Option<Pull> = .None
+    trial: Option<Trial> = .None
+    /// What can be undone, and done again.
+    steps: Vec<Step> = []
+    undone: Vec<Step> = []
+    /// Whether one's place is only held on to while a thing changes, because the scene's camera goes along with that.
+    pinned: bool = false
+    /// Whether the picture shows the scene as it is now.
+    posed: bool = true
+    slices: Slices = Slices {}
+    /// Whether the line around the thing is there in full detail, and the card.
+    marked: bool = false
+    card_out: bool = false
+    /// Whether the thing went elsewhere since, and the card may be in its way.
+    recard: bool = false
+    knobs: Vec<f32> = []
+    /// Materials with a ball, as they are written, and those that still wait for theirs.
+    balls: Vec<str> = []
+    unpainted: Vec<u64> = []
+    painted: Vec<u64> = []
+    /// Whether cards show numbers to begin with.
+    digits: bool = false
+    /// What an agent is asked to do right now, in quotes, and how often one was asked.
+    guest: str = ""
+    guest_turn: u64 = 0
+    /// What hands did since an agent last heard of it.
+    news: Vec<str> = []
+    /// Whether every detail is open, what it is about if nothing is touched, and what the window knows of that so far.
+    detailed: bool = false
+    subject: Vec<str> = []
+    format: std.json.Value = .Null
+    stale: bool = false
+    told: u64 = 0
+    told_text: str = ""
+    sighted: bool = false
+    /// Versions to choose from, and how many times there were others.
+    six: Option<Choice> = .None
+    /// How many times other looks were asked for.
+    looks: u64 = 0
+    rolls: u64 = 0
+    /// What moves, the frames of the film, and the sun if someone has it in hand.
+    course: Course = Course {}
+    reel: Reel = Reel {}
+    dial: Option<Dial> = .None
+    tune: Tune = Tune {}
+    /// A film that is cut from scenes, and which of its shots is on. Then the scene and its job are those of that shot.
+    film: Option<Montage> = .None
+    shot: u64 = 0
+    cutter: Splicing = Splicing {}
+    /// Whether whoever put words in is about to type them.
+    to_write: bool = false
+    /// Dots over the picture that hands can take hold of, and the pencil.
+    dots: Vec<Dot> = []
+    pencil: Pencil = Pencil {}
+    /// Drawings that are drawn again and again only while hands are at them.
+    loose: Vec<str> = []
+    /// How far each part of the open model shows from where it is, while they are spread out.
+    spread: Vec<(str, math.Vec3)> = []
+    /// Of the open model, if its place says where its foot is: how far from there its origin is.
+    stood: Option<(str, math.Vec3)> = .None
+    /// How many cells along its longest side a model can have while hands change it.
+    roughly: f32 = 36.0
+    /// Whether the card has yet to say something else about what is in hand inside of a thing.
+    inner_card: bool = false
+    /// Where a figure can be pulled, and which model that is about.
+    grips: Vec<Pullable> = []
+    grips_of: u64 = std.u64.MAX
+    /// What was set by hand, as places in the scene, and the file that has them.
+    mine: Vec<Vec<str>> = []
+    mine_at: str = ""
+    /// What an agent wants to know, where that was shown, and the scene as it was before someone looked at an answer.
+    asked: Vec<Question> = []
+    asked_at: Vec<f32> = []
+    peeked: Option<Peeked> = .None
+    /// What was last asked of an agent, and the scene before that, and the scene when it was opened.
+    asked_before: Option<(str, str)> = .None
+    first_text: str = ""
+    compare: Option<Compare> = .None
+    /// Whether hands are about to draw around something, the line so far, and what was inside.
+    circling: bool = false
+    loop_: Vec<(f32, f32)> = []
+    circle: Option<Circle> = .None
+    recircled: bool = false
+}
+
+/// Every string in a document that could be the name of a file.
+priv fn files_in(v: std.json.Value, dir: str, mut out: Vec<str>) {
+    if v.as_str() is .Some(s) {
+        for end in [".glb", ".obj", ".png", ".jpg", ".jpeg", ".hdr", ".svg", ".ttf", ".otf"] { if s.ends_with(end) { out.push(std.path.join(dir, s)) } }
+        if is_heard(s) || is_clip(s) { out.push(std.path.join(dir, s)) }
+    } else if v.is_array() {
+        for i in 0..v.len() { if v.at_view(i) is .Some(x) { files_in(x, dir, mut out) } }
+    } else if v.is_object() {
+        for k in keys_of(v) { files_in(child(v, k), dir, mut out) }
+        // When the words of a voice are said.
+        let words = text(child(v, "voice"), .Null, "words")
+        if words.ends_with(".json") { out.push(std.path.join(dir, words)) }
+    }
+}
+
+priv fn source(path: str) -> Origin needs { std.sys.Fs } {
+    let s = try { Option.Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+    if s is .Some(f) { Origin { path: path.clone(), there: true, modified: f.modified.ns, len: f.len } } else { Origin { path: path.clone() } }
+}
+
+/// The files that a scene is made of. A scene from standard input has no `path`.
+pub fn sources_of(path: Option<str>, doc: std.json.Value, dir: str) -> Vec<Origin> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    if path is .Some(p) { names.push(p.clone()) }
+    if is_montage(doc) {
+        for f in scenes_in(doc, dir) { names.push(f.clone()) }
+        files_in(gathered(doc, dir) catch { Issue { .. } => doc.clone() }, dir, mut names)
+    } else { files_in(doc, dir, mut names) }
+    [source(n) for n in names]
+}
+
+/// Whether a file changed since, and whether that was another one than the scene's own.
+priv fn Showing.changes(s: Showing) -> (bool, bool) needs { std.sys.Fs } {
+    let any = false
+    let others = false
+    for i in 0..s.sources.len() {
+        let now = source(s.sources[i].path)
+        // Someone may be just about to put the new one there.
+        if !now.there || now.modified == s.sources[i].modified && now.len == s.sources[i].len { continue }
+        any = true
+        // Scenes that a film is cut from are read anew anyway.
+        if i > 0 && !(s.film is .Some(_) && s.sources[i].path.ends_with(".json")) { others = true }
+    }
+    (any, others)
+}
+
+/// `written` is the text of the scene, and `plain` what it means.
+pub fn show_job(move stage: Stage, move job: Job, move sources: Vec<Origin>, time: f64, written: str, plain: std.json.Value) -> Showing needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let st = move stage
+    let (scene, world, camera) = st.moment(job, time)?
+    let first_load = st.geometry.tris.len()
+    let job_dir = job.script.dir.clone()
+    let plain = noted(plain, job.script.ties)
+    Showing { stage: move st, stops: job.stops, job: move job, sources: move sources, scene: move scene, world: move world, camera, time, first_load, first_text: written.clone(), written: written.clone(), plain: plain.clone(), dir: job_dir, slices: Slices { owed: true } }
+}
+
+/// Where the picture is seen from right now.
+pub fn Showing.view(s: Showing, now: u64) -> View {
+    let goal = s.own ?? s.camera
+    let v = if s.flight is .Some(f) { f.from_.toward(f.to ?? s.camera, std.num.min(now - std.num.min(f.start, now), FLIGHT_NANOS).to_f32() / FLIGHT_NANOS.to_f32()) } else { goal }
+    v
+}
+
+pub fn Showing.aspect(s: Showing) -> f32 { s.width.to_f32() / std.num.max(s.height, 1).to_f32() }
+
+/// What the GPU has to know for a picture of this size, seen from `v`.
+pub fn Showing.params(s: Showing, v: View, w: u32, h: u32) -> Params {
+    s.world.params(s.scene, v.in_shape(s.job.width.to_f32() / s.job.height.to_f32(), w.to_f32() / h.to_f32()), w, h)
+}
+
+/// The size of a picture that is `rough` steps smaller than the window. Whole tiles don't waste any work.
+pub fn Showing.size(s: Showing, rough: f32) -> (u32, u32) {
+    let full = std.f32.min(std.f32.sqrt(MOST_PIXELS / std.f32.max(s.width.to_f32() * s.height.to_f32(), 1.0)), 1.0)
+    let k = full * std.f32.exp2(-rough / STEPS_PER_HALF)
+    let long = std.num.max(s.width, s.height).to_f32()
+    k = std.f32.min(std.f32.max(k, s.least / long), full)
+    (std.num.max((s.width.to_f32() * k / 8.0 + 0.5).to_u32(), 1) * 8, std.num.max((s.height.to_f32() * k / 8.0 + 0.5).to_u32(), 1) * 8)
+}
+
+/// How rough a picture gets at most, in steps. Where light is rougher than edges it takes twice as many.
+priv fn Showing.most_rough(s: Showing, alike: bool) -> f32 {
+    std.f32.log2(std.f32.max(std.num.max(s.width, s.height).to_f32() / s.least, 1.0)) * STEPS_PER_HALF * (if alike { 1.0 } else { 2.0 })
+}
+
+/// Finds what is at a place in the picture: the point, and which thing.
+pub fn Showing.hit(s: Showing, x: f32, y: f32, now: u64) -> Option<First> needs { Gpu } fails { GpuError } {
+    let f = look(s.params(s.view(now), s.width, s.height).part_of(x, y, x, y, 1, 1))?[0]
+    if f.object == NOTHING { .None } else { .Some(f) }
+}
+
+/// What the picture turns around: the touched thing, or all the scene is about, or whatever is in the middle of the
+/// picture if that isn't in sight as a whole. So it stays the same wherever the hand is.
+priv fn Showing.hub(s: Showing, now: u64) -> math.Vec3 needs { Gpu } fails { GpuError } {
+    let v = s.view(now)
+    let p = s.params(v, s.width, s.height)
+    if s.touched() is .Some(i) {
+        let b = s.world.things[i].bounds
+        if !s.world.things[i].is_plane && !empty_box(b) && place_of(p, b.center()) is .Some(q) && q.0 > -0.1 && q.0 < 1.1 && q.1 > -0.1 && q.1 < 1.1 { return b.center() }
+    }
+    let all = s.world.subject(s.scene.camera.frame)
+    let whole = true
+    for i in 0u64..8 { if place_of(p, all.corner(i)) is .Some(q) { if q.0 < -0.3 || q.0 > 1.3 || q.1 < -0.3 || q.1 > 1.3 { whole = false } } else { whole = false } }
+    if whole { return all.center() }
+    let fwd = axes(v).fwd
+    let away = v.look_at.sub(v.position).length()
+    if s.hit(0.5, 0.5, now)? is .Some(f) {
+        // Around the far end of a floor nobody wants to go.
+        let far = f.p.sub(v.position).length()
+        if !(f.object.to_u64() < s.world.things.len() && s.world.things[f.object.to_u64()].is_plane) || far < std.f32.max(away, 0.1) * 3.0 { return f.p }
+    }
+    v.position.add(fwd.scale(away))
+}
+
+/// What hands that move the picture sideways or nearer hold on to: the thing under them.
+priv fn Showing.hold(s: Showing, e: Deed, now: u64) -> math.Vec3 needs { Gpu } fails { GpuError } {
+    let v = s.view(now)
+    let middle = s.world.subject(s.scene.camera.frame).center()
+    let fwd = v.look_at.sub(v.position).normalize_or_zero()
+    let away = middle.sub(v.position).dot(fwd)
+    if s.hit(e.x, e.y, now)? is .Some(f) {
+        let far = f.p.sub(v.position).length()
+        let floor = f.object.to_u64() < s.world.things.len() && s.world.things[f.object.to_u64()].is_plane
+        // Nobody wants to go to the far end of a floor.
+        if !floor || far < std.f32.max(away, 0.1) * 3.0 { return f.p }
+    }
+    // Nothing there. As far away as what the scene is about, unless that is behind.
+    if away > 0.001 { return point_at(s.params(v, 8, 8), e.x, e.y, away) }
+    v.look_at
+}
+
+/// Makes the view one's own, and says that the picture has to change.
+pub fn Showing.look_from(mut s: Showing, v: View, now: u64) needs { Window } {
+    if s.own is .None || s.pinned { Window.away(1) }
+    s.pinned = false
+    s.hide_card()
+    s.own = .Some(v)
+    s.flight = .None
+    s.moved = now
+    s.disturb()
+}
+
+pub fn Showing.disturb(mut s: Showing) {
+    s.sighted = false
+    s.due = true
+    s.still = .None
+    s.finished = false
+}
+
+pub fn Showing.fly(mut s: Showing, to: Option<View>, now: u64) needs { Window } {
+    s.pinned = false
+    s.hide_card()
+    s.flight = .Some(Flight { from_: s.view(now), to, start: now })
+    s.own = to
+    Window.away(if to is .Some(_) { 1 } else { 0 })
+    s.disturb()
+}
+
+/// The camera as a scene has it.
+pub fn View.told(v: View) -> str {
+    let p = v.position
+    let q = v.look_at
+    "\"camera\": {\"position\": [${number(short(p.x))}, ${number(short(p.y))}, ${number(short(p.z))}], \"look_at\": [${number(short(q.x))}, ${number(short(q.y))}, ${number(short(q.z))}], \"fov\": ${number(short(v.fov))}${if v.tall > 0.0 { ", \"flat\": true, \"tall\": ${number(short(v.tall))}" } else { "" }}}"
+}
+
+priv fn spot(p: math.Vec3) -> str { "[${number(short(p.x))}, ${number(short(p.y))}, ${number(short(p.z))}]" }
+
+/// What makes this view the camera of a scene. None if the camera moves over time, as its keys would go on counting.
+pub fn View.as_camera(v: View, doc: std.json.Value) -> Option<Vec<Change>> {
+    let was = child(doc, "camera")
+    for t in keys_of(child(doc, "animate")) { if t.starts_with("camera.") { return .None } }
+    let flat = v.tall > 0.0
+    let out: Vec<Change> = []
+    // These say where it is in other ways, or go on top of that.
+    for k in ["frame", "from", "orbit", "zoom", "pan"] { if !child(was, k).is_null() { out.push(Change { path: ["camera", k.clone()], text: .None }) } }
+    if !flat { for k in ["flat", "tall"] { if !child(was, k).is_null() { out.push(Change { path: ["camera", k.clone()], text: .None }) } } }
+    out.push(change(["camera", "position"], spot(v.position)))
+    out.push(change(["camera", "look_at"], spot(v.look_at)))
+    if flat {
+        out.push(change(["camera", "flat"], "true"))
+        out.push(change(["camera", "tall"], number(short(v.tall))))
+    } else { out.push(change(["camera", "fov"], number(short(v.fov)))) }
+    // What it was sharp at may be somewhere else now.
+    if !child(was, "focus_distance").is_null() { out.push(change(["camera", "focus_distance"], number(short(v.focus)))) }
+    .Some(out)
+}
+
+/// The same as the fields of a `--shot`.
+pub fn View.as_shot(v: View) -> str {
+    let p = v.position
+    let q = v.look_at
+    "position=[${number(short(p.x))},${number(short(p.y))},${number(short(p.z))}] look_at=[${number(short(q.x))},${number(short(q.y))},${number(short(q.z))}] fov=${number(short(v.fov))}${if v.tall > 0.0 { " flat=true tall=${number(short(v.tall))}" } else { "" }}"
+}
+
+/// Does what the hands ask for.
+pub fn Showing.act(mut s: Showing, e: Deed, now: u64) needs { Gpu, Window } fails { GpuError } {
+    if e.kind == SIZE {
+        let (w, h) = (std.num.max(e.x.to_u32(), 1), std.num.max(e.y.to_u32(), 1))
+        if w == s.width && h == s.height { return }
+        s.width = w
+        s.height = h
+        s.density = std.f32.max(e.dx, 1.0)
+        s.moved = now
+        s.hide_card()
+        s.disturb()
+    } else if e.kind == TURN || e.kind == SLIDE || e.kind == NEARER {
+        if s.width == 0 { return }
+        if e.kind == TURN && s.view(now).tall == 0.0 && s.wings.looks(now) {
+            // Goes on like that for as long as the fingers do.
+            s.wings.until = now + LOOK_ON_NANOS
+            s.pivot = .None
+            s.look_from(s.view(now).looked(s.scene.camera.up, e.dx, e.dy), now)
+            return
+        }
+        // One movement holds one point from beginning to end.
+        let same = s.grip.kind == e.kind && (s.grip.x - e.x).abs() < 0.01 && (s.grip.y - e.y).abs() < 0.01 && now - s.moved < 300_000_000
+        if !same || s.pivot is .None { s.pivot = .Some(if e.kind == TURN { s.hub(now)? } else { s.hold(e, now)? }) }
+        s.grip = e
+        let v = s.view(now)
+        let at = s.pivot ?? v.look_at
+        s.look_from(if e.kind == TURN { v.around(at, s.scene.camera.up, -e.dx * 180.0, -e.dy * 180.0) } else if e.kind == SLIDE { v.slid(at, e.dx, e.dy) } else { v.nearer(at, std.f32.exp(-std.f32.clamp(e.dx, -2.0, 2.0))) }, now)
+    } else if e.kind == GO_TO {
+        if s.width == 0 { return }
+        let to: Option<View> = .None
+        let there: Option<u64> = if e.held == 1 { s.touched() } else if s.hit(e.x, e.y, now)? is .Some(f) { .Some(f.object.to_u64()) } else { .None }
+        if there is .Some(i) && i < s.world.things.len() && !s.world.things[i].is_plane && !empty_box(s.world.things[i].bounds) {
+            let own = s.job.width.to_f32() / s.job.height.to_f32()
+            to = .Some(s.view(now).onto(s.world.things[i].bounds, std.f32.min(own, s.aspect())))
+        } else if e.held == 1 { return }
+        s.fly(to, now)
+    } else if e.kind == HOME { if s.own is .Some(_) { s.fly(.None, now) } } else if e.kind == PLAY {
+        if !s.job.script.moves { return }
+        s.playing = if s.playing is .Some(_) { .None } else { .Some(now - (s.time * 1.0e9).to_u64()) }
+        // A film never waits for a picture to be finished, so there is nothing to say about that.
+        if s.playing is .Some(_) {
+            Window.progress(1.0)
+            s.hide_card()
+            s.unmark()
+        }
+        s.stir()
+        s.disturb()
+        s.tell_time()
+    } else if e.kind == SEEK {
+        s.playing = .None
+        s.recard = true
+        s.stir()
+        s.time = std.f64.clamp(e.x.to_f64(), 0.0, s.job.script.duration)
+        s.moved = now
+        s.disturb()
+        s.tell_time()
+    } else if e.kind == COPY_CAMERA { Window.copy(std.bytes.of_str(s.view(now).told())) } else if e.kind == SEEN {
+        s.seen = e.x > 0.5
+        if !s.seen { s.wings = Wings {} }
+    } else if e.kind == CLOSED {
+        s.closed = true
+        s.stop_all = e.x > 0.5
+    }
+}
+
+pub fn Showing.tell_time(s: Showing) needs { Window } {
+    if s.job.script.moves { Window.clock(s.time, s.job.script.duration, if s.playing is .Some(_) { 1 } else { 0 }) } else { Window.clock(0.0, 0.0, 0) }
+}
+
+/// The light of the picture so far, once it is smooth, as pixels in the window. `spent` is how long that light took.
+priv fn Showing.reveal(mut s: Showing, p: Params, spent: u64) needs { Gpu, Window, std.sys.Clock, std.tasks.Tasks } fails { GpuError } {
+    let err: [u8; 512] = [0; 512]
+    if s.scene.render.denoise {
+        // Nobody can do anything while Intel's is at it, so it has to be worth the wait.
+        let pixels = p.width.to_u64() * p.height.to_u64()
+        let worth = s.finished || s.sieving * pixels / 1000 < spent / 4
+        let t = std.sys.Clock.now()
+        let by = Gpu.denoise(if worth { QUICK_LOOK } else { OWN_WAY }, mut err)
+        if by < 0 { fail GpuError { message: message(err) } }
+        if by == 1 { s.sieving = (std.sys.Clock.now() - t) * 1000 / std.num.max(pixels, 1) }
+    }
+    s.expose(p, true)
+    s.show_pixels(p, s.stops ?? 0.0, true)?
+}
+
+/// Finds out how bright the picture has to be, from the light on the film.
+priv fn Showing.expose(mut s: Showing, p: Params, gently: bool) needs { Gpu, std.tasks.Tasks } {
+    let r = s.scene.render
+    let stops = s.job.stops ?? r.exposure
+    if s.job.stops is .None && r.auto_exposure {
+        let film: Vec<f32> = Vec.filled(p.width.to_u64() * p.height.to_u64() * 4, 0.0)
+        Gpu.film(mut film)
+        if gently && !r.denoise && s.still is .Some(k) { k.effort.average(mut film) }
+        stops = auto_exposure(film)
+        // Eyes take a moment as well.
+        if !gently && s.stops is .Some(was) { stops = was + (stops - was) * 0.2 }
+    }
+    s.stops = .Some(stops)
+}
+
+/// Shows what is on the film, in the look of the scene.
+priv fn Showing.show_pixels(mut s: Showing, p: Params, stops: f32, gently: bool) needs { Gpu, Window, std.tasks.Tasks } fails { GpuError } {
+    let square = (8.0 * s.density * p.width.to_f32() / std.num.max(s.width, 1).to_f32()).to_u32()
+    let out = pixels_of(s.scene, s.time, p, stops, !gently, square, mut s.job.colors)?
+    s.lay_over(mut out, p.width, p.height)
+    if Window.show(out, p.width, p.height, (if gently { 1 } else { 0 }) | (if s.scene.look.pixel > 1 { 2 } else { 0 })) != 0 { fail GpuError { message: "out of memory for the window's picture" } }
+}
+
+/// Whether there is only a plain picture now, without any light.
+pub fn Showing.is_plain(s: Showing, still: bool) -> bool { s.light == VIEW_PLAIN || s.light == VIEW_WHEN_STILL && !still && !s.scene.look.is_drawn() }
+
+/// Whether it shows as in a film without rays.
+pub fn Showing.is_filmed(s: Showing) -> bool { s.light == VIEW_FILM && !s.scene.look.is_drawn() }
+
+/// Makes that picture.
+priv fn Showing.show_filmed(mut s: Showing, p: Params, gently: bool) needs { Gpu, Window, std.sys.Clock, std.tasks.Tasks } fails { GpuError } {
+    s.was = .None
+    let _ = s.stage.fast(s.world, s.scene, p, std.f32.exp2(s.job.stops ?? s.scene.render.exposure))?
+    s.expose(p, false)
+    s.show_pixels(p, s.stops ?? 0.0, gently)?
+}
+
+/// A plain picture of what was sent.
+pub fn plain_pixels(p: Params) -> Vec<u8> needs { Gpu } fails { GpuError } {
+    let err: [u8; 512] = [0; 512]
+    let p = p
+    p.clear = 0
+    if Gpu.begin(p.width, p.height) != 0 { fail GpuError { message: "a ${p.width}x${p.height} picture doesn't fit in GPU memory" } }
+    if Gpu.solid(p, mut err) != 0 { fail GpuError { message: message(err) } }
+    developed(p, 1.0, 0)?
+}
+
+/// Finds the light for a rough picture, as one of a third of `size` with one sample for each pixel, and what the pictures
+/// before have found: `memory` of them at most, where `was` is the last one, and `placed` where each instance stood then
+/// if any moved. Gives the size and place it is for. `sharpened` makes the picture of it.
+pub fn light_for(p: Params, size: (u32, u32), was: [Params], placed: [math.Transform], memory: u32, seed: u32) -> Params needs { Gpu, std.sys.Clock } fails { GpuError } {
+    let q = p
+    q.width = std.num.max((size.0 + 12) / 24, 1) * 8
+    q.height = std.num.max((size.1 + 12) / 24, 1) * 8
+    // The larger picture knows what is where, so this one only looks at the middle of its pixels, and no lens blurs them.
+    q.tent = 2
+    q.lens_radius = 0.0
+    q.guides = 1
+    q.memory = memory
+    q.seed = p.seed ^ (seed & 0xffff) * 0x9e37
+    if Gpu.begin(q.width, q.height) != 0 { fail GpuError { message: "a ${q.width}x${q.height} picture doesn't fit in GPU memory" } }
+    let err: [u8; 512] = [0; 512]
+    if Gpu.recall(q, was, placed, mut err) != 0 { fail GpuError { message: message(err) } }
+    q
+}
+
+pub fn sharpened(p: Params) needs { Gpu } fails { GpuError } {
+    let p = p
+    // From here on, a lamp that matters more takes the place of the sun.
+    if p.key_who != 0 {
+        p.sun_pick = 1.0
+        p.sun_radiance = p.key_radiance
+    }
+    let err: [u8; 512] = [0; 512]
+    if Gpu.sharpen(p, mut err) != 0 { fail GpuError { message: message(err) } }
+}
+
+/// A quick picture of a size that hands don't have to wait for. The last one, once they rest, may take a little longer.
+priv fn Showing.sketch(mut s: Showing, now: u64, resting: bool) needs { Gpu, Window, std.sys.Clock, std.tasks.Tasks } fails { GpuError } {
+    let drawn = s.scene.look.is_drawn()
+    let filmed = s.is_filmed()
+    // Pixel art isn't more work than a rough picture, and has only one size.
+    let plain = s.is_plain(false)
+    let rough = if resting { std.f32.max(s.rough - STEPS_PER_HALF, 0.0) } else { s.rough }
+    // Edges show more than light does, so that gets rough first.
+    let light = s.size(rough)
+    let (rw, rh) = s.size(if s.scene.look.pixel > 1 && !plain { 0.0 } else if plain || drawn || filmed { rough } else { rough * 0.5 })
+    s.shown += 1
+    let (w, h) = if plain { (rw, rh) } else { s.made_size(s.scene.look, rw, rh) }
+    let p = s.params(s.view(now), w, h)
+    let t = std.sys.Clock.now()
+    // Light that was there a while ago may come from a lamp that is gone by now.
+    let memory: u32 = if !s.changed { 16 } else if t < s.sketched + 200_000_000 { 12 } else { 0 }
+    let placed: Vec<math.Transform> = []
+    if s.changed {
+        // A shape with more corners than before has nothing to go on with.
+        let corners = s.stage.geometry.tris.len()
+        if memory > 0 && s.corners == corners && s.places.len() == s.world.places.to_u64() { placed = s.world.places_then(s.places) }
+        s.places = s.world.places_now()
+        s.corners = corners
+    }
+    s.changed = false
+    s.in_a_row = if memory == 0 || s.was is .None || plain || drawn || filmed { 1 } else { s.in_a_row + 1 }
+    if plain {
+        s.was = .None
+        let out = plain_pixels(p)?
+        s.lay_over(mut out, w, h)
+        if Window.show(out, w, h, 0) != 0 { fail GpuError { message: "out of memory for the window's picture" } }
+    } else if drawn {
+        s.was = .None
+        if Gpu.begin(w, h) != 0 { fail GpuError { message: "a ${w}x$h picture doesn't fit in GPU memory" } }
+        s.show_pixels(p, 0.0, false)?
+    } else if filmed { s.show_filmed(p, false)? } else {
+        let was: Vec<Params> = if memory == 0 { [] } else if s.was is .Some(q) { [q] } else { [] }
+        let q = light_for(p, light, was, placed, std.num.max(memory, 1), s.shown)?
+        s.was = .Some(q)
+        sharpened(p)?
+        s.expose(q, false)
+        s.show_pixels(p, s.stops ?? 0.0, resting)?
+    }
+    if resting { return }
+    s.sketched = std.sys.Clock.now()
+    // A still picture has to be better than this one before it shows.
+    s.samples = if plain { std.num.min(4, s.scene.render.samples) } else { std.num.min(std.num.min(s.in_a_row, 4), s.scene.render.samples) }
+    // Twice as many pixels take twice as long, more or less. Small differences aren't worth a visible step.
+    // What was before takes as long again.
+    let took = (std.sys.Clock.now() - t) * (if s.compare is .Some(_) { 2 } else { 1 })
+    s.pace = if s.pace == 0.0 { took.to_f32() } else { s.pace * 0.7 + took.to_f32() * 0.3 }
+    let off = std.f32.log2(s.pace / FRAME_NANOS.to_f32()) * STEPS_PER_HALF * 0.5
+    if off > 3.0 || s.shown >= s.resized + 5 && (off > 0.6 || off < -0.9) {
+        s.resized = s.shown
+        let alike = plain || drawn || filmed
+        if s.rough >= s.most_rough(alike) - 0.01 && (s.pace > SLOW_NANOS.to_f32() || off < 0.0) {
+            s.least = std.f32.clamp(s.least * std.f32.sqrt(SLOW_NANOS.to_f32() * 0.8 / s.pace), SMALLEST.to_f32(), ROUGHEST.to_f32())
+        }
+        let most = s.most_rough(alike)
+        s.rough = std.f32.clamp(s.rough + std.f32.round(std.f32.clamp(off, -2.0, 6.0)), 0.0, most)
+        s.pace = 0.0
+    }
+}
+
+pub fn trace(p: Params, units: [Unit], mut e: Effort) -> u64 needs { Gpu, std.sys.Clock } fails { GpuError } {
+    let err: [u8; 512] = [0; 512]
+    let rays: Vec<u32> = Vec.filled(units.len() * 2, 0)
+    let t = std.sys.Clock.now()
+    if Gpu.samples(p, units, mut rays, mut err) != 0 { fail GpuError { message: message(err) } }
+    let took = std.num.max(std.sys.Clock.now() - t, 1)
+    for i in 0..units.len() { e.took(units[i], rays[i * 2], rays[i * 2 + 1]) }
+    took
+}
+
+/// Does a little of the still picture, and shows it whenever it has twice as many samples as last time.
+priv fn Showing.refine(mut s: Showing, now: u64) needs { Gpu, Window, std.sys.Clock, std.tasks.Tasks } fails { GpuError } {
+    let most = s.scene.render.samples
+    if s.still is .None {
+        let (rw, rh) = s.size(0.0)
+        let plain = s.is_plain(true)
+        let (w, h) = if plain { (rw, rh) } else { s.made_size(s.scene.look, rw, rh) }
+        let p = s.params(s.view(now), w, h)
+        p.guides = 1
+        if plain {
+            let out = plain_pixels(p)?
+            s.lay_over(mut out, w, h)
+            if Window.show(out, w, h, 1) != 0 { fail GpuError { message: "out of memory for the window's picture" } }
+            s.samples = most
+            s.finished = true
+            Window.progress(1.0)
+            let _ = Gpu.begin(8, 8)
+            return
+        }
+        if s.is_filmed() {
+            // Light bounces differently now.
+            if s.relight { s.stage.forget() }
+            s.relight = false
+            s.show_filmed(p, true)?
+            s.samples = most
+            s.finished = true
+            Window.progress(1.0)
+            return
+        }
+        if Gpu.begin(w, h) != 0 { fail GpuError { message: "a ${w}x$h picture doesn't fit in GPU memory" } }
+        if s.scene.look.is_drawn() {
+            // There is nothing to wait for.
+            s.show_pixels(p, 0.0, true)?
+            s.samples = most
+            s.finished = true
+            Window.progress(1.0)
+            let _ = Gpu.begin(8, 8)
+            return
+        }
+        s.still = .Some(Still { p, effort: effort(w, h) })
+    }
+    let .Some(k) = s.still.take() else { return }
+    if k.units.len() == 0 {
+        k.effort.even(k.goal)
+        k.units = k.effort.units(0, 1)
+    }
+    let stop = std.num.min(k.at + k.batch, k.units.len())
+    let took = trace(k.p, k.units[k.at..stop], mut k.effort)?
+    k.spent += took
+    k.batch = std.num.clamp((stop - k.at) * BITE_NANOS / took, 32, k.batch * 4)
+    k.at = stop
+    if stop < k.units.len() {
+        let part = 0.5 + 0.5 * stop.to_f32() / k.units.len().to_f32()
+        if k.goal >= s.samples { Window.progress(std.f32.min(k.goal.to_f32() * part / most.to_f32(), 0.99)) }
+        s.still = .Some(move k)
+        return
+    }
+    k.effort.settle()
+    if Gpu.count(k.effort.done) != 0 { fail GpuError { message: "out of GPU memory" } }
+    // One that had to start again shows once it is as good as the last. Nobody wants to see it get worse.
+    let better = k.goal >= s.samples
+    s.samples = std.num.max(s.samples, k.goal)
+    s.finished = k.goal >= most
+    k.goal = std.num.min(k.goal * 2, most)
+    k.at = 0
+    k.units.clear()
+    let p = k.p
+    let spent = k.spent
+    s.still = .Some(move k)
+    if better { s.reveal(p, spent)? }
+    if s.finished {
+        Window.progress(1.0)
+        // The film and all that goes with it takes some 100 bytes for each pixel, and nobody needs it any more.
+        s.still = .None
+        let _ = Gpu.begin(8, 8)
+    }
+}
+
+/// What the next pass of the loop has to do, and how long it may wait before that, in milliseconds.
+priv fn Showing.patience(s: Showing, now: u64, last: u64) -> u32 {
+    if !s.seen || s.width == 0 { return 250 }
+    // A hand that rests on a line says something by that.
+    if s.pencil.held && s.pull is .Some(_) { return 30 }
+    let next = if s.falls_on() { now } else if s.due || s.flight is .Some(_) || s.playing is .Some(_) || s.wings.going() { last + FRAME_NANOS / 2 } else if s.painting() || s.before_waits() || s.strip_due() || s.tune_due(now) || !s.finished && s.six is .None { s.moved + REST_NANOS } else { now + LOOK_NANOS }
+    if next <= now { 0 } else { ((next - now + 999_999) / 1_000_000).to_u32() }
+}
+
+/// Has everything in the scene as it is at this moment.
+pub fn Showing.stand_up(mut s: Showing) needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    s.loosen()
+    let time = s.scene_time()
+    let (scene, world, camera) = s.stage.moment(s.job, time)?
+    s.scene = move scene
+    s.world = move world
+    s.camera = camera
+    s.posed = true
+    s.unsent = true
+    s.changed = true
+}
+
+/// Lets drawings that hands try something on be drawn again and again, as if they moved.
+pub fn Showing.loosen(mut s: Showing) needs { std.tasks.Tasks } {
+    if s.trial is .Some(t) { for c in t.make { if c.path.len() > 1 && c.path[0] == "meshes" && position_of(s.loose, c.path[1]) is .None { s.loose.push(c.path[1].clone()) } } }
+    if s.loose.len() == 0 { return }
+    let all = child(s.job.script.doc, "meshes")
+    let names = keys_of(all)
+    for i in 0..names.len() {
+        let def = child(all, names[i])
+        let fresh = i >= s.job.script.models.len()
+        if child(def, "parts").is_array() {
+            if !fresh && s.job.script.models[i] is .None { continue }
+            let changed = fresh
+            for n in made_from(all, names[i]) { if position_of(s.loose, n) is .Some(_) { changed = true } }
+            if fresh {
+                s.job.script.models.push(.Some(s.stage.stand_in()))
+                s.job.script.redrawn.push(true)
+            } else if changed && s.job.script.models[i] is .Some(m) && s.stage.library.models[m].path != "in hand" {
+                s.job.script.models[i] = .Some(s.stage.stand_in())
+                s.job.script.redrawn[i] = true
+            }
+            continue
+        }
+        if !is_drawing(def) || position_of(s.loose, names[i]) is .None && !fresh { continue }
+        if fresh {
+            // One of its own, for a thing that shared its drawing until now.
+            let m = draw_model(child(all, names[i]), names[i], s.stage.library.kit, s.stage.library.photos, keys_of(child(s.job.script.doc, "materials")), s.dir)
+            s.stage.library.models.push(move m)
+            s.job.script.models.push(.Some(s.stage.library.models.len() - 1))
+            s.job.script.redrawn.push(true)
+        } else if s.job.script.models[i] is .Some(_) { s.job.script.redrawn[i] = true }
+    }
+}
+
+/// Has those drawings again as the scene has them. Whoever undoes something finds them that way.
+priv fn Showing.tighten(mut s: Showing) needs { std.tasks.Tasks } {
+    if s.loose.len() == 0 { return }
+    for i in 0..s.stage.stand_ins.len() { s.stage.stand_ins[i].1 = false }
+    let names = keys_of(child(s.job.script.doc, "meshes"))
+    let doc = dress_up(s.plain) catch { Issue { .. } => s.plain.clone() }
+    for i in 0..names.len() {
+        if position_of(s.loose, names[i]) is .None { continue }
+        if s.job.script.models[i] is .Some(m) && is_drawing(child(child(doc, "meshes"), names[i])) { s.stage.redraw(names[i], child(child(doc, "meshes"), names[i]), m) }
+    }
+    s.loose.clear()
+}
+
+/// Goes on with the picture. Gives whether it made a rough one.
+pub fn Showing.step(mut s: Showing, now: u64) -> bool needs { Gpu, Window, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    s.tell_details(now)
+    s.tell_course(now)
+    s.tell_shots()
+    s.tell_sights(now)
+    s.tell_compare()
+    s.fall_on(now)
+    s.tell_ways(now)
+    s.glide(now)
+    if s.playing is .Some(from_) {
+        let t = (now - from_).to_f64() / 1.0e9 / s.job.script.duration
+        s.time = (t - std.f64.floor(t)) * s.job.script.duration
+        // It can't be faster than what is worked out.
+        if s.slices.falling is .Some(_) && s.slices.next is .None && s.job.script.fall is .Some(f) && s.time > f.until {
+            s.time = f.until
+            s.playing = .Some(now - (f.until * 1.0e9).to_u64())
+        }
+        s.moved = now
+        s.disturb()
+        s.tell_time()
+    }
+    if s.flight is .Some(f) {
+        s.moved = now
+        s.disturb()
+        if now >= f.start + FLIGHT_NANOS { s.flight = .None }
+    }
+    s.follow_film()
+    if s.cutter.lined && s.playing is .Some(_) { s.mark_title(false) }
+    if s.due && (!s.posed || s.scene.time != s.scene_time()) {
+        if s.playing is .Some(_) && s.loose.len() == 0 { s.stage.coarse = s.roughly }
+        let start = std.sys.Clock.now()
+        s.stand_up()?
+        // As fine as it can be without a hand having to wait for it.
+        if s.stage.coarse > 0.0 {
+            let took = std.sys.Clock.now() - start
+            if took > 28_000_000 { s.roughly = std.f32.max(s.roughly * 0.8, 14.0) } else if took < 13_000_000 { s.roughly = std.f32.min(s.roughly * 1.15, 90.0) }
+            s.stage.coarse = s.roughly
+        }
+    }
+    if s.inner_card {
+        s.inner_card = false
+        if s.is_inside() && s.pull is .None { s.show_inner_card(now)? }
+    }
+    s.rest_on_ink(now)
+    s.gather(now)
+    if s.stage.coarse > 0.0 && !s.due && now >= s.moved + REST_NANOS {
+        s.stage.coarse = 0.0
+        let rough = false
+        for f in s.scene.files { if f.recipe is .Some(_) && f.model is .Some(m) && s.stage.library.models[m].built is .Some(b) && b.rough { rough = true } }
+        if rough {
+            s.posed = false
+            s.disturb()
+        }
+    }
+    if s.stage.hurried && !s.due && now >= s.moved + REST_NANOS {
+        s.stage.hurried = false
+        s.unsent = true
+    }
+    if s.six is .Some(c) && !s.due && now >= s.moved + REST_NANOS {
+        if c.painted < c.docs.len() * ROUNDS.len() {
+            s.unsent = true
+            s.paint_version()?
+        }
+        return false
+    }
+    if s.before_waits() && !s.due && now >= s.moved + REST_NANOS && s.playing is .None && s.pull is .None {
+        s.refine_before(now)?
+        return false
+    }
+    if s.due || !s.finished && s.still is .None && s.playing is .None && now >= s.moved + REST_NANOS { s.ready_over()? }
+    if s.unsent {
+        s.stage.send(s.world)?
+        s.unsent = false
+    }
+    if s.due {
+        s.due = false
+        // It takes the film.
+        if s.six.take() is .Some(c) {
+            let c = move c
+            c.still = .None
+            s.six = .Some(move c)
+        }
+        s.sketch(now, false)?
+        s.crisp = false
+        if s.playing is .None {
+            s.mark(now, false)?
+            s.draw_way(now)
+        }
+        s.draw_dial(now)
+        // The picture has by now what was only ink.
+        if s.pencil.wet && s.pull is .None && !s.pencil.corners { Window.ink([], 0.0, 0.0, 0.0, 0.0, 0) }
+        s.pencil.wet = false
+        if s.pencil.corners { s.show_ink(s.params(s.view(now), s.width, s.height)) }
+        s.show_circle(now)
+        s.tell_questions(now)
+        s.sketch_before(now)?
+        return true
+    }
+    s.tell_questions(now)
+    if now < s.moved + REST_NANOS || s.playing is .Some(_) { return false }
+    if !s.marked {
+        s.mark(now, true)?
+        s.draw_way(now)
+    }
+    if s.pull is .None {
+        s.put_card(now)
+        if s.recard && s.card_out { s.show_card(now) }
+    }
+    if s.paint_ball()? || s.paint_frame()? { return false }
+    if !s.crisp && !s.finished {
+        // It takes a while until there is a better one, so this makes the best of what is known.
+        s.crisp = true
+        if s.rough > 0.0 && !s.scene.look.is_drawn() && !s.is_plain(false) && !s.is_filmed() {
+            s.sketch(now, true)?
+            return false
+        }
+    }
+    if !s.finished { s.refine(now)? }
+    false
+}
+
+/// Shows another text of the scene. One's own place, and the moment, stay as they are.
+pub fn Showing.take_in(mut s: Showing, written: str, a: Args, afresh: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, std.sys.IoError } {
+    let doc = doc_of(written, a)?
+    let plain = doc.clone()
+    for x in first_sets(a) { plain = assign(plain, x)? }
+    let dir = s.dir.clone()
+    s.tighten()
+    s.forget_before()
+    s.stage.forget()
+    s.grips_of = std.u64.MAX
+    let sources = sources_of(if a.words[1] == "-" { .None } else { .Some(a.words[1].clone()) }, doc, dir)
+    if afresh { s.reel.sure = false }
+    if is_montage(plain) {
+        // A new stage only has what is still needed.
+        let anew = afresh || s.stage.geometry.tris.len() > s.first_load * 3 + 1_000_000
+        if anew {
+            let st = Stage { keeps: true }
+            let r = st.reel(plain, dir, [], a, 1)?
+            s.stage = move st
+            s.first_load = s.stage.geometry.tris.len()
+            s.tune.of_ = "-"
+            plain = noted(plain, r.ties)
+            s.show_film(move r)
+        } else {
+            let r = s.stage.reel(plain, dir, [], a, 1)?
+            plain = noted(plain, r.ties)
+            s.show_film(move r)
+        }
+        s.cutter.draft = .None
+        s.sources = move sources
+        s.written = written.clone()
+        s.plain = move plain
+        s.stir()
+        return
+    }
+    if s.film is .Some(_) { fail Issue { path: "shots", message: "are gone from this film; open it again to see it as a scene" } }
+    // What edits leave behind isn't worth finding, only starting over once it is a lot.
+    if afresh || s.stage.geometry.tris.len() > s.first_load * 3 + 1_000_000 {
+        let st = Stage {}
+        st.library.in_haste = true
+        let j = st.plan(doc, dir, first_sets(a), a, 1)?
+        st.library.in_haste = false
+        s.keep_falling(mut j)
+        s.time = if j.script.moves { std.f64.min(s.time, j.script.duration) } else { 0.0 }
+        let next = show_job(move st, move j, move sources, s.time, written, plain)?
+        s.first_load = next.first_load
+        // It would look for models that aren't there any more.
+        s.slices = Slices {}
+        let Showing { stage, job, sources, scene, world, camera, .. } = move next
+        s.stage = move stage
+        s.job = move job
+        s.sources = move sources
+        s.scene = move scene
+        s.world = move world
+        s.camera = camera
+    } else {
+        s.stage.library.in_haste = true
+        let some = s.stage.plan(doc, dir, first_sets(a), a, 1) catch { e => {
+            s.stage.library.in_haste = false
+            fail e
+        } }
+        s.stage.library.in_haste = false
+        let j = move some
+        s.keep_falling(mut j)
+        let time = if j.script.moves { std.f64.min(s.time, j.script.duration) } else { 0.0 }
+        let (scene, world, camera) = s.stage.moment(j, time)?
+        s.time = time
+        s.job = move j
+        s.sources = move sources
+        s.scene = move scene
+        s.world = move world
+        s.camera = camera
+    }
+    s.written = written.clone()
+    s.plain = noted(plain, s.job.script.ties)
+    s.slices.owed = true
+    s.posed = true
+    s.unsent = true
+    s.changed = true
+    if s.touch is .Some(t) && t.apart > 0.0 {
+        s.job.script.doc = s.spread_text(s.job.script.doc.clone())
+        s.posed = false
+    }
+    s.stir()
+}
+
+/// Follows the files. A scene with a mistake leaves the last good picture, with a note on it.
+pub fn Showing.follow_files(mut s: Showing, a: Args, now: u64) needs { Window, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    // Not while hands are at work. What they do goes into whatever the file is by then.
+    if now < s.looked + LOOK_NANOS || s.pull is .Some(_) || s.trial is .Some(_) || s.peeked is .Some(_) { return }
+    s.looked = now
+    let (any, others) = s.changes()
+    let again = if s.doubt is .Some(t) { now >= t } else { false }
+    if !any && !again { return }
+    let sure = again && !any
+    // The next look compares with what is about to be read.
+    for i in 0..s.sources.len() { s.sources[i] = source(s.sources[i].path) }
+    s.doubt = .None
+    let issues: Vec<Issue> = try {
+        let (written, _) = read_text(a)?
+        let was = s.written.clone()
+        s.take_in(written, a, others || again)?
+        s.note_guest(was, written)
+        if !s.mine_at.is_empty() { s.mine = read_mine(s.mine_at) }
+        []
+    } catch {
+        Usage { message } => [Issue { path: "", message }]
+        Issue { path, message, suggestion } => [Issue { path, message, suggestion }]
+        Invalid { issues } => move issues
+        BadMesh { path, message } => [Issue { path, message }]
+        std.sys.IoError { path, .. } => [Issue { path, message: "can't be read" }]
+    }
+    if issues.len() == 0 {
+        if s.complaining { Window.say([], []) }
+        s.complaining = false
+        if !s.job.script.moves { s.playing = .None }
+        s.stops = .None
+        s.moved = now
+        s.disturb()
+        s.tell_time()
+        s.follow_touch()
+        return
+    }
+    if !sure {
+        s.doubt = .Some(now + LOOK_NANOS)
+        return
+    }
+    s.complaining = true
+    let lines: Vec<str> = []
+    for i in 0..std.num.min(issues.len(), 3) { lines.push(issues[i].text()) }
+    if issues.len() > 3 { lines.push("and ${issues.len() - 3} more") }
+    let name = std.path.file_name(a.words[1]) ?? a.words[1].clone()
+    Window.say(std.bytes.of_str(if issues.len() == 1 { "$name has a mistake" } else { "$name has ${issues.len()} mistakes" }), std.bytes.of_str(std.text.join(lines, "\n")))
+}
+
+/// Keeps the window's picture up to date until someone closes it or, with a file to save it to, until it is finished.
+/// Gives how many samples it had by then.
+pub fn attend(from_: std.sync.Channel<(Showing, Option<Home>)>, first: Args) -> u32 needs { Gpu, Window, Ears, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { GpuError } {
+    defer Window.close()
+    let (s, home) = from_.recv() catch { std.sync.ChannelClosed { .. } => return 0 }
+    let s = move s
+    let home = move home
+    let a = first.clone()
+    s.tell_time()
+    let e: [Deed; 1] = [Deed {}]
+    let last: u64 = 0
+    let trouble: u32 = 0
+    while !s.closed {
+        let wait = s.patience(std.sys.Clock.now(), last)
+        if home is .Some(d) { wait = std.num.min(wait, d.office.patience()) }
+        try {
+            while !s.closed && Window.next(mut e, wait) == 1 {
+                if e[0].kind >= PUT && e[0].kind <= COMPUTER || e[0].kind == ASK || e[0].kind == MODEL || e[0].kind == EFFORT || e[0].kind == DENOISER || e[0].kind == SHOT && (e[0].held == OPEN_SHOT || e[0].held == TO_FILM) { if home.take() is .Some(d) {
+                    let d = move d
+                    let bad: Option<str> = try {
+                        d.handle(mut s, mut a, e[0], std.sys.Clock.now())?
+                        .None
+                    } catch {
+                        GpuError { message } => .Some(message.clone())
+                        BadMesh { path, message } => .Some("$path $message")
+                        std.sys.IoError { path, .. } => .Some("$path can't be read")
+                    }
+                    home = .Some(move d)
+                    if bad is .Some(m) { fail GpuError { message: m.clone() } }
+                } } else { s.handle(e[0], a, std.sys.Clock.now())? }
+                wait = 0
+            }
+            let now = std.sys.Clock.now()
+            s.settle_trial(a, now, false)
+            if a.words[1] != "-" { s.follow_files(a, now) }
+            if home.take() is .Some(d) {
+                let d = move d
+                d.attend_office(mut s, a, now)
+                // Films wait while things move here, until there is a picture that one can look at.
+                if s.seen && (s.due || now < s.moved + REST_NANOS || s.playing is .Some(_) || s.pull is .Some(_) || s.painting() || !s.finished && s.samples < 16 || s.wings.going()) { d.office.need_card(now) }
+                home = .Some(move d)
+            }
+            if s.closed || !s.seen && a.out is .None || s.width == 0 {
+                s.hush()
+                continue
+            }
+            if s.step(now)? { last = now }
+            s.attend_ears(now)?
+            if home.take() is .Some(d) {
+                let d = move d
+                d.follow(mut s, a, std.sys.Clock.now())
+                if s.finished { d.keep_picture(s) } else if s.due { d.pictured = false }
+                home = .Some(move d)
+            }
+            trouble = 0
+        } catch {
+            // macOS stops work on the graphics card when something else needs it badly. That passes.
+            GpuError { message } => {
+                trouble += 1
+                if trouble > 5 { fail GpuError { message } }
+                std.sys.Clock.sleep(std.time.millis(100))
+                s.disturb()
+            }
+            BadMesh { path, message } => fail GpuError { message: "$path $message" }
+            std.sys.IoError { path, .. } => fail GpuError { message: "$path can't be read any more" }
+        }
+        if s.finished && a.out is .Some(path) {
+            let err: [u8; 512] = [0; 512]
+            // The last picture comes gently, and the glass over it takes a moment more.
+            std.sys.Clock.sleep(std.time.millis(600))
+            if Window.shot(std.bytes.of_str(path), mut err) != 0 { fail GpuError { message: message(err) } }
+            s.closed = true
+        }
+    }
+    if home.take() is .Some(d) {
+        let d = move d
+        d.keep_picture(s)
+        if !d.path.is_empty() { d.keep_talk() }
+        d.leave_office(s.stop_all)
+    }
+    s.samples
+}

@@ -1,0 +1,127 @@
+/// The agent next to the person, without one: what it may ask of a scene, what its program says, and undoing it.
+namespace kiln
+
+priv fn asked(tool: str, with: str) -> str { "{\"jsonrpc\": \"2.0\", \"id\": 7, \"method\": \"tools/call\", \"params\": {\"name\": \"$tool\", \"arguments\": $with}}" }
+priv fn first_text(reply: str) -> str fails { Issue } { if child(child(parse(reply)?, "result"), "content").at_view(0) is .Some(p) { child(p, "text").as_str() ?? "" } else { "" } }
+
+test "mate: an agent changes the scene, or nothing at all" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-mate-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(folder)?
+        defer std.sys.Fs.remove_tree(folder)?
+        defer forget_before()
+        let (path, box) = ("$folder/s.json", "$folder/mail.txt")
+        std.sys.Fs.write(path, std.bytes.of_str(TABLE))?
+        let a = Args { words: ["mcp", path.clone()] }
+
+        assert answer(a, box, "{\"jsonrpc\": \"2.0\", \"method\": \"notifications/initialized\"}") == ""
+        let tools = child(child(parse(answer(a, box, "{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"tools/list\"}"))?, "result"), "tools")
+        assert all_named(tools) == ["scene", "change", "look", "compare", "light", "check", "listen", "film", "inspect", "guide", "ask"]
+        assert first_text(answer(a, box, asked("scene", "{}")))? == TABLE
+
+        // A new thing gets the name it was put under. The rest of the file stays as it was.
+        let good = answer(a, box, asked("change", "{\"changes\": [{\"path\": [\"objects\", \"pea\"], \"value\": {\"shape\": \"sphere\", \"material\": \"m\", \"scale\": 0.1, \"position\": [0, 0, 3]}}]}"))
+        assert good.contains("\"isError\": false") && first_text(good)?.contains("\"pea\"")
+        let now = std.sys.Fs.read_text(path)?
+        assert object_index(parse(now)?, "pea") is .Some(_) && now.starts_with(TABLE[..TABLE.len() / 2])
+
+        // One mistake, and none of it happens. What the person said meanwhile comes along, once.
+        std.sys.Fs.write(box, std.bytes.of_str("Not so big"))?
+        let bad = answer(a, box, asked("change", "{\"changes\": [{\"path\": [\"objects\", \"pea\", \"scale\"], \"value\": 2}, {\"path\": [\"objects\", \"pea\", \"shape\"], \"value\": \"spere\"}]}"))
+        assert bad.contains("\"isError\": true") && bad.contains("Nothing was changed") && bad.contains("The person says: Not so big")
+        assert std.sys.Fs.read_text(path)? == now
+        assert !answer(a, box, asked("scene", "{}")).contains("The person says")
+    }
+}
+
+priv fn all_named(v: std.json.Value) -> Vec<str> { [if v.at_view(i) is .Some(t) { child(t, "name").as_str() ?? "" } else { "" } for i in 0..v.len()] }
+
+priv fn told(who: u64, line: str) -> str {
+    let out: Vec<str> = []
+    for n in news_in(who, line) {
+        out.push(match n {
+            .Session { id } => "session $id"
+            .Words { text } => "says $text"
+            .Uses { id, tool, .. } => "$id uses $tool"
+            .Used { id, ok, reply, pictures } => "$id ${if ok { "worked" } else { "failed" }}$reply${std.text.join(pictures, "")}"
+            .Thought { text } => "thinks $text"
+            .Piece { kind, text } => "$kind $text"
+            .Over { problem } => "over $problem"
+        })
+    }
+    std.text.join(out, ", ")
+}
+
+test "mate: what the agents' programs write is understood" {
+    assert told(0, "{\"type\": \"system\", \"subtype\": \"init\", \"session_id\": \"s1\"}") == "session s1"
+    assert told(0, "{\"type\": \"assistant\", \"message\": {\"content\": [{\"type\": \"text\", \"text\": \"Hm\"}, {\"type\": \"tool_use\", \"id\": \"t1\", \"name\": \"mcp__kiln__look\", \"input\": {}}]}}") == "says Hm, t1 uses look"
+    assert told(0, "{\"type\": \"user\", \"message\": {\"content\": [{\"type\": \"tool_result\", \"tool_use_id\": \"t1\", \"is_error\": true}]}}") == "t1 failed"
+    assert told(0, "{\"type\": \"assistant\", \"parent_tool_use_id\": \"t0\", \"message\": {\"content\": [{\"type\": \"text\", \"text\": \"Hm\"}]}}") == ""
+    assert told(0, "{\"type\": \"result\", \"is_error\": true, \"result\": \"No\"}") == "over No"
+    assert told(1, "{\"type\": \"thread.started\", \"thread_id\": \"s2\"}") == "session s2"
+    assert told(1, "{\"type\": \"item.started\", \"item\": {\"id\": \"i1\", \"type\": \"mcp_tool_call\", \"tool\": \"change\", \"arguments\": {}}}") == "i1 uses change"
+    assert told(1, "{\"type\": \"item.completed\", \"item\": {\"id\": \"i1\", \"type\": \"mcp_tool_call\", \"status\": \"completed\"}}") == "i1 worked"
+    assert told(1, "{\"type\": \"item.completed\", \"item\": {\"id\": \"i2\", \"type\": \"agent_message\", \"text\": \"Done\"}}") == "says Done"
+    assert told(1, "{\"type\": \"turn.failed\", \"error\": {\"message\": \"No\"}}") == "over No"
+    assert told(0, "oh no") == "" && told(1, "[]") == ""
+}
+
+test "mate: a conversation goes on where it was" {
+    for who in 0u64..2 {
+        let (fresh, more) = (command_of(who, "/k", "/a b.json", "/box", "", [], Chosen {}), command_of(who, "/k", "/a b.json", "/box", "s1", ["/p.jpg"], Chosen { model: "m1", effort: "high" }))
+        assert position_of(fresh, "s1") is .None && position_of(fresh, "resume") is .None && position_of(fresh, "--resume") is .None
+        assert position_of(more, "s1") is .Some(_) && std.text.join(more, " ").contains("/a b.json")
+    }
+}
+
+priv fn done(changes: str) -> str fails { Issue } { change_said(parse("{\"changes\": $changes}")?, parse(TABLE)?) }
+
+test "mate: what it did is said in a few words" {
+    let names = all_named(child(parse(TABLE)?, "objects"))
+    let old = names[1]
+    assert done("[{\"path\": [\"objects\", \"pea\"], \"value\": {}}, {\"path\": [\"materials\", \"green\"], \"value\": {}}]")? == "Added Pea"
+    assert done("[{\"path\": [\"objects\", \"pea\"], \"value\": {}}, {\"path\": [\"objects\", ${quote(old)}, \"scale\"], \"value\": 2}]")? == "Added Pea, changed ${said(old)}"
+    assert done("[{\"path\": [\"objects\", ${quote(old)}], \"value\": null}]")? == "Deleted ${said(old)}"
+    assert done("[{\"path\": [\"environment\"], \"value\": {}}, {\"path\": [\"camera\", \"fov\"], \"value\": 30}]")? == "Changed the light and the camera"
+    assert counted(["A", "B", "C", "D"]) == "A, B and 2 more"
+}
+
+test "mate: what it did in one go is one step to undo, and what hands did meanwhile stays" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-guest-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(folder)?
+        defer std.sys.Fs.remove_tree(folder)?
+        let path = "$folder/s.json"
+        write_down(path, TABLE)?
+        let a = Args { words: ["window", path.clone()] }
+        let s = started(a)?
+        let _ = s.step(1)?
+        s.guest = "Peas"
+        s.guest_turn = 1
+        let one = edited(TABLE, [pea("pea")])?.0
+        write_down(path, one)?
+        s.follow_files(a, SECOND)
+        write_down(path, edited(one, [pea("pea 2")])?.0)?
+        s.follow_files(a, 2 * SECOND)
+        assert s.steps.len() == 1 && s.steps[0].name == "Peas" && s.world.things.len() == parse_count(TABLE)? + 2
+
+        // By hand in between: that makes it three steps.
+        assert s.make("Move", "pea", [Change { path: ["objects", "pea", "position"], text: .Some("[1, 0, 3]") }], a, 3 * SECOND)
+        assert s.news == ["Move"]
+        write_down(path, edited(std.sys.Fs.read_text(path)?, [pea("pea 3")])?.0)?
+        s.follow_files(a, 4 * SECOND)
+        assert s.steps.len() == 3
+        s.guest = ""
+        s.handle(Deed { kind: UNDO }, a, 5 * SECOND)?
+        let doc = parse(std.sys.Fs.read_text(path)?)?
+        assert object_index(doc, "pea 3") is .None && text(object_of(doc, "pea"), .Null, "position") != "[0, 0, 3]"
+        s.handle(Deed { kind: UNDO }, a, 6 * SECOND)?
+        s.handle(Deed { kind: UNDO }, a, 7 * SECOND)?
+        assert same_value(parse(std.sys.Fs.read_text(path)?)?, parse(TABLE)?) && s.steps.is_empty()
+        s.handle(Deed { kind: REDO }, a, 8 * SECOND)?
+        assert object_index(parse(std.sys.Fs.read_text(path)?)?, "pea 2") is .Some(_)
+    }
+}
+
+priv fn pea(n: str) -> Change { Change { path: ["objects", n.clone()], text: .Some("{\"name\": \"$n\", \"shape\": \"sphere\", \"material\": \"m\", \"scale\": 0.1, \"position\": [0, 0, 3]}") } }
+priv fn parse_count(t: str) -> u64 fails { Issue } { child(parse(t)?, "objects").len() }

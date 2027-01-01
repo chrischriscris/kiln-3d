@@ -1,0 +1,411 @@
+/// Films that are made again after a change. A film is kept in stretches of about a second, each by a hash of all that can be seen in it, so what
+/// looks as it did last time is taken from there, and only the rest is made. Nobody has to know what has changed: a stretch that isn't quite the
+/// same has another hash. They are counted from the start of their shot, so one that is moved as a whole stays.
+namespace kiln
+
+/// All of them together, in bytes. A minute in full HD takes about 200 MB, and one drawn at twice the size, to be made smaller, 800.
+const REEL_ROOM: u64 = 6 << 30
+/// Shorter films without rays are made as a whole, in seconds. With rays a single second takes longer than all of such a one.
+const WORTH_KEEPING: f64 = 5.0
+/// How many frames before a stretch still show in it where smoothing goes by them, and so are taken again before one that is made by itself.
+const QUICK_RUN_UP: u64 = 16
+
+/// The picture of what is around that a stretch ends with, see `Stage.fast`. What comes next goes on with it, so it goes by that too.
+@derive(std.Json)
+pub struct Glow {
+    /// What it shows, as a hash, and where the camera was, as another.
+    id: str, eye: str
+    /// The moment of the scene that it was made at, and the last one that it was used for.
+    made: f64, last: f64
+    /// The furthest that the camera has looked since, as bits.
+    focus: u32
+}
+
+/// What is kept beside a stretch: what the report says about it.
+@derive(std.Json)
+pub struct Slip { frames: u64, bytes: u64, samples: u32, denoiser: str, glow: Option<Glow>, told: Vec<Told> }
+
+/// One stretch.
+pub struct Leg {
+    cut: u64, first: u64, frames: u64
+    /// Its hash, once that is known, and what there is of it.
+    key: str = ""
+    slip: Option<Slip> = .None
+    glow: Option<Glow> = .None
+    told: Vec<Told> = []
+    /// Where it is, or will be.
+    file: str = ""
+    fresh: bool = false
+}
+
+pub struct Again {
+    /// Whether any of this happens.
+    on: bool = false
+    all: Vec<Leg> = []
+    folder: str = "", now: str = ""
+    /// What goes for all of the film, for each of its shots and for each of its titles.
+    film: str = "", shots: Vec<str> = [], titles: Vec<str> = []
+    /// Of each shot, whether its exposure or its colours go by all of it.
+    even: Vec<bool> = []
+    /// Up to how many frames before a stretch it goes by, and whether it is traced, so that what moves is blurred.
+    leans: u64 = 0, traced: bool = false
+}
+
+priv fn hash_of(data: [u8]) -> str { std.enc.hex_32(std.hash.blake3(data)) }
+priv fn put_number(mut out: Vec<u8>, x: f64) { out.push_u64_le(x.to_bits()) }
+priv fn put_text(mut out: Vec<u8>, s: str) {
+    out.push_u64_le(s.len())
+    out.push_bytes(std.bytes.of_str(s))
+}
+/// Times that only rounding keeps apart are the same.
+priv fn put_time(mut out: Vec<u8>, t: f64) { put_number(mut out, std.f64.round(t * 1.0e7)) }
+
+/// All that a value does between two moments. While it stands still, that is all there is to say, whenever its keys are.
+priv fn Track.put(k: Track, from_: f64, to: f64, mut out: Vec<u8>) {
+    let n = k.keys.len()
+    let low: u64 = 0
+    while low + 1 < n && k.keys[low + 1].time <= from_ { low += 1 }
+    let high = low
+    while high + 1 < n && k.keys[high].time < to { high += 1 }
+    put_text(mut out, std.text.join(k.path, "."))
+    // How fast it is at each key, which goes by those around that. Only smooth ones ask.
+    let speeds: Vec<Vec<f64>> = [[if (i > low && k.keys[i].ease.smooth()) || (i < high && k.keys[i + 1].ease.smooth()) { k.speed(i, c) } else { 0.0 } for c in 0..k.keys[i].numbers.len()] for i in low..high + 1]
+    let still = true
+    for i in low..high + 1 {
+        if k.keys[i].numbers != k.keys[low].numbers || k.keys[i].text != k.keys[low].text { still = false }
+        for v in speeds[i - low] { if v != 0.0 { still = false } }
+    }
+    let last = if still { low } else { high }
+    out.push_u64_le(last - low)
+    for i in low..last + 1 {
+        let q = k.keys[i]
+        out.push_u64_le(q.numbers.len())
+        for x in q.numbers { put_number(mut out, x) }
+        put_text(mut out, q.text)
+        if still { continue }
+        put_number(mut out, q.time)
+        for v in speeds[i - low] { put_number(mut out, v) }
+        let (kind, c): (u8, [f64; 4]) = match q.ease {
+            .Smooth => (0, [0.0; 4])
+            .Linear => (1, [0.0; 4])
+            .In => (2, [0.0; 4])
+            .Out => (3, [0.0; 4])
+            .InOut => (4, [0.0; 4])
+            .Hold => (5, [0.0; 4])
+            .Curve { x1, y1, x2, y2 } => (6, [x1, y1, x2, y2])
+        }
+        out.push(kind)
+        if kind == 6 { for x in c { put_number(mut out, x) } }
+    }
+}
+
+/// All that a script can show between two moments, but for what `standing` has. What falls goes by all that came before.
+pub fn Script.put(s: Script, from_: f64, to: f64, mut out: Vec<u8>) {
+    let whole_ = s.fall is .Some(_)
+    put_time(mut out, from_)
+    put_time(mut out, to)
+    for t in s.tracks { t.put(if whole_ { -1.0e9 } else { from_ }, if whole_ { 1.0e9 } else { to }, mut out) }
+}
+
+/// What a job shows however late it is: its scene without the keys, its files as they are, and its camera.
+priv fn standing(j: Job) -> str needs { std.sys.Fs } {
+    let out: Vec<u8> = []
+    let doc = j.script.doc
+    // How long a scene is, as with a voice of its own, only matters to what falls. A camera that finds its own place goes by it too, and is below.
+    let render = if j.script.fall is .Some(_) { child(doc, "render").encode() } else { with_fields(child(doc, "render"), [("duration", "")]) }
+    put_text(mut out, with_fields(doc, [("animate", ""), ("sounds", ""), ("voice", ""), ("captions", ""), ("render", render)]))
+    let names: Vec<str> = []
+    // A voice shows only in when things happen, which the keys have, and in captions, which are titles of their own.
+    for k in keys_of(doc) { if k != "voice" && k != "sounds" { files_in(child(doc, k), j.script.dir, mut names) } }
+    for n in names {
+        // Those that a job brought along are called by what is in them, and are as new as the job.
+        if is_stored_name(std.path.file_name(n) ?? "") && (std.path.file_name(std.path.parent(n) ?? "") ?? "") == "Files" {
+            put_text(mut out, n)
+            continue
+        }
+        let o = source(n)
+        put_text(mut out, "${o.path} ${o.there} ${o.len} ${o.modified}")
+    }
+    if j.framing is .Some(f) { for x in [f.center.x, f.center.y, f.center.z, f.distance, f.tall] { put_number(mut out, x.to_f64()) } }
+    put_text(mut out, "${j.width} ${j.height}${if j.crop is .Some(c) { " ${c.x0} ${c.y0} ${c.x1} ${c.y1} ${c.closer}" } else { "" }}")
+    hash_of(out)
+}
+
+/// Whether nothing in a picture goes by chance or by the pictures before, but for the light around.
+priv fn is_steady(j: Job) -> bool { j.quality == .Fast || (j.quality != .Solid && read_look(child(j.script.doc, "look")).is_plain_paint()) }
+
+/// The stretches of a film, if it is one that can be kept.
+/// `job` is the background Kiln's folder for it, if there is one, and `smoother` tells whose denoiser there is.
+pub fn Stage.again(st: Stage, r: Montage, a: Args, job: str, smoother: str) -> Again needs { std.sys.Fs, std.sys.Clock, Gpu } {
+    let out = Again {}
+    let lines = st.library.shelf.split("\n")
+    if a.afresh || lines.len() < 2 || !(std.os.target() is .MacOs) { return move out }
+    let steady = st.hasty
+    for c in r.cuts { if !is_steady(c.job) { steady = false } }
+    if !steady {
+        if a.quality == .Fast { return move out }
+        out.traced = a.quality != .Solid
+        out.leans = match a.quality { .Solid => 0, .Quick => QUICK_RUN_UP, _ => RUN_UP }
+    } else if r.duration < WORTH_KEEPING { return move out }
+    // Those that aren't plain paint need light of their own, and that of the shot is made again after them.
+    for t in r.titles { if !read_look(child(t.job.script.doc, "look")).is_plain_paint() { return move out } }
+    out.folder = std.path.join(std.path.parent(lines[0]) ?? ".", "Films")
+    // What a job had begun before it was cut off is of no use to anyone.
+    out.now = std.path.join(out.folder, "now-${if job.is_empty() { "${std.sys.Clock.now()}" } else { std.path.file_name(job) ?? "" }}")
+    if !job.is_empty() { std.sys.Fs.remove_tree(out.now) catch { std.sys.IoError { .. } => {} } }
+    let ok = try { std.sys.Fs.make_dir_all(out.now)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok { return move out }
+    out.on = true
+    out.film = "${lines[1]} ${r.fps} ${quality_name(a.quality)} ${std.text.join(a.without, ",")} ${Gpu.shortcuts()}${if out.leans > 0 { " $smoother" } else { "" }}"
+    out.lay(r)
+    move out
+}
+
+pub fn Again.lay(mut a: Again, r: Montage) needs { std.sys.Fs } {
+    for k in 0..r.cuts.len() {
+        let c = r.cuts[k]
+        a.shots.push(standing(c.job))
+        let s = c.job.script.at(0.0)
+        a.even.push(s.render.auto_exposure || (if s.look.palette is .Best { .. } { true } else { false }))
+        let n = std.num.max(std.f64.round(r.fps).to_u64(), 1)
+        // All of a fade is in the first one.
+        let long = std.num.max(n, std.f64.ceil(c.fade * r.fps).to_u64() + 1)
+        let at: u64 = 0
+        while at < c.frames {
+            let many = std.num.min(if at == 0 { long } else { n }, c.frames - at)
+            a.all.push(Leg { cut: k, first: c.first + at, frames: many })
+            at += many
+        }
+    }
+    for t in r.titles { a.titles.push(standing(t.job)) }
+}
+
+/// Which stretch begins with this frame, if one does.
+pub fn Again.starts(a: Again, i: u64) -> Option<u64> {
+    if !a.on { return .None }
+    let (low, high): (u64, u64) = (0, a.all.len())
+    while low + 1 < high {
+        let mid = (low + high) / 2
+        if a.all[mid].first <= i { low = mid } else { high = mid }
+    }
+    if a.all[low].first == i { .Some(low) } else { .None }
+}
+
+/// Which one a frame that is being made belongs to.
+pub fn Again.part_at(a: Again, i: u64) -> Option<u64> {
+    for n in 0..a.all.len() { if a.all[n].fresh && a.all[n].first <= i && i < a.all[n].first + a.all[n].frames { return .Some(n) } }
+    .None
+}
+
+/// Keeps the last ones.
+pub fn Again.finish(mut a: Again, st: Stage, r: Montage, samples: u32, denoiser: str) needs { std.sys.Fs } {
+    let n = a.all.len() - 1
+    if a.all[n].fresh { a.all[n].glow = st.glow_of(r.cuts[a.all[n].cut].job, a.shots[a.all[n].cut]) }
+    a.put_by(r.frames, samples, denoiser)
+}
+
+/// What a shot shows in some of the film's frames.
+priv fn Again.put_shot(a: Again, r: Montage, k: u64, first: u64, frames: u64, mut out: Vec<u8>) {
+    let c = r.cuts[k]
+    put_text(mut out, a.shots[k])
+    // A drawing stays for a while, and a picture that is blurred shows a bit of before and after.
+    let more = if a.traced { 0.5 / r.fps } else { 0.0 }
+    let from_ = held(c.time(first, r.fps), c.job.script.drawings).0 - more
+    let to = c.time(first + frames - 1, r.fps) + more
+    c.job.script.put(from_, to, mut out)
+    if a.even[k] {
+        c.job.script.put(-1.0e9, 1.0e9, mut out)
+        put_time(mut out, c.seen_from)
+        put_time(mut out, c.seen)
+    }
+}
+
+/// Where to begin for frame `i` to come out as if all before had just been made, at most `many` frames earlier: not before the last cut, as
+/// nothing of the picture before that is of any use, unless the shot before goes on or is still seen below this one.
+pub fn Montage.run_up_to(r: Montage, i: u64, many: u64) -> u64 {
+    let k = r.at(i)
+    while k > 0 && r.cuts[k].first + many > i && (r.cuts[k].goes_on || (r.cuts[k].first == i && r.cuts[k].fade > 0.0 && !r.cuts[k - 1].black)) { k -= 1 }
+    std.num.max(r.cuts[k].first, i - std.num.min(many, i))
+}
+
+/// Takes those frames, for what is remembered of them.
+pub fn Stage.run_up(mut st: Stage, mut r: Montage, i: u64, many: u64) needs { Gpu, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    for n in r.run_up_to(i, many)..i {
+        let k = r.at(n)
+        st.settle(mut r.cuts[k])?
+        r.cuts[k].job.frame = .Some(n)
+        let _ = st.take(r.cuts[k].job, r.cuts[k].time(n, r.fps))?
+    }
+}
+
+/// Finds out whether a stretch is there. All frames before it have to be, or be on their way.
+pub fn Stage.look_up(mut st: Stage, mut a: Again, r: Montage, n: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    if !a.all[n].key.is_empty() { return }
+    let (k, first, frames) = (a.all[n].cut, a.all[n].first, a.all[n].frames)
+    let c = r.cuts[k]
+    if n > 0 && a.all[n - 1].fresh { a.all[n - 1].glow = st.glow_of(r.cuts[a.all[n - 1].cut].job, a.shots[a.all[n - 1].cut]) }
+    let out: Vec<u8> = []
+    put_text(mut out, a.film)
+    out.push_u64_le(frames)
+    a.put_shot(r, k, first, frames, mut out)
+    let before = r.run_up_to(first, a.leans)
+    while before < first {
+        let m = r.at(before)
+        let many = std.num.min(r.cuts[m].first + r.cuts[m].frames, first) - before
+        a.put_shot(r, m, before, many, mut out)
+        before += many
+    }
+    let begins = first == c.first
+    let fades = begins && c.fade > 0.0
+    if fades {
+        put_time(mut out, c.fade)
+        put_time(mut out, c.time(first, r.fps) - c.from_)
+        if k > 0 && !r.cuts[k - 1].black { a.put_shot(r, k - 1, first, frames, mut out) }
+    }
+    if n > 0 && (!begins || c.goes_on || fades) && a.all[n - 1].glow is .Some(g) {
+        put_text(mut out, g.id)
+        put_text(mut out, g.eye)
+    }
+    for q in 0..r.titles.len() {
+        let t = r.titles[q]
+        let seen = false
+        for i in first..first + frames { if t.strength(i.to_f64() / r.fps, r.fps) is .Some(_) { seen = true } }
+        if !seen { continue }
+        put_text(mut out, a.titles[q])
+        for x in [t.at - first.to_f64() / r.fps, t.length, t.from_, t.fade, t.arrives, t.shadow.to_f64()] { put_time(mut out, x) }
+        for x in t.spot { put_number(mut out, x) }
+        put_text(mut out, t.words)
+        t.job.script.put(t.moment_in(first.to_f64() / r.fps), t.moment_in((first + frames - 1).to_f64() / r.fps), mut out)
+    }
+    let key = hash_of(out)
+    a.all[n].key = key.clone()
+    let kept = std.path.join(a.folder, "$key.mp4")
+    a.all[n].slip = a.slip_of(key, frames)
+    if a.all[n].slip is .Some(s) {
+        a.all[n].file = kept
+        // What is of use is young again.
+        a.write_slip(key, s) catch { std.sys.IoError { .. } => {} }
+    } else {
+        a.all[n].file = std.path.join(a.now, "$n.mp4")
+        a.all[n].fresh = true
+    }
+}
+
+/// What was kept, if it is all there.
+priv fn Again.slip_of(a: Again, key: str, frames: u64) -> Option<Slip> needs { std.sys.Fs } {
+    try {
+        let s: Slip = std.json.decode(std.sys.Fs.read_text(std.path.join(a.folder, "$key.json"))?)?
+        if s.frames == frames && std.sys.Fs.stat(std.path.join(a.folder, "$key.mp4"))?.len == s.bytes { .Some(move s) } else { .None }
+    } catch { _ => .None }
+}
+
+/// Without waiting for the disk, as `Fs.write` does. Should it be lost, its stretch is made again.
+priv fn put_down(path: str, s: Slip) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    let wrong: Option<std.sys.IoError> = try { std.sys.Fs.write_all(fd, std.bytes.of_str(std.json.encode(s)))?; .None } catch { std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind, path }) }
+    std.sys.Fs.close(move fd)?
+    if wrong is .Some(e) { fail std.sys.IoError { kind: e.kind, path: e.path.clone() } }
+}
+
+priv fn Again.write_slip(a: Again, key: str, s: Slip) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let part = std.path.join(a.now, "$key.json")
+    put_down(part, s)?
+    std.sys.Fs.rename(part, std.path.join(a.folder, "$key.json"))?
+}
+
+/// Keeps those that are done, of all before a frame. One that can't be kept stays where it is until the film is done.
+pub fn Again.put_by(mut a: Again, before: u64, samples: u32, denoiser: str) needs { std.sys.Fs } {
+    for n in 0..a.all.len() {
+        if !a.all[n].fresh || a.all[n].first + a.all[n].frames > before { continue }
+        let key = a.all[n].key.clone()
+        let kept = std.path.join(a.folder, "$key.mp4")
+        let ok = try {
+            if !std.sys.Fs.exists(a.all[n].file)? { continue }
+            let s = Slip { frames: a.all[n].frames, bytes: std.sys.Fs.stat(a.all[n].file)?.len, samples, denoiser: denoiser.clone(), glow: a.all[n].glow.take(), told: std.mem.take(mut a.all[n].told) }
+            std.sys.Fs.rename(a.all[n].file, kept)?
+            a.write_slip(key, s)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        a.all[n].fresh = false
+        if ok { a.all[n].file = kept }
+    }
+}
+
+/// Once the film is there: makes room, the oldest first, and leaves nothing of its own work behind.
+pub fn Again.sweep(a: Again) needs { std.sys.Fs, std.sys.Clock } {
+    std.sys.Fs.remove_tree(a.now) catch { std.sys.IoError { .. } => {} }
+    try {
+        let all: Vec<(i64, u64, str)> = []
+        let sum: u64 = 0
+        let youngest: i64 = 0
+        let folders: Vec<(i64, str)> = []
+        for e in std.sys.Fs.list(a.folder)? {
+            let path = std.path.join(a.folder, e.name)
+            let s = std.sys.Fs.stat(path) catch { _ => continue }
+            youngest = std.num.max(youngest, s.modified.ns)
+            if e.name.starts_with("now-") {
+                folders.push((s.modified.ns, path))
+                continue
+            }
+            sum += s.len
+            if e.name.ends_with(".mp4") {
+                // One without the other is of no use, and has no age.
+                let age: i64 = try { std.sys.Fs.stat("${path[..path.len() - 4]}.json")?.modified.ns } catch { _ => 0 }
+                all.push((age, s.len, path))
+            }
+        }
+        // Those of films that never came to an end, a day ago or more.
+        for f in folders { if youngest - f.0 > 86_400_000_000_000 { std.sys.Fs.remove_tree(f.1)? } }
+        if sum <= REEL_ROOM { return }
+        // Another film that is being made right now may count on some of them. It makes room itself, once it is done.
+        for f in folders { if youngest - f.0 < 3_600_000_000_000 { return } }
+        all.sort_by { a, b => a.0.cmp(b.0) }
+        for x in all {
+            if sum <= REEL_ROOM / 4 * 3 { break }
+            std.sys.Fs.remove(x.2)?
+            std.sys.Fs.remove("${x.2[..x.2.len() - 4]}.json") catch { std.sys.IoError { .. } => {} }
+            sum -= x.1
+        }
+    } catch { std.sys.IoError { .. } => {} }
+}
+
+/// How much of the film was there, in seconds.
+pub fn Again.spared(a: Again, fps: f64) -> f64 {
+    let n: u64 = 0
+    for s in a.all { if s.slip is .Some(_) { n += s.frames } }
+    n.to_f64() / fps
+}
+
+// ---- The light around, which a shot makes once and then goes on with.
+
+priv fn put_eye(mut out: Vec<u8>, p: Params) { for v in [p.cam_pos, p.cam_fwd, p.cam_right, p.cam_up, math.Vec3 { x: p.focus, y: 0.0, z: 0.0 }] { for x in [v.x, v.y, v.z] { put_number(mut out, x.to_f64()) } } }
+
+/// The one there is, in a scene that `standing` has this about. Nothing if there is none.
+priv fn Stage.glow_of(st: Stage, j: Job, about: str) -> Option<Glow> {
+    let a = st.around ?? return .None
+    let (made, last) = (st.lit_at, st.lit_last)
+    let shows: Vec<u8> = []
+    put_text(mut shows, about)
+    j.script.put(made, made, mut shows)
+    let eye: Vec<u8> = []
+    put_eye(mut eye, a.0)
+    put_eye(mut eye, a.1)
+    .Some(Glow { id: hash_of(shows), eye: hash_of(eye), made, last, focus: a.0.focus.to_bits() })
+}
+
+/// Makes it again as it was, for a film that goes on in the middle of a shot.
+pub fn Stage.rekindle(mut st: Stage, mut j: Job, g: Glow) needs { Gpu, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    st.forget()
+    let _ = st.take(j, g.made)?
+    let (s, w, v) = st.moment(j, g.last)?
+    let whole_ = j.whole()
+    let (wide, tall) = s.look.art_size(s.render, whole_.0, whole_.1)
+    let last = j.params(w, s, v, wide, tall)
+    if st.around is .Some(a) {
+        let from_ = a.0
+        from_.focus = std.f32.from_bits(g.focus)
+        st.around = .Some((from_, last))
+    }
+    st.lit_at = g.made
+    st.lit_last = g.last
+}

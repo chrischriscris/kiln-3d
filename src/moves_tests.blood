@@ -1,0 +1,268 @@
+/// Keys, curves and ways, as changes to the text, and what hands do to them without a window.
+namespace kiln
+
+const FLIGHT: str = r##"{
+  "render": {"width": 320, "height": 200, "samples": 4}, "camera": {"position": [0, -4, 1], "look_at": [0, 0, 0.6]},
+  "environment": {"sky": {"sun_height": 13, "sun_turn": -100}},
+  "materials": {"m": {}},
+  "objects": [
+    {"name": "floor", "shape": "plane", "scale": 8, "material": "m"},
+    {"name": "ball", "shape": "sphere", "scale": 0.3, "position": [-1, 0, 0.15], "material": "m"},
+    {"name": "crate", "shape": "box", "scale": 0.3, "position": [1, 0, 0.15], "material": "m"}
+  ],
+  "animate": {
+    "objects.ball.rotation": {"0s": [0, 0, 0], "2s": [0, 90, 0]},
+    "objects.1.position": {"0s": [-1, 0, 0.15], "1s": {"value": [0, 0, 1], "ease": "out"}, "2s": {"value": [0.8, 0, 0.5], "ease": [0.65, 0, 0.9, 0.55]}},
+    "materials.m.roughness": {"0s": 0.2, "2s": 0.6}
+  }
+}
+"##
+
+priv fn flown(make: Vec<Change>) -> str fails { Issue } { edited(FLIGHT, make)?.0 }
+const WAY: str = "objects.1.position"
+
+test "moves: what moves about a thing, where it is first" {
+    let doc = parse(FLIGHT)?
+    let all = movers_of(doc, ["objects", "ball"])
+    assert [m.name.clone() for m in all] == ["Place", "Turn", "Roughness"] && all[0].track == WAY
+    assert movers_of(doc, ["camera"]).len() == 0 && movers_of(doc, ["objects", "crate"]).len() == 1
+    assert [m.time for m in marks_of(doc, WAY)] == [0.0, 1.0, 2.0]
+}
+
+test "moves: a curve is what CSS makes of the same numbers" {
+    assert (eased_by(0.25, 0.1, 0.25, 1.0, 0.5) - 0.8024).abs() < 1.0e-3
+    assert eased_by(0.42, 0.0, 0.58, 1.0, 0.0).abs() < 1.0e-9 && (eased_by(0.42, 0.0, 0.58, 1.0, 1.0) - 1.0).abs() < 1.0e-9
+    assert eased_by(0.3, 0.0, 0.3, 1.5, 0.6) > 1.0
+    // Every pace is the curve that it is drawn as.
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for p in paces() {
+            if p.curve.len() == 0 { continue }
+            let l = Library {}
+            let s = open_script(parse("{\"objects\": [], \"animate\": {\"camera.zoom\": {\"0s\": 1, \"2s\": {\"value\": 2, \"ease\": ${p.text}}}}}")?, ".", mut l)?
+            for i in 1u64..8 { assert (s.tracks[0].values(i.to_f64() * 0.25)[0] - 1.0 - eased_by(p.curve[0], p.curve[1], p.curve[2], p.curve[3], i.to_f64() / 8.0)).abs() < 2.0e-3 }
+        }
+        let l = Library {}
+        let bad = try {
+            let _ = open_script(parse("{\"objects\": [], \"animate\": {\"camera.zoom\": {\"0s\": 1, \"2s\": {\"value\": 2, \"ease\": [2, 0, 1]}}}}")?, ".", mut l)?
+            ""
+        } catch { Invalid { issues } => issues[0].text(), _ => ? }
+        assert bad.contains("four numbers")
+    }
+}
+
+test "moves: keys change their moment, their curve and nothing else" {
+    let doc = parse(FLIGHT)?
+    let (key, make) = retimed(doc, WAY, "1s", 1.25)
+    assert key == "1.25s" && flown(make)? == FLIGHT.replace("\"1s\"", "\"1.25s\"")
+    // Never past the ones beside it.
+    assert retimed(doc, WAY, "1s", 5.0).0 == "1.99s" && retimed(doc, WAY, "1s", -1.0).0 == "0.01s" && retimed(doc, WAY, "2s", 3.0).0 == "3s"
+    assert flown(paced(doc, WAY, "1s", "\"in\""))? == FLIGHT.replace("\"out\"", "\"in\"")
+    assert flown(paced(doc, WAY, "1s", "\"smooth\""))? == FLIGHT.replace("{\"value\": [0, 0, 1], \"ease\": \"out\"}", "[0, 0, 1]")
+    assert flown(paced(doc, "objects.ball.rotation", "2s", "[0.1, 0, 0.2, 1]"))? == FLIGHT.replace("\"2s\": [0, 90, 0]", "\"2s\": {\"value\": [0, 90, 0], \"ease\": [0.1, 0, 0.2, 1]}")
+    assert pace_of(doc, WAY, "2s").1 == .Some(2) && pace_of(doc, WAY, "1s").1 == .Some(6) && pace_of(doc, "objects.ball.rotation", "2s").1 == .Some(0)
+    assert flown(key_moved(doc, WAY, "1s", v3(0.5, 0.0, -0.2), 2))? == FLIGHT.replace("[0, 0, 1]", "[0.5, 0, 0.8]")
+}
+
+test "moves: a new key changes nothing yet, and the last but one ends it" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let doc = parse(FLIGHT)?
+        let l = Library {}
+        let was = open_script(doc, ".", mut l)?
+        for t in [0.4f64, 1.3, 1.8] {
+            let (key, make) = key_added(doc, WAY, t, was.tracks[1].said_at(t))
+            assert key == "${t}s"
+            let now = open_script(parse(flown(make)?)?, ".", mut l)?
+            for i in 0u64..21 {
+                let (a, b) = (was.tracks[1].values(i.to_f64() * 0.1), now.tracks[1].values(i.to_f64() * 0.1))
+                assert (a[0] - b[0]).abs() < 4.0e-3 && (a[2] - b[2]).abs() < 4.0e-3
+            }
+        }
+        assert key_added(doc, WAY, 1.001, "[0, 0, 0]").1.len() == 0
+        let two = flown(key_removed(doc, WAY, "1s"))?
+        assert marks_of(parse(two)?, WAY).len() == 2
+        let one = edited(two, key_removed(parse(two)?, WAY, "0s"))?.0
+        assert marks_of(parse(one)?, WAY).len() == 0 && one.contains("\"position\": [0.8, 0, 0.5]")
+        assert flown(set_going(doc, ["objects", "crate", "position"], "[1, 0, 0.15]", "[2, 0, 0.15]", 0.5, 2.0))?.contains("\"objects.crate.position\": {\"0.5s\": [1, 0, 0.15], \"2s\": [2, 0, 0.15]}")
+    }
+}
+
+test "moves: only the key in hand, and the plane of a way" {
+    let doc = parse(FLIGHT)?
+    assert flown(narrowed(moved_by(doc, "ball", v3(0.0, 1.0, 0.0), 2), .Some(1.0)))? == FLIGHT.replace("[0, 0, 1]", "[0, 1, 1]")
+    // Nothing turns at 1 s, so all of it does.
+    assert narrowed(spun_by(doc, "ball", 10.0, 0.0), .Some(1.0)).len() == 2
+    let n = plane_of([v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 1.0), v3(2.0, 0.0, 0.0)])
+    assert n is .Some(d) && d.y.abs() > 0.999
+    assert plane_of([v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(2.0, 0.0, 0.0)]) is .None
+    assert plane_of([v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 1.0), v3(2.0, 0.0, 0.0), v3(1.0, 1.0, 0.5)]) is .None
+}
+
+test "sun: a day goes from east to west over the south" {
+    let d = Day { noon: 180.0, top: 60.0, past: 0.0 }
+    let (morning, noon, evening) = (d.at(-90.0), d.at(0.0), d.at(90.0))
+    assert morning.0.abs() < 1.0e-6 && (morning.1 - 90.0).abs() < 1.0e-6 && (noon.0 - 60.0).abs() < 1.0e-6 && (evening.1 + 90.0).abs() < 1.0e-6
+    let places: Vec<(f64, f64)> = [(13.0, -24.0), (40.0, -120.0), (75.0, 10.0), (-8.0, 100.0)]
+    for p in places {
+        for late in [true, false] {
+            let day = day_with(p.0, p.1, late)
+            let at = day.at(day.past)
+            assert (at.0 - p.0).abs() < 1.0e-4 && wrapped_turn(at.1 - p.1).abs() < 1.0e-4
+        }
+    }
+    let day = likely_day(28.0, -125.0)
+    assert day.past > 0.0 && day.minutes() == 720 + (day.past * 4.0 + 0.5).to_i64()
+    assert light_called(5.0, true) == "Golden hour" && light_called(1.0, false) == "First light" && light_called(30.0, false) == "Morning"
+    let back = sun_place(sunward(33.0, -71.0))
+    assert (back.0 - 33.0).abs() < 1.0e-3 && (back.1 + 71.0).abs() < 1.0e-3
+    assert (at_haze(haze_at(0.4)) - 0.4).abs() < 0.01 && (at_softness(softness_at(0.7)) - 0.7).abs() < 0.01
+}
+
+test "sun: put elsewhere in a sky, as a light, and over time" {
+    let sky = parse("{\"environment\": {\"rotation\": 30, \"sky\": {\"sun_height\": 20, \"sun_turn\": 10}}}")?
+    let a = sun_of(sky) ?? Sunshine { height: 0.0, turn: 0.0 }
+    assert a.height == 20.0 && a.turn == 40.0 && a.light is .None
+    let make = sun_set(sky, a, 5.04, 100.0)
+    assert make[0].text == .Some("5") && make[1].text == .Some("70")
+    let lamp = parse("{\"lights\": [{\"type\": \"sphere\"}, {\"type\": \"sun\", \"direction\": [0, -1, -1]}]}")?
+    let b = sun_of(lamp) ?? Sunshine { height: 0.0, turn: 0.0 }
+    assert (b.height - 45.0).abs() < 1.0e-3 && b.turn.abs() < 1.0e-3 && b.light == .Some(1)
+    assert sun_set(lamp, b, 90.0, 0.0)[0].text == .Some("[0, 0, -1]")
+    let moving = parse("{\"environment\": {\"sky\": {}}, \"animate\": {\"environment.sky.sun_height\": {\"0s\": 5, \"1s\": 80}}}")?
+    let c = sun_set(moving, Sunshine { height: 5.0, turn: -120.0 }, 25.0, -120.0)
+    assert c[0].text == .Some("25") && c[1].text == .Some("90")
+    assert sun_of(parse("{}")?) is .None
+}
+
+test "strip: keys, curves and a way in the picture, by hand" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-strip-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(folder)?
+        defer std.sys.Fs.remove_tree(folder)?
+        let path = "$folder/s.json"
+        write_down(path, FLIGHT)?
+        let a = Args { words: ["window", path.clone()] }
+        let s = started(a)?
+        let _ = s.step(1)?
+        s.take("ball")
+        let n = 0u64
+        while n < 400 && (n < 4 || !s.finished || s.strip_due()) {
+            let _ = s.step((1 + n) * SECOND)?
+            n += 1
+        }
+        assert !s.strip_due() && s.reel.painted > 3
+        assert s.course.keys.len() == 3 && s.course.dots.len() > 20 && s.course.track == WAY
+        let t = 1000 * SECOND
+
+        // A drag of the dot at the top moves that key in the plane of the way, and the picture goes to its moment.
+        let k = s.course.keys[1]
+        s.handle(Deed { kind: PRESS, x: k.0, y: k.1 }, a, t)?
+        s.handle(Deed { kind: DRAG, x: k.0 + 0.1, y: k.1 - 0.05, dx: 0.1, dy: -0.05 }, a, t)?
+        assert s.time == 1.0 && s.course.picked == "1s" && s.trial is .Some(_)
+        s.handle(Deed { kind: RELEASE }, a, t)?
+        let v = as_list(value_at(s.plain, WAY, "1s"), 0.0)
+        assert v[0] > 0.2 && v[1] == 0.0 && v[2] > 1.05 && s.steps.len() == 1
+        assert as_list(value_at(s.plain, WAY, "0s"), 0.0) == [-1.0, 0.0, 0.15]
+
+        // Then a curve, a moment, and one more key.
+        s.attend_panels(Deed { kind: KEY, held: KEY_CURVE, x: 0.2, y: 0.0, dx: 0.4, dy: 1.2 }, "", a, t + SECOND)?
+        s.attend_panels(Deed { kind: KEY, held: CURVE_DONE }, "", a, t + SECOND)?
+        assert pace_of(s.plain, WAY, "1s").0 == [0.2, 0.0, 0.4, 1.2]
+        s.attend_panels(Deed { kind: KEY, held: KEY_TIME, x: 1.0, y: 1.3 }, "", a, t + 2 * SECOND)?
+        s.attend_panels(Deed { kind: KEY, held: KEY_TIME, x: 1.0, y: 1.5, dy: 1.0 }, "", a, t + 2 * SECOND)?
+        assert s.course.picked == "1.5s" && s.time == 1.5 && s.steps.len() == 3
+        s.act(Deed { kind: SEEK, x: 0.5 }, t + 3 * SECOND)?
+        s.attend_panels(Deed { kind: KEY, held: ADD_KEY }, "", a, t + 3 * SECOND)?
+        assert marks_of(s.plain, WAY).len() == 4 && s.course.picked == "0.5s"
+        s.handle(Deed { kind: DELETE }, a, t + 4 * SECOND)?
+        assert marks_of(s.plain, WAY).len() == 3 && object_index(s.plain, "ball") is .Some(_)
+        for i in 0u64..5 { s.handle(Deed { kind: UNDO }, a, t + (5 + i) * SECOND)? }
+        assert std.sys.Fs.read_text(path)? == FLIGHT
+
+        // A still thing starts to move, and stands still again.
+        s.take("crate")
+        s.attend_panels(Deed { kind: KEY, held: SET_GOING }, "", a, t + 20 * SECOND)?
+        assert marks_of(s.plain, "objects.crate.position").len() == 2
+        s.attend_panels(Deed { kind: KEY, held: SET_GOING }, "", a, t + 21 * SECOND)?
+        assert track_of(s.plain, "crate", "position") is .None && s.touched() == .Some(2)
+    }
+}
+
+test "sun: dragged along its way in the picture" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-dial-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(folder)?
+        defer std.sys.Fs.remove_tree(folder)?
+        let path = "$folder/s.json"
+        write_down(path, FLIGHT)?
+        let a = Args { words: ["window", path.clone()] }
+        let s = started(a)?
+        let _ = s.step(1)?
+        s.attend_panels(Deed { kind: SUN, held: SHOW_SUN }, "", a, SECOND)?
+        assert s.dial is .Some(_)
+        let p = s.params(s.view(SECOND), s.width, s.height)
+        let (middle, far) = dial_in(p)
+        let day = if s.dial is .Some(d) { d.day } else { likely_day(0.0, 0.0) }
+        let start = place_of(p, middle.add(sunward(13.0, -100.0).scale(far))) ?? (0.0, 0.0)
+        let higher = day.at(day.past - 20.0)
+        let end = place_of(p, middle.add(sunward(higher.0, higher.1).scale(far))) ?? (0.0, 0.0)
+        s.handle(Deed { kind: PRESS, x: start.0, y: start.1 }, a, 2 * SECOND)?
+        for i in 1u64..11 {
+            let k = i.to_f32() / 10.0
+            s.handle(Deed { kind: DRAG, x: start.0 + (end.0 - start.0) * k, y: start.1 + (end.1 - start.1) * k }, a, 2 * SECOND + i)?
+        }
+        assert s.step(2 * SECOND + 20)? && s.stage.hurried
+        s.handle(Deed { kind: RELEASE }, a, 3 * SECOND)?
+        let now = sun_of(s.plain) ?? Sunshine { height: 0.0, turn: 0.0 }
+        assert (now.height - higher.0).abs() < 1.0 && wrapped_turn(now.turn - higher.1).abs() < 1.5 && s.steps.len() == 1
+        s.attend_panels(Deed { kind: SUN, held: SUN_AT, x: 2.0 }, "", a, 4 * SECOND)?
+        assert (sun_of(s.plain) ?? now).height == SUN_HEIGHTS[2]
+        s.attend_panels(Deed { kind: SUN, held: SUN_HAZE, x: 0.5, dy: 1.0 }, "", a, 5 * SECOND)?
+        assert child(child(child(s.plain, "environment"), "sky"), "haze").as_f64() is .Some(_) && s.steps.len() == 3
+        s.handle(Deed { kind: BACK }, a, 6 * SECOND)?
+        assert s.dial is .None
+    }
+}
+
+test "sun: the quick sky looks like the whole one" {
+    provide { std.tasks.PoolTasks } {
+        let a = air_of(20)
+        for h in [4.0f32, 35.0] {
+            let (whole, quick) = (a.picture(h), a.quick_picture(h))
+            assert whole.len() == quick.len()
+            let (off, all) = (0.0f64, 0.0f64)
+            for i in 0..whole.len() / 4 {
+                if i % 97 != 0 { continue }
+                let (p, q) = (unpack_light(std.bytes.load_u32_le(whole, i * 4)), unpack_light(std.bytes.load_u32_le(quick, i * 4)))
+                off += (p.y - q.y).abs().to_f64()
+                all += p.y.to_f64()
+            }
+            assert off < all * 0.06
+        }
+    }
+}
+
+test "strip: any setting starts to change over time from the details" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-over-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(folder)?
+        defer std.sys.Fs.remove_tree(folder)?
+        let path = "$folder/s.json"
+        write_down(path, FLIGHT)?
+        let a = Args { words: ["window", path.clone()] }
+        let s = started(a)?
+        let _ = s.step(1)?
+        s.attend_panels(Deed { kind: DETAILS, x: 1.0 }, "", a, SECOND)?
+        s.attend_panels(Deed { kind: SUBJECT }, "[\"camera\"]", a, 2 * SECOND)?
+        s.attend_panels(Deed { kind: FIELD, held: OVER_TIME, dy: 1.0 }, "[\"camera\", \"fov\"]\n", a, 3 * SECOND)?
+        assert marks_of(s.plain, "camera.fov").len() == 2 && s.course.track == "camera.fov" && s.course.picked == "2s" && s.time == 2.0
+        // At the moment of a key, the setting is that key.
+        s.told = 0
+        s.tell_details(4 * SECOND)
+        assert s.told_text.contains("\"key\": \"[\\\"animate\\\",\\\"camera.fov\\\",\\\"2s\\\"]\", \"name\": \"Field of view\"")
+        s.act(Deed { kind: SEEK, x: 1.0 }, 5 * SECOND)?
+        s.tell_details(6 * SECOND)
+        assert s.told_text.contains("\"key\": \"[\\\"camera\\\",\\\"fov\\\"]\", \"name\": \"Field of view\"")
+        s.handle(Deed { kind: UNDO }, a, 4 * SECOND)?
+        assert std.sys.Fs.read_text(path)? == FLIGHT
+    }
+}

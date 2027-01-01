@@ -1,0 +1,124 @@
+namespace kiln
+
+const MOVING: str = r##"{"render": {"width": 96, "height": 64, "samples": 16}, "materials": {"m": {}, "n": {"color": "#ff0000"}}, "objects": [
+    {"name": "a", "shape": "box", "material": "m", "scale": [3, 0.4, 0.4]}, {"name": "b", "shape": "sphere", "material": "m", "position": [0, 0, 2]}],
+    "animate": {
+        "objects.b.position": {"2s": [4, 0, 2], "0s": [0, 0, 2], "1s": [1, 0, 2]},
+        "objects.b.scale": {"0s": 1, "1s": {"value": 3, "ease": "in"}, "2s": {"value": 1, "ease": "hold"}},
+        "objects.a.material": {"0s": "m", "1s": "n"},
+        "materials.n.color": {"0s": "#ff0000", "2s": {"value": "#0000ff", "ease": "linear"}},
+        "camera.orbit": {"0s": [0, 0], "2s": [360, 0]}
+    }}"##
+
+priv fn script(text: str) -> Script needs { std.sys.Fs, std.tasks.Tasks } fails { Issue, Invalid } {
+    let l = Library {}
+    open_script(parse(text)?, ".", mut l)?
+}
+
+test "values pass through their keys, in any order written, and rest outside them" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let s = script(MOVING)?
+        assert s.duration == 2.0
+        assert s.at(0.0).objects[1].position == v3(0.0, 0.0, 2.0)
+        assert s.at(1.0).objects[1].position == v3(1.0, 0.0, 2.0)
+        assert s.at(9.0).objects[1].position == v3(4.0, 0.0, 2.0)
+        assert s.at(-1.0).objects[1].position == v3(0.0, 0.0, 2.0)
+    }
+}
+
+test "smooth motion never goes back or overshoots" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let s = script(MOVING)?
+        let last: f32 = -0.001
+        for i in 0u64..201 {
+            let x = s.at(i.to_f64() / 100.0).objects[1].position.x
+            assert x >= last - 1.0e-5 && x <= 4.0
+            last = x
+        }
+        // It rests at the first key and is already moving at the middle one.
+        assert s.at(0.02).objects[1].position.x < 0.002
+        assert s.at(1.02).objects[1].position.x > 1.02
+    }
+}
+
+test "eases, holds, text and colours" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let s = script(MOVING)?
+        assert (s.at(0.5).objects[1].scale.x - 1.5).abs() < 1.0e-5
+        assert s.at(1.9).objects[1].scale.x == 3.0
+        assert s.at(2.0).objects[1].scale.x == 1.0
+        assert s.at(0.9).objects[0].material == 0
+        assert s.at(1.0).objects[0].material == 1
+        let c = s.at(1.0).materials[1].color
+        assert (c.x - 0.5).abs() < 1.0e-5 && (c.z - 0.5).abs() < 1.0e-5
+    }
+}
+
+test "since when a scene has looked as it does" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let s = script("{\"objects\": [{\"name\": \"b\", \"shape\": \"box\", \"material\": \"m\"}], \"materials\": {\"m\": {}}, \"animate\": {\"objects.b.position\": {\"1s\": [0, 0, 0], \"2s\": [1, 0, 0], \"4s\": [1, 0, 0]}, \"objects.b.scale\": {\"5s\": 1, \"6s\": 2}}}")?
+        assert [s.since(t) for t in [0.5f64, 1.0, 1.5, 3.0, 4.5, 5.5, 9.0]] == [0.0f64, 0.0, 1.5, 2.0, 4.0, 5.5, 6.0]
+        for t in [0.5f64, 3.0, 4.5, 9.0] {
+            let (now, then) = (s.at(t), s.at(s.since(t)))
+            assert now.objects[0].scale == then.objects[0].scale && now.objects[0].position.sub(then.objects[0].position).length() == 0.0
+        }
+    }
+}
+
+test "the automatic camera keeps everything in view for the whole animation, and holds its distance" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let s = script(MOVING)?
+        let st = Stage {}
+        let how = st.framing(s, 1.5)?
+        let far: f32 = -1.0
+        for i in 0u64..41 {
+            let scene = s.at(i.to_f64() / 20.0)
+            let w = st.pose(scene)?
+            let v = w.view(scene.camera, 1.5, how)
+            let p = w.params(scene, v, 96, 64)
+            for t in w.things {
+                for c in 0u64..8 {
+                    let at = project(p, t.bounds.corner(c)) ?? (-1.0, -1.0)
+                    assert at.0 > 0.0 && at.0 < 96.0 && at.1 > 0.0 && at.1 < 64.0
+                }
+            }
+            let d = v.position.sub(v.look_at).length()
+            if far > 0.0 { assert (d - far).abs() < 0.001 * far }
+            far = d
+        }
+    }
+}
+
+priv fn camera(fields: str) -> View needs { std.sys.Fs, std.tasks.Tasks } fails { Issue, Invalid, BadMesh, std.sys.IoError } {
+    let s = script("{\"materials\": {\"m\": {}}, \"objects\": [{\"name\": \"a\", \"shape\": \"box\", \"material\": \"m\"}, {\"name\": \"far one\", \"shape\": \"box\", \"material\": \"m\", \"position\": [5, 0, 0]}], \"camera\": {$fields}}")?.at(0.0)
+    let st = Stage {}
+    st.pose(s)?.view(s.camera, 1.5, .None)
+}
+
+priv fn near(a: math.Vec3, b: math.Vec3) -> bool { a.sub(b).length() < 1.0e-3 }
+
+test "camera moves" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let base = "\"position\": [0, -4, 0], \"look_at\": [0, 0, 0]"
+        assert near(camera("$base, \"orbit\": [90, 0]")?.position, v3(4.0, 0.0, 0.0))
+        assert near(camera("$base, \"orbit\": [0, 30]")?.position, v3(0.0, -3.4641, 2.0))
+        assert camera("$base, \"orbit\": [0, 500]")?.position.z < 4.0
+        assert near(camera("$base, \"zoom\": 2")?.position, v3(0.0, -2.0, 0.0))
+        let panned = camera("$base, \"pan\": [0.5, 0], \"fov\": 90")?
+        assert near(panned.position, v3(6.0, -4.0, 0.0)) && near(panned.look_at, v3(6.0, 0.0, 0.0))
+        assert near(camera("$base, \"roll\": 90")?.up, math.Vec3.X)
+        assert near(camera("\"position\": [0, -4, 0], \"look_at\": \"far one\"")?.look_at, v3(5.0, 0.0, 0.0))
+        assert camera("\"from\": \"left\"")?.position.x < -1.0
+        assert camera("\"from\": \"top\"")?.position.z > 1.0
+    }
+}
+
+test "several patches at once, and null takes a field out" {
+    let v = patched(parse(r##"{"a": {"b": 1, "c": 2}, "l": [{"name": "x", "k": 1}, {"name": "y"}]}"##)?, [
+        Patch { path: ["a", "b"], text: "null" }, Patch { path: ["l", "y", "k"], text: "[1]" }, Patch { path: ["l", "0", "k"], text: "5" }, Patch { path: ["n", "m"], text: "true" },
+    ])?
+    assert v.encode() == r##"{"a":{"c":2},"l":[{"name":"x","k":5},{"name":"y","k":[1]}],"n":{"m":true}}"##
+    // A whole new thing, and then something in it.
+    let w = patched(parse(r##"{"a": 1}"##)?, [Patch { path: ["m", "x"], text: r##"{"k": [1, 2], "l": 3}"## }, Patch { path: ["m", "x", "k"], text: "4" }, Patch { path: ["m", "x", "n"], text: "5" }])?
+    assert w.encode() == r##"{"a":1,"m":{"x":{"k":4,"l":3,"n":5}}}"##
+}

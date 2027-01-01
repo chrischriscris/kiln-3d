@@ -1,0 +1,69 @@
+/// Where samples go.
+namespace kiln
+
+/// Four rows of eight tiles that have had 32 samples each. A sample costs ten steps, or a hundred on the right.
+priv fn looked() -> Effort {
+    let e = effort(64, 32)
+    e.even(32)
+    for u in e.units(0, 1) { e.took(u, 0, u.count * (if u.tile % 8 >= 4 { 100 } else { 10 })) }
+    e.settle()
+    move e
+}
+
+priv fn spent(e: Effort) -> f32 {
+    let sum: f32 = 0.0
+    for t in 0..e.done.len() { sum += (e.done[t] + e.quota[t]).to_f32() * (if t % 8 >= 4 { 100.0 } else { 10.0 }) }
+    sum
+}
+
+test "units cover every sample once" {
+    let e = effort(60, 20)
+    assert e.done.len() == 24
+    e.even(7)
+    e.settle()
+    e.even(40)
+    e.quota[5] = 301
+    let seen: Vec<Vec<u32>> = [Vec.filled(400, 0) for _ in 0..24]
+    // Motion blur does a round in several parts.
+    for k in 0u32..3 { for u in e.units(k, 3) {
+        assert u.count > 0 && u.count <= SLICE
+        for s in u.first..u.first + u.count { seen[u.tile.to_u64()][s.to_u64()] += 1 }
+    } }
+    for t in 0..24 { for s in 0u64..400 {
+        let due = s >= 7 && s < 7 + e.quota[t].to_u64()
+        assert seen[t][s] == (if due { 1 } else { 0 })
+    } }
+}
+
+test "equal noise gets equal samples" {
+    let e = effort(64, 32)
+    e.even(32)
+    for u in e.units(0, 1) { e.took(u, u.count, u.count) }
+    e.settle()
+    e.share(Vec.filled(32, 0.01f32), 128)
+    for q in e.quota { assert q == 96 }
+}
+
+test "noisy tiles get more, costly tiles fewer, and the work adds up" {
+    let e = looked()
+    let errors: Vec<f32> = Vec.filled(32, 0.01)
+    errors[9] = 1.0
+    errors[14] = 1.0
+    e.share(errors, 128)
+    // As much work as 128 samples everywhere would be.
+    let even = 128.0 * 16.0 * 110.0
+    assert (spent(e) / even - 1.0).abs() < 0.03
+    assert e.quota[9] > e.quota[24] && e.quota[14] > e.quota[31]
+    assert e.quota[24] > e.quota[31]
+    for t in 0..32 {
+        assert e.done[t] + e.quota[t] >= 32
+        assert e.done[t] + e.quota[t] <= 32 * 6
+        assert e.quota[t] % 4 == 0
+    }
+}
+
+test "pictures without any noise still get their samples" {
+    let e = looked()
+    e.share(Vec.filled(32, 0.0f32), 128)
+    for t in 0..32 { assert e.done[t] + e.quota[t] >= 32 }
+}

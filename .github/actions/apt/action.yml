@@ -1,0 +1,28 @@
+name: apt
+description: Installs packages, and keeps them for next time, as Ubuntu's servers can take minutes.
+inputs:
+  packages:
+    required: true
+    description: Names, with spaces between them.
+runs:
+  using: composite
+  steps:
+    - id: key
+      shell: bash
+      run: echo "key=apt-$ImageVersion-$(echo '${{ inputs.packages }}' | cksum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+    - id: kept
+      uses: actions/cache@v5
+      with:
+        path: ~/debs
+        key: ${{ steps.key.outputs.key }}
+    - if: steps.kept.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        mkdir -p ~/debs/partial
+        sudo apt-get update -q
+        sudo apt-get install -qqy --no-install-recommends --download-only -o Dir::Cache::archives="$HOME/debs" ${{ inputs.packages }}
+        sudo rm -rf ~/debs/partial ~/debs/lock && sudo chown -R "$USER" ~/debs
+    - shell: bash
+      run: |
+        sudo rm -f /var/lib/man-db/auto-update
+        sudo dpkg -i --force-unsafe-io ~/debs/*.deb >/dev/null

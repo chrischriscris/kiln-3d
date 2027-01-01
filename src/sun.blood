@@ -1,0 +1,119 @@
+/// The sun over a scene, and its way through the day: where it stands at what time, what that light is called, and the
+/// changes that put it elsewhere. Nothing here knows about a window or a picture.
+namespace kiln
+
+/// Where the sun is: degrees above the horizon, and where on the compass, as `environment.sky` has it.
+pub struct Sunshine {
+    height: f64
+    turn: f64
+    /// The light it is, by number. None for the one in the sky.
+    light: Option<u64> = .None
+    haze: f64 = 1.0
+    size: f64 = 0.53
+}
+
+/// A day: where the sun is at noon and how high, and how far the day turned since then, in degrees. It turns by 15 in an
+/// hour, and everything here is as on the first day of spring, when a day is as long as a night.
+@derive(Copy)
+pub struct Day { noon: f64, top: f64, past: f64 }
+
+/// How high the sun gets, unless it is higher already.
+const TOP: f64 = 60.0
+
+priv fn rad(degrees: f64) -> f64 { degrees * std.f64.PI / 180.0 }
+priv fn deg(radians: f64) -> f64 { radians * 180.0 / std.f64.PI }
+/// From -180 to 180.
+pub fn wrapped_turn(d: f64) -> f64 { d - 360.0 * std.f64.floor((d + 180.0) / 360.0) }
+
+/// Height and turn at so many degrees past noon.
+pub fn Day.at(d: Day, past: f64) -> (f64, f64) {
+    let (s, c) = std.f64.sin_cos(rad(past))
+    let (up, flat) = std.f64.sin_cos(rad(d.top))
+    (deg(std.f64.asin(std.f64.clamp(c * up, -1.0, 1.0))), wrapped_turn(d.noon + deg(std.f64.atan2(s, c * flat))))
+}
+
+/// The day with the sun at this place. `late` says whether noon is over.
+pub fn day_with(height: f64, turn: f64, late: bool) -> Day {
+    let top = std.f64.max(TOP, height)
+    let past = deg(std.f64.acos(std.f64.clamp(std.f64.sin(rad(height)) / std.f64.sin(rad(top)), -1.0, 1.0)))
+    if !late { past = -past }
+    let d = Day { noon: 0.0, top, past }
+    Day { noon: wrapped_turn(turn - d.at(past).1), top, past }
+}
+
+/// The same, for a sun that nobody has moved yet: of the two days, the one with its noon more to the south.
+pub fn likely_day(height: f64, turn: f64) -> Day {
+    let early = day_with(height, turn, false)
+    let late = day_with(height, turn, true)
+    if std.f64.cos(rad(early.noon)) < std.f64.cos(rad(late.noon)) - 1.0e-6 { early } else { late }
+}
+
+/// Minutes since midnight.
+pub fn Day.minutes(d: Day) -> i64 { std.f64.round(720.0 + d.past * 4.0).to_i64() }
+
+/// The same day when the sun is that high, on the same side of noon.
+pub fn Day.when_at(d: Day, height: f64) -> Day {
+    let past = deg(std.f64.acos(std.f64.clamp(std.f64.sin(rad(height)) / std.f64.sin(rad(d.top)), -1.0, 1.0)))
+    Day { noon: d.noon, top: d.top, past: if d.past < 0.0 { -past } else { past } }
+}
+
+pub fn light_called(height: f64, late: bool) -> str {
+    if height >= 42.0 { "High sun" } else if height >= 16.0 { if late { "Late afternoon" } else { "Morning" } } else if height >= 4.0 { "Golden hour" } else if height >= -1.0 { if late { "Last light" } else { "First light" } } else if height >= -12.0 { if late { "Dusk" } else { "Dawn" } } else { "Night" }
+}
+/// Heights to choose from.
+pub const SUN_HEIGHTS: [f64; 4] = [52.0, 28.0, 9.0, 1.5]
+
+/// The direction to the sun.
+pub fn sunward(height: f64, turn: f64) -> math.Vec3 {
+    let (up, flat) = std.f64.sin_cos(rad(height))
+    let (side, ahead) = std.f64.sin_cos(rad(turn))
+    v3((side * flat).to_f32(), (ahead * flat).to_f32(), up.to_f32())
+}
+pub fn sun_place(way: math.Vec3) -> (f64, f64) {
+    let w = way.normalize_or_zero()
+    (deg(std.f64.asin(std.f64.clamp(w.z.to_f64(), -1.0, 1.0))), deg(std.f64.atan2(w.x.to_f64(), w.y.to_f64())))
+}
+
+/// The sun of a scene, if it has one.
+pub fn sun_of(doc: std.json.Value) -> Option<Sunshine> {
+    let e = child(doc, "environment")
+    let air = child(e, "sky")
+    if air.is_object() && child(e, "image").is_null() {
+        return .Some(Sunshine { height: (child(air, "sun_height").as_f64() ?? 40.0), turn: wrapped_turn((child(air, "sun_turn").as_f64() ?? -120.0) + (child(e, "rotation").as_f64() ?? 0.0)), haze: (child(air, "haze").as_f64() ?? 1.0), size: (child(air, "sun_size").as_f64() ?? 0.53) })
+    }
+    let all = child(doc, "lights")
+    for i in 0..all.len() {
+        let .Some(l) = all.at_view(i) else { continue }
+        if text(l, .Null, "type") != "sun" { continue }
+        let way = as_list(child(l.to_owned(), "direction"), 0.0)
+        if child(l.to_owned(), "direction").is_null() || way.len() != 3 { way = [-0.4, 0.5, -1.0] }
+        let (height, turn) = sun_place(v3(-way[0].to_f32(), -way[1].to_f32(), -way[2].to_f32()))
+        return .Some(Sunshine { height, turn, light: .Some(i), size: child(l.to_owned(), "angle").as_f64() ?? 0.53 })
+    }
+    .None
+}
+
+/// Puts the sun somewhere else. One that moves over time takes its whole way along.
+pub fn sun_set(doc: std.json.Value, was: Sunshine, height: f64, turn: f64) -> Vec<Change> {
+    if was.light is .Some(i) {
+        // A sun of its own has no dusk. It would shine from below.
+        let w = sunward(std.f64.clamp(height, 1.0, 90.0), turn)
+        return [change(["lights", "$i", "direction"], listed_text([tidy(-w.x.to_f64(), 4), tidy(-w.y.to_f64(), 4), tidy(-w.z.to_f64(), 4)]))]
+    }
+    let out: Vec<Change> = []
+    let there = child(doc, "animate")
+    let up = std.f64.clamp(height, -18.0, 90.0)
+    if child(there, "environment.sky.sun_height").is_null() { out.push(change(["environment", "sky", "sun_height"], number(tidy(up, 1)))) } else { for c in all_nudged(doc, "environment.sky.sun_height", up - was.height, -18.0, 90.0) { out.push(c.clone()) } }
+    let around = turn - (child(child(doc, "environment"), "rotation").as_f64() ?? 0.0)
+    if child(there, "environment.sky.sun_turn").is_null() { out.push(change(["environment", "sky", "sun_turn"], number(tidy(wrapped_turn(around), 1)))) } else { for c in all_nudged(doc, "environment.sky.sun_turn", wrapped_turn(turn - was.turn), -1.0e6, 1.0e6) { out.push(c.clone()) } }
+    out
+}
+
+/// A sky with its sun in place of whatever light comes from around the scene.
+pub fn sky_put() -> Vec<Change> { [change(["environment"], "{\"sky\": {\"sun_height\": 35, \"sun_turn\": -60}}")] }
+
+/// Haze and the size of the sun as places on a slider, and back.
+pub fn haze_at(x: f64) -> f64 { precise(0.3 * std.f64.pow(40.0, std.f64.clamp(x, 0.0, 1.0))) }
+pub fn at_haze(haze: f64) -> f64 { std.f64.clamp(std.f64.ln(std.f64.max(haze, 0.3) / 0.3) / std.f64.ln(40.0), 0.0, 1.0) }
+pub fn softness_at(x: f64) -> f64 { precise(0.5 * std.f64.pow(60.0, std.f64.clamp(x, 0.0, 1.0))) }
+pub fn at_softness(size: f64) -> f64 { std.f64.clamp(std.f64.ln(std.f64.max(size, 0.5) / 0.5) / std.f64.ln(60.0), 0.0, 1.0) }

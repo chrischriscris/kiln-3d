@@ -1,0 +1,701 @@
+/// Binary glTF reader: meshes, materials, textures, bones and clips.
+namespace kiln
+
+/// A node of the file. Bones are nodes, and so are the parts of a machine.
+pub struct Bone {
+    /// As written in the file.
+    label: str
+    /// Evened out: `mixamorig:LeftArm` and `arm.L` are both `left_arm`.
+    name: str
+    parent: u32
+    at: math.Vec3
+    turn: math.Quat
+    size: math.Vec3
+    /// Whether a mesh hangs from it.
+    joint: bool = false
+    /// Where it ends, seen from itself. Files only say so when Kiln wrote them.
+    tip: Option<math.Vec3> = .None
+    /// Where the middle of its limb goes when it bends, in the model's own directions at rest.
+    bend: Option<math.Vec3> = .None
+    /// How many bones reach along with it, or 0 for as many as an arm has.
+    joints: u32 = 0
+}
+
+pub struct Skin { joints: Vec<u32>, inverse: Vec<math.Transform> }
+
+/// A mesh with one material.
+pub struct Piece {
+    mesh: Mesh
+    /// Per vertex, or empty.
+    uv: Vec<(f32, f32)> = []
+    tint: Vec<u32> = []
+    joints: Vec<[u16; 4]> = []
+    weights: Vec<[f32; 4]> = []
+    material: u64
+    targets: Vec<Target> = []
+}
+
+/// Where a piece hangs.
+@derive(Copy)
+pub struct Part {
+    piece: u64, bone: u64, skin: Option<u64>
+    /// Where the targets of its piece start among those of the model.
+    face: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum Moves { At, Turn, Size, Face }
+@derive(Copy, Eq)
+pub enum Between { Straight, Steps, Curve }
+
+/// `bone` is the number of a morph when it moves the face.
+pub struct Channel { bone: u64, what: Moves, how: Between, times: Vec<f32>, values: Vec<f32> }
+pub struct Clip {
+    name: str, seconds: f32, channels: Vec<Channel>
+    /// What didn't work out while making it.
+    notes: Vec<str> = []
+}
+
+pub struct Texture { w: u32, h: u32, flags: u32, pixels: Vec<u8> }
+
+pub struct Model {
+    path: str
+    bones: Vec<Bone> = []
+    /// Parents before children.
+    order: Vec<u64> = []
+    /// Where every bone is at rest, standing upright.
+    rest: Vec<math.Transform> = []
+    rest_turn: Vec<math.Quat> = []
+    /// Quarter turns from facing -y to where the model faces.
+    facing: u64 = 0
+    skins: Vec<Skin> = []
+    pieces: Vec<Piece> = []
+    parts: Vec<Part> = []
+    morphs: Vec<Morph> = []
+    clips: Vec<Clip> = []
+    materials: Vec<GpuMaterial> = []
+    material_names: Vec<str> = []
+    textures: Vec<Texture> = []
+    /// What the file has and Kiln can't show.
+    ignored: Vec<str> = []
+    /// Made from parts in the scene. Its pieces then use the scene's materials, or `NOTHING` for the object's.
+    built: Option<Built> = .None
+    /// A drawing in the scene. Its pieces have materials of their own, or those of the scene with `IN_SCENE` added.
+    drawn: Option<Drawn> = .None
+    /// Its materials that show pictures out of the library, and which. Of a video also the moment, unless it plays along.
+    pictures: Vec<(u64, u64, Option<f64>)> = []
+    /// Whether the GPU has the colours of a drawing.
+    hung: bool = false
+    /// Water that moves by itself, see `src/sea.blood`.
+    sea: Option<Sea> = .None
+}
+
+/// glTF has y up and the front towards z.
+pub fn upright() -> math.Quat { math.Quat.from_rotation_x(std.f32.PI * 0.5) }
+
+const CLAMP_X: u32 = 1
+const CLAMP_Y: u32 = 2
+const NEAREST: u32 = 4
+/// A row of colours that goes out from the middle.
+const ROUND_ABOUT: u32 = 8
+/// How much water is pushed together, for foam, and not a colour.
+const SEA: u32 = 16
+
+priv fn broken(message: str) -> BadMesh { BadMesh { path: "", message: message.clone() } }
+
+priv fn or(v: std.json.Value, k: str, other: f32) -> f32 { if v.get_view(k) is .Some(x) { (x.as_f64() ?? other.to_f64()).to_f32() } else { other } }
+priv fn index(v: std.json.Value, k: str) -> Option<u64> {
+    let .Some(x) = v.get_view(k) else { return .None }
+    let n = x.as_f64() ?? return .None
+    if n >= 0.0 && n < 4.0e9 { .Some(n.to_u64()) } else { .None }
+}
+priv fn size_of(v: std.json.Value, k: str) -> u64 { index(v, k) ?? 0 }
+priv fn length_of(v: std.json.Value, k: str) -> u64 { if v.get_view(k) is .Some(x) && x.is_array() { x.len() } else { 0 } }
+priv fn entry(doc: std.json.Value, list: str, i: u64) -> std.json.Value fails { BadMesh } {
+    if doc.get_view(list) is .Some(l) && l.at_view(i) is .Some(x) { return x.to_owned() }
+    fail broken("refers to $list[$i], which it doesn't have")
+}
+
+/// The bytes of a buffer view.
+priv fn view_bytes(doc: std.json.Value, bin: [u8], i: u64) -> (u64, u64, u64) fails { BadMesh } {
+    let v = entry(doc, "bufferViews", i)?
+    let start = size_of(v, "byteOffset")
+    let len = size_of(v, "byteLength")
+    if size_of(v, "buffer") != 0 || start + len > bin.len() { fail broken("is cut short, or keeps its data in another file") }
+    (start, len, size_of(v, "byteStride"))
+}
+
+/// Reads an accessor of any kind as floats. Also returns how many go together.
+priv fn numbers(doc: std.json.Value, bin: [u8], i: u64) -> (Vec<f32>, u64) fails { BadMesh } {
+    let a = entry(doc, "accessors", i)?
+    let ty = text(a, .Null, "type")
+    let wide: u64 = if ty == "SCALAR" { 1 } else if ty == "VEC2" { 2 } else if ty == "VEC3" { 3 } else if ty == "VEC4" { 4 } else if ty == "MAT4" { 16 } else { fail broken("has data of an unknown type ${quote(ty)}") }
+    let count = size_of(a, "count")
+    let kind = size_of(a, "componentType")
+    let full = if a.get_view("normalized") is .Some(n) { n.as_bool() ?? false } else { false }
+    let out: Vec<f32> = if index(a, "bufferView") is .Some(vi) { floats_at(doc, bin, vi, size_of(a, "byteOffset"), count, wide, kind, full)? } else {
+        if count > 100_000_000 { fail broken("claims to have too much data") }
+        Vec.filled(count * wide, 0.0)
+    }
+    // Some lists only say where they differ.
+    let less = child(a, "sparse")
+    if less.is_object() {
+        let n = size_of(less, "count")
+        let where_ = child(less, "indices")
+        let what = child(less, "values")
+        let at = floats_at(doc, bin, index(where_, "bufferView") ?? 0xffff_ffff, size_of(where_, "byteOffset"), n, 1, size_of(where_, "componentType"), false)?
+        let new = floats_at(doc, bin, index(what, "bufferView") ?? 0xffff_ffff, size_of(what, "byteOffset"), n, wide, kind, full)?
+        for i in 0..n {
+            let k = at[i].to_u64()
+            if k >= count { fail broken("has a list that runs past its data") }
+            for c in 0..wide { out[k * wide + c] = new[i * wide + c] }
+        }
+    }
+    (move out, wide)
+}
+
+/// Reads `count` items of `wide` numbers from a buffer view.
+priv fn floats_at(doc: std.json.Value, bin: [u8], vi: u64, skip: u64, count: u64, wide: u64, kind: u64, full: bool) -> Vec<f32> fails { BadMesh } {
+    let (start, len, stride) = view_bytes(doc, bin, vi)?
+    let bytes: u64 = if kind == 5120 || kind == 5121 { 1 } else if kind == 5122 || kind == 5123 { 2 } else if kind == 5125 || kind == 5126 { 4 } else { fail broken("has data of an unknown type $kind") }
+    if stride == 0 { stride = wide * bytes }
+    if count > 0 && skip + (count - 1) * stride + wide * bytes > len { fail broken("has a list that runs past its data") }
+    let out: Vec<f32> = Vec.with_capacity<f32>(count * wide)
+    for k in 0..count {
+        let at = start + skip + k * stride
+        for c in 0..wide {
+            let p = at + c * bytes
+            let x: f32 = if kind == 5126 { std.f32.from_bits(std.bytes.load_u32_le(bin, p)) } else if kind == 5125 { std.bytes.load_u32_le(bin, p).to_f32() } else if kind == 5123 {
+                std.bytes.load_u16_le(bin, p).to_f32() * (if full { 1.0 / 65535.0 } else { 1.0 })
+            } else if kind == 5121 { bin[p].to_f32() * (if full { 1.0 / 255.0 } else { 1.0 }) } else {
+                let raw: i32 = if kind == 5122 { std.bytes.load_i16_le(bin, p).to_i32() } else if bin[p] > 127 { bin[p].to_i32() - 256 } else { bin[p].to_i32() }
+                if full { std.f32.max(raw.to_f32() / (if kind == 5122 { 32767.0 } else { 127.0 }), -1.0) } else { raw.to_f32() }
+            }
+            if !x.is_finite() { fail broken("has a number that isn't finite") }
+            out.push(x)
+        }
+    }
+    move out
+}
+
+/// Same, when it has to be a certain width.
+priv fn exactly(doc: std.json.Value, bin: [u8], i: u64, wide: u64) -> Vec<f32> fails { BadMesh } {
+    let (out, w) = numbers(doc, bin, i)?
+    if w != wide { fail broken("has a list with $w numbers per item where $wide belong") }
+    move out
+}
+
+/// Offset and step for a dense accessor. Even interleaved data must fit in its view.
+priv fn dense_range(doc: std.json.Value, bin: [u8], a: std.json.Value, bytes: u64) -> (u64, u64, u64) fails { BadMesh } {
+    let (start, len, stride) = view_bytes(doc, bin, index(a, "bufferView") ?? 0xffff_ffff)?
+    if stride == 0 { stride = bytes }
+    let count = size_of(a, "count")
+    let skip = size_of(a, "byteOffset")
+    if count > 0 && skip + (count - 1) * stride + bytes > len { fail broken("has a list that runs past its data") }
+    (start + skip, stride, count)
+}
+
+/// The usual positions and normals go straight into the mesh, without a second list of all the floats.
+priv fn vectors(doc: std.json.Value, bin: [u8], i: u64) -> Vec<math.Vec3> fails { BadMesh } {
+    let a = entry(doc, "accessors", i)?
+    if size_of(a, "componentType") != 5126 || text(a, .Null, "type") != "VEC3" || index(a, "bufferView") is .None || a.get_view("sparse") is .Some(_) {
+        let v = exactly(doc, bin, i, 3)?
+        return [v3(v[j * 3], v[j * 3 + 1], v[j * 3 + 2]) for j in 0..v.len() / 3]
+    }
+    let (start, stride, count) = dense_range(doc, bin, a, 12)?
+    let out = Vec.with_capacity<math.Vec3>(count)
+    for k in 0..count {
+        let p = start + k * stride
+        let x = std.f32.from_bits(std.bytes.load_u32_le(bin, p))
+        let y = std.f32.from_bits(std.bytes.load_u32_le(bin, p + 4))
+        let z = std.f32.from_bits(std.bytes.load_u32_le(bin, p + 8))
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() { fail broken("has a number that isn't finite") }
+        out.push(v3(x, y, z))
+    }
+    move out
+}
+
+priv fn quat_of(m: math.Mat3) -> math.Quat {
+    let x = m.x_axis
+    let y = m.y_axis
+    let z = m.z_axis
+    let q = if x.x + y.y + z.z > 0.0 { math.Quat.from_xyzw(y.z - z.y, z.x - x.z, x.y - y.x, 1.0 + x.x + y.y + z.z) } else if x.x > y.y && x.x > z.z { math.Quat.from_xyzw(1.0 + x.x - y.y - z.z, x.y + y.x, z.x + x.z, y.z - z.y) } else if y.y > z.z {
+        math.Quat.from_xyzw(x.y + y.x, 1.0 + y.y - x.x - z.z, y.z + z.y, z.x - x.z)
+    } else { math.Quat.from_xyzw(z.x + x.z, y.z + z.y, 1.0 + z.z - x.x - y.y, x.y - y.x) }
+    q.normalize_or_identity()
+}
+
+priv fn shrink(v: math.Vec3, s: f32) -> math.Vec3 { if s == 0.0 { math.Vec3.ZERO } else { v.scale(1.0 / s) } }
+
+priv fn read_bone(n: std.json.Value, i: u64) -> Bone {
+    let label = text(n, .Null, "name")
+    if label.is_empty() { label = "part$i" }
+    let b = Bone { label, name: "", parent: NOTHING, at: vec(n, .Null, "translation") ?? math.Vec3.ZERO, turn: math.Quat.IDENTITY, size: vec(n, .Null, "scale") ?? math.Vec3.ONE }
+    if n.get_view("rotation") is .Some(r) { b.turn = math.Quat.from_xyzw(item(r, 0), item(r, 1), item(r, 2), item(r, 3)).normalize_or_identity() }
+    // What `export` leaves for us, and other programs skip.
+    let more = child(n, "extras")
+    if child(more, "kiln_to").is_array() { b.tip = vec(more, .Null, "kiln_to") }
+    if child(more, "kiln_bend").is_array() { b.bend = vec(more, .Null, "kiln_bend") }
+    b.joints = std.f32.clamp(or(more, "kiln_joints", 0.0), 0.0, 500.0).to_u32()
+    if n.get_view("matrix") is .Some(m) && m.len() == 16 {
+        let c: Vec<math.Vec3> = [v3(item(m, k * 4), item(m, k * 4 + 1), item(m, k * 4 + 2)) for k in 0u64..4]
+        b.size = v3(c[0].length(), c[1].length(), c[2].length())
+        if c[0].cross(c[1]).dot(c[2]) < 0.0 { b.size.x = -b.size.x }
+        b.turn = quat_of(math.Mat3.from_cols(shrink(c[0], b.size.x), shrink(c[1], b.size.y), shrink(c[2], b.size.z)))
+        b.at = c[3]
+    }
+    b
+}
+
+@inline(always)
+priv fn vertex_at(bin: [u8], at: u64, small: bool) -> u32 { if small { std.bytes.load_u16_le(bin, at).to_u32() } else { std.bytes.load_u32_le(bin, at) } }
+
+/// Check the indices as they come in. Large ones wouldn't fit in a float.
+priv fn triangles_of(doc: std.json.Value, bin: [u8], p: std.json.Value, mode: u64, n: u64) -> Vec<Corners> fails { BadMesh } {
+    let ix: Vec<u32> = []
+    if index(p, "indices") is .Some(i) {
+        let a = entry(doc, "accessors", i)?
+        let kind = size_of(a, "componentType")
+        let small = kind == 5123 && text(a, .Null, "type") == "SCALAR" && index(a, "bufferView") is .Some(_) && !(a.get_view("normalized") is .Some(x) && (x.as_bool() ?? false))
+        if (kind == 5125 || small) && a.get_view("sparse") is .None {
+            let (start, stride, count) = dense_range(doc, bin, a, if small { 2 } else { 4 })?
+            if mode == 4 && count % 3 == 0 {
+                let out = Vec.with_capacity<Corners>(count / 3)
+                for k in 0..count / 3 {
+                    let at = start + k * 3 * stride
+                    let t = Corners { a: vertex_at(bin, at, small), b: vertex_at(bin, at + stride, small), c: vertex_at(bin, at + 2 * stride, small) }
+                    if t.a.to_u64() >= n || t.b.to_u64() >= n || t.c.to_u64() >= n { fail broken("has a face that uses a vertex it doesn't define") }
+                    out.push(t)
+                }
+                return move out
+            }
+            ix = [vertex_at(bin, start + k * stride, small) for k in 0..count]
+        } else { ix = [x.to_u32() for x in exactly(doc, bin, i, 1)?] }
+        for j in ix { if j.to_u64() >= n { fail broken("has a face that uses a vertex it doesn't define") } }
+    } else { ix = [i.to_u32() for i in 0..n] }
+    // Turn strips and fans into plain triangles.
+    let out: Vec<Corners> = []
+    if mode == 4 { for i in 0..ix.len() / 3 { out.push(Corners { a: ix[i * 3], b: ix[i * 3 + 1], c: ix[i * 3 + 2] }) } } else {
+        for i in 2..std.num.max(ix.len(), 2u64) {
+            out.push(if mode == 6 { Corners { a: ix[0], b: ix[i - 1], c: ix[i] } } else if i % 2 == 0 { Corners { a: ix[i - 2], b: ix[i - 1], c: ix[i] } } else { Corners { a: ix[i - 1], b: ix[i - 2], c: ix[i] } })
+        }
+    }
+    move out
+}
+
+priv fn byte_of(x: f32) -> u32 { (std.f32.clamp(x, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
+
+priv fn read_piece(doc: std.json.Value, bin: [u8], p: std.json.Value, default_material: u64) -> Option<Piece> fails { BadMesh } {
+    let mode = index(p, "mode") ?? 4
+    // Points and lines have no surface.
+    if mode < 4 { return .None }
+    let have = child(p, "attributes")
+    let .Some(pos) = index(have, "POSITION") else { return .None }
+    let material = index(p, "material") ?? default_material
+    if material > default_material { fail broken("refers to materials[$material], which it doesn't have") }
+    let out = Piece { mesh: Mesh { verts: vectors(doc, bin, pos)? }, material }
+    let n = out.mesh.verts.len()
+    out.mesh.tris = triangles_of(doc, bin, p, mode, n)?
+    if out.mesh.tris.len() == 0 { return .None }
+    if index(have, "NORMAL") is .Some(i) { out.mesh.normals = vectors(doc, bin, i)? }
+    let look = if material < default_material { entry(doc, "materials", material)? } else { std.json.Value.Null }
+    let skin = first_texture(look)
+    if skin is .Some(t) {
+        // Kiln has one set of coordinates per piece, moved as the first texture asks.
+        let set = size_of(t, "texCoord")
+        let shift = child(child(t, "extensions"), "KHR_texture_transform")
+        if index(shift, "texCoord") is .Some(s) { set = s }
+        if index(have, "TEXCOORD_$set") is .Some(i) {
+            let v = exactly(doc, bin, i, 2)?
+            let offset = child(shift, "offset")
+            let scale: (f32, f32) = if shift.get_view("scale") is .Some(s) { (item(s, 0), item(s, 1)) } else { (1.0, 1.0) }
+            let (s, c) = std.f32.sin_cos(or(shift, "rotation", 0.0))
+            for k in 0..v.len() / 2 {
+                let x = v[k * 2] * scale.0
+                let y = v[k * 2 + 1] * scale.1
+                out.uv.push((x * c + y * s + item(offset, 0), y * c - x * s + item(offset, 1)))
+            }
+        }
+    }
+    if index(have, "COLOR_0") is .Some(i) {
+        let (v, wide) = numbers(doc, bin, i)?
+        if wide < 3 { fail broken("has vertex colours that aren't colours") }
+        for k in 0..v.len() / wide { out.tint.push(byte_of(v[k * wide]) | (byte_of(v[k * wide + 1]) << 8) | (byte_of(v[k * wide + 2]) << 16) | (if wide > 3 { byte_of(v[k * wide + 3]) << 24 } else { 0xff00_0000 })) }
+    }
+    if index(have, "JOINTS_0") is .Some(j) && index(have, "WEIGHTS_0") is .Some(w) {
+        let a = exactly(doc, bin, j, 4)?
+        let b = exactly(doc, bin, w, 4)?
+        if a.len() != b.len() { fail broken("has bones and weights that don't match") }
+        for k in 0..a.len() / 4 {
+            let sum = b[k * 4] + b[k * 4 + 1] + b[k * 4 + 2] + b[k * 4 + 3]
+            let f: f32 = if sum > 0.0 { 1.0 / sum } else { 0.0 }
+            out.joints.push([a[k * 4].to_u16(), a[k * 4 + 1].to_u16(), a[k * 4 + 2].to_u16(), a[k * 4 + 3].to_u16()])
+            out.weights.push(if sum > 0.0 { [b[k * 4] * f, b[k * 4 + 1] * f, b[k * 4 + 2] * f, b[k * 4 + 3] * f] } else { [1.0, 0.0, 0.0, 0.0] })
+        }
+    }
+    for k in [out.mesh.normals.len(), out.uv.len(), out.tint.len(), out.joints.len()] { if k != 0 && k != n { fail broken("has vertices with parts missing") } }
+    let shapes = child(p, "targets")
+    // Many files leave out how the light changes, and then the triangles tell.
+    let places: Vec<u32> = []
+    let count: u64 = 0
+    let before: Vec<math.Vec3> = []
+    for k in 0..shapes.len() {
+        let .Some(t) = shapes.at_view(k) else { continue }
+        let by: Vec<math.Vec3> = if index(t, "POSITION") is .Some(i) { vectors(doc, bin, i)? } else { Vec.filled(n, math.Vec3.ZERO) }
+        if by.len() != n { fail broken("has vertices with parts missing") }
+        let lean: Vec<math.Vec3> = []
+        if index(t, "NORMAL") is .Some(i) { lean = vectors(doc, bin, i)? } else {
+            if before.len() == 0 {
+                let w = welded(out.mesh.verts)
+                places = w.0.clone()
+                count = w.1
+                before = even_normals(places, count, out.mesh.verts, out.mesh.tris)
+            }
+            let moved: Vec<math.Vec3> = [out.mesh.verts[i].add(by[i]) for i in 0..n]
+            let after = even_normals(places, count, moved, out.mesh.tris)
+            lean = [after[places[i].to_u64()].sub(before[places[i].to_u64()]) for i in 0..n]
+        }
+        if lean.len() != n { fail broken("has vertices with parts missing") }
+        out.targets.push(target_of(by, lean))
+    }
+    .Some(move out)
+}
+
+const SLOTS: [str; 4] = ["baseColorTexture", "metallicRoughnessTexture", "emissiveTexture", "normalTexture"]
+
+/// The reference to a material's texture of one kind, wherever it is kept.
+priv fn texture_ref(m: std.json.Value, slot: u64) -> std.json.Value {
+    let old = child(child(m, "extensions"), "KHR_materials_pbrSpecularGlossiness")
+    if slot == 0 && old.is_object() { return child(old, "diffuseTexture") }
+    if slot < 2 { child(child(m, "pbrMetallicRoughness"), SLOTS[slot]) } else { child(m, SLOTS[slot]) }
+}
+priv fn first_texture(m: std.json.Value) -> Option<std.json.Value> {
+    for i in 0u64..4 {
+        let t = texture_ref(m, i)
+        if t.is_object() { return .Some(move t) }
+    }
+    .None
+}
+
+/// `ahead` are pictures that were decoded already, by their numbers.
+priv struct Shelf { dir: str, textures: Vec<Texture> = [], known: Map<u64, u32> = Map.new(), ahead: Map<u64, image.Image> = Map.new() }
+
+/// Decodes a texture the first time a material asks for it.
+priv fn Shelf.texture(mut s: Shelf, doc: std.json.Value, bin: [u8], r: std.json.Value, mut ignored: Vec<str>) -> u32 needs { std.sys.Fs } fails { BadMesh } {
+    let .Some(i) = index(r, "index") else { return NOTHING }
+    if s.known.lookup(i) is .Some(k) { return k }
+    let t = entry(doc, "textures", i)?
+    let source = index(t, "source") ?? index(child(child(t, "extensions"), "EXT_texture_webp"), "source") ?? NOTHING.to_u64()
+    s.known.insert(i, NOTHING)
+    if source == NOTHING.to_u64() {
+        ignored.push("texture $i, which is in a format Kiln can't read")
+        return NOTHING
+    }
+    let img = entry(doc, "images", source)?
+    let own: Vec<u8> = []
+    let (start, len): (u64, u64) = if index(img, "bufferView") is .Some(bv) {
+        let (a, n, _) = view_bytes(doc, bin, bv)?
+        (a, n)
+    } else {
+        // Some files keep their pictures next to them.
+        let name = text(img, .Null, "uri").replace("%20", " ")
+        own = std.sys.Fs.read(std.path.join(s.dir, name)) catch { _ => {
+            ignored.push("texture $i, which is missing: $name")
+            return NOTHING
+        } }
+        (0, 0)
+    }
+    let sampler = if index(t, "sampler") is .Some(k) { entry(doc, "samplers", k)? } else { std.json.Value.Null }
+    let flags = (if size_of(sampler, "wrapS") == 33071 { CLAMP_X } else { 0 }) | (if size_of(sampler, "wrapT") == 33071 { CLAMP_Y } else { 0 }) | (if size_of(sampler, "magFilter") == 9728 { NEAREST } else { 0 })
+    let pic = if s.ahead.remove(source) is .Some(p) { p } else { image.decode(unpadded(if own.len() > 0 { own[..] } else { bin[start..start + len] }), image.Caps { max_pixels: 1 << 28 }) catch { _ => {
+        ignored.push("texture $i, which can't be decoded")
+        return NOTHING
+    } } }
+    let k = s.textures.len().to_u32()
+    let image.Image { w, h, pixels } = move pic
+    s.textures.push(Texture { w, h, flags, pixels: move pixels })
+    s.known.insert(i, k)
+    k
+}
+
+/// A picture without the zeros that fill it up to a multiple of four bytes, as three.js writes them. Neither a .png nor a
+/// .jpg ends with one.
+priv fn unpadded(data: [u8]) -> [u8] {
+    let n = data.len()
+    if n < 8 || data[0] != 0x89 && data[0] != 0xff { return data }
+    while n + 3 > data.len() && data[n - 1] == 0 { n -= 1 }
+    data[..n]
+}
+
+priv fn read_material(doc: std.json.Value, bin: [u8], m: std.json.Value, mut s: Shelf, mut ignored: Vec<str>) -> GpuMaterial needs { std.sys.Fs } fails { BadMesh } {
+    let pbr = child(m, "pbrMetallicRoughness")
+    let ext = child(m, "extensions")
+    let old = child(ext, "KHR_materials_pbrSpecularGlossiness")
+    let base = if old.is_object() { child(old, "diffuseFactor") } else { child(pbr, "baseColorFactor") }
+    let color = if base.len() >= 3 { v3(item(base, 0), item(base, 1), item(base, 2)) } else { math.Vec3.ONE }
+    let alpha: f32 = if base.len() >= 4 { item(base, 3) } else { 1.0 }
+    let out = GpuMaterial {
+        color, roughness: or(pbr, "roughnessFactor", 1.0), metallic: or(pbr, "metallicFactor", 1.0), transmission: or(child(ext, "KHR_materials_transmission"), "transmissionFactor", 0.0)
+        ior: std.f32.clamp(or(child(ext, "KHR_materials_ior"), "ior", 1.5), 1.0, 4.0)
+        emission: (vec(m, .Null, "emissiveFactor") ?? math.Vec3.ZERO).scale(or(child(ext, "KHR_materials_emissive_strength"), "emissiveStrength", 1.0))
+        bumps: or(child(m, "normalTexture"), "scale", 1.0)
+    }
+    if old.is_object() {
+        out.metallic = 0.0
+        out.roughness = 1.0 - or(old, "glossinessFactor", 1.0)
+    }
+    let mode = text(m, .Null, "alphaMode")
+    if mode == "MASK" { out.cutoff = std.f32.max(or(m, "alphaCutoff", 0.5), 1.0e-4) / std.f32.max(alpha, 1.0e-4) } else if mode == "BLEND" { out.cutoff = -std.f32.max(alpha, 1.0e-4) }
+    for i in 0u64..4 {
+        if i == 2 && luminance(out.emission) <= 0.0 { continue }
+        out.tex[i] = s.texture(doc, bin, texture_ref(m, i), mut ignored)?
+    }
+    out
+}
+
+priv fn read_clip(doc: std.json.Value, bin: [u8], a: std.json.Value, name: str, bones: u64, morphs: [Morph]) -> Clip fails { BadMesh } {
+    let out = Clip { name: name.clone(), seconds: 0.0, channels: [] }
+    let samplers = child(a, "samplers")
+    let channels = child(a, "channels")
+    for i in 0..channels.len() {
+        let .Some(c) = channels.at_view(i) else { continue }
+        let target = child(c, "target")
+        let path = text(target, .Null, "path")
+        let .Some(bone) = index(target, "node") else { continue }
+        let .Some(s) = samplers.at_view(size_of(c, "sampler")) else { fail broken("has a clip with parts missing") }
+        let what: Moves = if path == "translation" { .At } else if path == "rotation" { .Turn } else if path == "scale" { .Size } else if path == "weights" { .Face } else { continue }
+        let word = text(s, .Null, "interpolation")
+        let how: Between = if word == "STEP" { .Steps } else if word == "CUBICSPLINE" { .Curve } else { .Straight }
+        let times = exactly(doc, bin, index(s, "input") ?? 0xffff_ffff, 1)?
+        // One list has the weights of all morphs of the node.
+        let mine: Vec<u64> = [k for k in 0..morphs.len() if what == .Face && morphs[k].bone == bone]
+        if what == .Face && mine.len() == 0 { continue }
+        let wide: u64 = if what == .Face { mine.len() } else if what == .Turn { 4 } else { 3 }
+        let values = exactly(doc, bin, index(s, "output") ?? 0xffff_ffff, if what == .Face { 1 } else { wide })?
+        if bone >= bones || times.len() == 0 || values.len() != times.len() * wide * (if how == .Curve { 3u64 } else { 1 }) { fail broken("has a clip with parts missing") }
+        for k in 1..times.len() { if times[k] < times[k - 1] { fail broken("has a clip whose times go backwards") } }
+        out.seconds = std.f32.max(out.seconds, times[times.len() - 1])
+        for k in 0..mine.len() { out.channels.push(Channel { bone: mine[k], what, how, times: times.clone(), values: [values[i * wide + k] for i in 0..values.len() / wide] }) }
+        if what != .Face { out.channels.push(Channel { bone, what, how, times: move times, values: move values }) }
+    }
+    move out
+}
+
+const FINE: [str; 12] = [
+    "KHR_texture_transform", "KHR_mesh_quantization", "EXT_texture_webp", "KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_emissive_strength", "KHR_materials_pbrSpecularGlossiness",
+    "KHR_materials_unlit", "KHR_materials_volume", "KHR_materials_specular", "KHR_lights_punctual", "KHR_materials_clearcoat",
+]
+
+priv fn list_item(v: std.json.Value, k: str, i: u64) -> str { if v.get_view(k) is .Some(l) && l.at_view(i) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+/// The JSON of a file, and where its data starts and ends.
+pub fn open_glb(d: [u8]) -> (std.json.Value, u64, u64) fails { BadMesh } {
+    if d.len() < 20 || std.bytes.load_u32_le(d, 0) != 0x4654_6c67 { fail broken("isn't a .glb file") }
+    if std.bytes.load_u32_le(d, 4) != 2 { fail broken("is glTF version ${std.bytes.load_u32_le(d, 4)}; only version 2 is supported") }
+    let json_end = 20 + std.bytes.load_u32_le(d, 12).to_u64()
+    if json_end > d.len() { fail broken("is cut short") }
+    let doc = try { std.json.Value.parse_bytes(d[20..json_end])? } catch { std.json.Bad { .. } => fail broken("has a header that isn't valid JSON") }
+    let bin_start = std.num.min(json_end + 8, d.len())
+    let bin_end = if bin_start == json_end + 8 { std.num.min(bin_start + std.bytes.load_u32_le(d, json_end).to_u64(), d.len()) } else { bin_start }
+    (move doc, bin_start, bin_end)
+}
+
+priv fn read_model(d: [u8], path: str, move ahead: Map<u64, image.Image>) -> Model needs { std.sys.Fs } fails { BadMesh } {
+    let (doc, bin_start, bin_end) = open_glb(d)?
+    let bin = d[bin_start..bin_end]
+
+    for i in 0..length_of(doc, "extensionsRequired") {
+        let e = list_item(doc, "extensionsRequired", i)
+        if e.contains("draco") || e.contains("meshopt") { fail broken("is compressed ($e); save it again without compression") }
+        if position_of(FINE, e) is .None { fail broken("needs $e, which isn't supported") }
+    }
+
+    let m = Model { path: path.clone() }
+    let nodes = child(doc, "nodes")
+    for i in 0..nodes.len() { if nodes.at_view(i) is .Some(n) { m.bones.push(read_bone(n, i)) } }
+    let count = m.bones.len()
+    for i in 0..count {
+        let kids = if nodes.at_view(i) is .Some(n) { child(n, "children") } else { std.json.Value.Null }
+        for k in 0..kids.len() {
+            let c = item(kids, k).to_u64()
+            if c >= count || c == i || m.bones[c].parent != NOTHING { fail broken("has parts that aren't in a tree") }
+            m.bones[c].parent = i.to_u32()
+        }
+    }
+    // Breadth first from the roots. What a loop holds is never reached.
+    for i in 0..count { if m.bones[i].parent == NOTHING { m.order.push(i) } }
+    let kids_of: Vec<Vec<u64>> = [[] for _ in 0..count]
+    for i in 0..count { if m.bones[i].parent != NOTHING { kids_of[m.bones[i].parent.to_u64()].push(i) } }
+    let next: u64 = 0
+    while next < m.order.len() {
+        for c in kids_of[m.order[next]] { m.order.push(c) }
+        next += 1
+    }
+    if m.order.len() != count { fail broken("has parts that aren't in a tree") }
+
+    for i in 0..length_of(doc, "skins") {
+        let s = entry(doc, "skins", i)?
+        let list = child(s, "joints")
+        let skin = Skin { joints: [item(list, k).to_u32() for k in 0..list.len()], inverse: [] }
+        for j in skin.joints {
+            if j.to_u64() >= count { fail broken("has a skin that uses a bone it doesn't define") }
+            m.bones[j.to_u64()].joint = true
+        }
+        if index(s, "inverseBindMatrices") is .Some(a) {
+            let v = exactly(doc, bin, a, 16)?
+            for k in 0..v.len() / 16 {
+                let c = k * 16
+                skin.inverse.push(math.Transform.from_cols(v3(v[c], v[c + 1], v[c + 2]), v3(v[c + 4], v[c + 5], v[c + 6]), v3(v[c + 8], v[c + 9], v[c + 10]), v3(v[c + 12], v[c + 13], v[c + 14])))
+            }
+            if skin.inverse.len() < skin.joints.len() { fail broken("has a skin with parts missing") }
+        } else { skin.inverse = Vec.filled(skin.joints.len(), math.Transform.IDENTITY) }
+        m.skins.push(move skin)
+    }
+
+    let shelf = Shelf { dir: folder_of(path), ahead: move ahead }
+    let looks = length_of(doc, "materials")
+    for i in 0..looks {
+        let e = entry(doc, "materials", i)?
+        m.materials.push(read_material(doc, bin, e, mut shelf, mut m.ignored)?)
+        let name = text(e, .Null, "name")
+        m.material_names.push(if name.is_empty() { "material$i" } else { name })
+    }
+    // What pieces without a material get.
+    m.materials.push(GpuMaterial { color: v3(0.8, 0.8, 0.8), roughness: 0.5, emission: math.Vec3.ZERO, metallic: 0.0, transmission: 0.0, ior: 1.5 })
+    m.textures = move shelf.textures
+
+    let made: Vec<Vec<u64>> = []
+    for i in 0..length_of(doc, "meshes") {
+        let prims = child(entry(doc, "meshes", i)?, "primitives")
+        let mine: Vec<u64> = []
+        for k in 0..prims.len() {
+            let .Some(p) = prims.at_view(k) else { continue }
+            if child(p, "extensions").get_view("KHR_draco_mesh_compression") is .Some(_) { fail broken("is compressed (KHR_draco_mesh_compression); save it again without compression") }
+            if read_piece(doc, bin, p, looks)? is .Some(piece) {
+                mine.push(m.pieces.len())
+                m.pieces.push(move piece)
+            }
+        }
+        made.push(move mine)
+    }
+
+    // Only what hangs from the chosen scene is shown.
+    let shown: Vec<bool> = Vec.filled(count, length_of(doc, "scenes") == 0)
+    if length_of(doc, "scenes") > 0 {
+        let roots = child(entry(doc, "scenes", size_of(doc, "scene"))?, "nodes")
+        for k in 0..roots.len() { if item(roots, k).to_u64() < count { shown[item(roots, k).to_u64()] = true } }
+    }
+    for i in m.order {
+        let up = m.bones[i].parent
+        if up != NOTHING && shown[up.to_u64()] { shown[i] = true }
+        let .Some(n) = nodes.at_view(i) else { continue }
+        let .Some(mesh) = index(n, "mesh") else { continue }
+        if !shown[i] { continue }
+        if mesh >= made.len() { fail broken("refers to meshes[$mesh], which it doesn't have") }
+        let face: u64 = m.morphs.len()
+        let many: u64 = 0
+        for p in made[mesh] { many = std.num.max(many, m.pieces[p].targets.len()) }
+        if many > 0 {
+            let full = entry(doc, "meshes", mesh)?
+            for k in 0..many {
+                let label = list_item(child(full, "extras"), "targetNames", k)
+                if label.is_empty() { label = "morph${k + 1}" }
+                let name = std.text.join(words_of(label), "_")
+                if name.is_empty() { name = "morph${k + 1}" }
+                for q in face..m.morphs.len() { if m.morphs[q].name == name { name = "${name}_${k + 1}" } }
+                m.morphs.push(Morph { label, name, bone: i, first: face + k, rest: item(if child(n, "weights").is_array() { child(n, "weights") } else { child(full, "weights") }, k) })
+            }
+        }
+        for p in made[mesh] {
+            let skin: Option<u64> = if m.pieces[p].joints.len() > 0 { index(n, "skin") } else { .None }
+            if skin is .Some(s) {
+                if s >= m.skins.len() { fail broken("refers to skins[$s], which it doesn't have") }
+                for j in m.pieces[p].joints { for x in j { if x.to_u64() >= m.skins[s].joints.len() { fail broken("has a vertex on a bone it doesn't define") } } }
+            }
+            m.parts.push(Part { piece: p, bone: i, skin, face })
+        }
+    }
+    for i in 0..length_of(doc, "animations") {
+        let a = entry(doc, "animations", i)?
+        let name = text(a, .Null, "name")
+        let free = !name.is_empty()
+        for c in m.clips { if c.name == name { free = false } }
+        let clip = read_clip(doc, bin, a, if free { name } else { "clip${i + 1}" }, count, m.morphs)?
+        if clip.channels.len() > 0 { m.clips.push(move clip) }
+    }
+    if length_of(child(doc, "extensions"), "KHR_lights_punctual") > 0 || child(child(doc, "extensions"), "KHR_lights_punctual").is_object() { m.ignored.push("its lights; use the scene's own") }
+    name_bones(mut m.bones)
+    m.settle()
+    move m
+}
+
+pub fn read_glb(d: [u8], path: str) -> Model needs { std.sys.Fs } fails { BadMesh } {
+    let m = read_model(d, path, Map.new()) catch { BadMesh { message, .. } => fail BadMesh { path: path.clone(), message } }
+    m.path = path.clone()
+    move m
+}
+
+/// The same with its pictures decoded side by side. None if something is wrong, or lies next to the file: `read_glb` knows what then.
+priv fn read_glb_at_once(d: [u8], path: str) -> Option<Model> needs { std.tasks.Tasks } {
+    try {
+        let (doc, from_, to) = open_glb(d)?
+        let bin = d[from_..to]
+        let wanted: Vec<(u64, u64, u64)> = []
+        for i in 0..length_of(doc, "images") { if index(entry(doc, "images", i)?, "bufferView") is .None { return .None } }
+        for i in 0..length_of(doc, "materials") { for slot in 0u64..4 {
+            let .Some(t) = index(texture_ref(entry(doc, "materials", i)?, slot), "index") else { continue }
+            let .Some(source) = index(entry(doc, "textures", t)?, "source") else { continue }
+            let .Some(view_) = index(entry(doc, "images", source)?, "bufferView") else { continue }
+            let known = false
+            for w in wanted { if w.0 == source { known = true } }
+            if known { continue }
+            let (start, len, _) = view_bytes(doc, bin, view_)?
+            wanted.push((source, start, len))
+        } }
+        let pictures = std.tasks.par_map_dynamic(wanted, 1) { w => try { Option<image.Image>.Some(image.decode(unpadded(bin[w.1..w.1 + w.2]), image.Caps { max_pixels: 1 << 28 })?) } catch { _ => .None } }
+        let ahead: Map<u64, image.Image> = Map.new()
+        pictures.reverse()
+        for w in wanted { if pictures.pop()? is .Some(p) { ahead.insert(w.0, move p) } }
+        // It has nothing to look for on the disk.
+        let m = provide { std.sys.MemFs } { read_model(d, path, move ahead)? }
+        m.path = path.clone()
+        .Some(move m)
+    } catch { _ => .None }
+}
+
+/// Opens files side by side. Those that can't be opened are left to `open`, which says why.
+pub fn Library.open_all(mut l: Library, paths: [str]) needs { std.sys.Fs, std.tasks.Tasks } {
+    let todo: Vec<(str, Vec<u8>)> = []
+    for p in paths {
+        let known = false
+        for m in l.models { if m.path == p { known = true } }
+        for t in todo { if t.0 == p { known = true } }
+        if !known { todo.push((p.clone(), std.sys.Fs.read(p) catch { _ => continue })) }
+    }
+    let done = std.tasks.par_map_dynamic(todo, 1) { t => read_glb_at_once(t.1, t.0) }
+    for d in move done { if move d is .Some(m) { if m.parts.len() > 0 { l.models.push(move m) } } }
+}
+
+/// Models that are open, so that each file is read once.
+/// What scenes open or build. `photos` are pictures for surfaces and skies.
+pub struct Library { models: Vec<Model> = [], photos: Vec<Photo> = [], kit: Kit = Kit { manual: .Null }, root: std.json.Value = .Null
+    /// What physics worked out before, so that a change of colour doesn't take any time.
+    falls: Vec<Fall> = []
+    /// Solids that shapes were cut into, and by what number to find them.
+    carved: Vec<(u64, Vec<Vec<math.Vec3>>)> = []
+    /// Whether physics is only noted down as missing, for someone who works it out bit by bit.
+    in_haste: bool = false
+    /// Which recording of falling things from another computer is the one for the scene at hand.
+    lending: str = LENT
+    /// What `shelf` said, or empty if nothing is to be kept on disk.
+    shelf: str = ""
+}
+
+pub fn Library.open(mut l: Library, path: str) -> u64 needs { std.sys.Fs } fails { BadMesh, std.sys.IoError } {
+    for i in 0..l.models.len() { if l.models[i].path == path { return i } }
+    let data = std.sys.Fs.read(path)?
+    let m = read_glb(data, path)?
+    if m.parts.len() == 0 { fail BadMesh { path: path.clone(), message: "has no surfaces to show, only ${if m.clips.len() > 0 { "clips" } else { "bones" }}" } }
+    l.models.push(move m)
+    l.models.len() - 1
+}

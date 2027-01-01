@@ -1,0 +1,493 @@
+/// A film that is cut from scenes, in the window: which shot shows, and hands that shorten shots, put them in another
+/// order, split them and bring in others. What a film is comes from `cuts.blood`.
+namespace kiln
+
+/// What is wanted by `held` of a `SHOT`: one picked by its number `x`, an edge of it by `y` seconds elsewhere (the first
+/// one unless `dx` is 1, and for good once `dy` is 1), one put before number `y`, the shown one split at this moment, the
+/// scene that the words name put in, a length that was typed, whether it brings its sounds, and more of a scene than one
+/// can do here: opening that, and going back to the film. Then how long number `x` takes to fade in, `y`, or the one in
+/// hand if `x` is below 0, and whether the film goes black at its end.
+const PICK_SHOT: u32 = 0
+const TRIM_SHOT: u32 = 1
+const PLACE_SHOT: u32 = 2
+const SPLIT_SHOT: u32 = 3
+pub const ADD_SHOT: u32 = 4
+const SHOT_LENGTH: u32 = 5
+const SHOT_SOUND: u32 = 6
+pub const OPEN_SHOT: u32 = 7
+pub const TO_FILM: u32 = 8
+const FADE_SHOT: u32 = 9
+const FADE_OUT: u32 = 10
+
+/// How long a shot is of a scene in which nothing moves, and how short one can get by hand, in seconds.
+const STILL_SHOT: f64 = 3.0
+const LEAST_SHOT: f64 = 0.1
+
+/// What hands and the window know about the shots.
+pub struct Splicing {
+    /// The one in hand.
+    picked: Option<u64> = .None
+    /// The film with what is only tried out, until it is taken in.
+    draft: Option<std.json.Value> = .None
+    /// The film that this scene was opened from.
+    back: str = ""
+    told: str = ""
+    /// What goes on below the shot that fades in, the title that a hand has, whether there is a line around one, and
+    /// whether that was just put in and still wants its words.
+    below: Option<Under> = .None
+    carried: Option<InHand> = .None
+    lined: bool = false
+    fresh: bool = false
+}
+
+// ---- What shows.
+
+/// A shot as the scene of a window, which goes on for as long as the film.
+priv fn Montage.job_of(r: Montage, k: u64) -> Job {
+    let j = r.cuts[k].job.twin()
+    j.script.duration = r.duration
+    j.script.moves = true
+    move j
+}
+
+/// Reads a scene to be shown, with all else that a film needs if it is one. How things fall in a scene is worked out bit
+/// by bit while one looks, but a film has to know where they are in the middle of it.
+pub fn Stage.unroll(mut st: Stage, doc: std.json.Value, dir: str, sets: [str], a: Args, haste: bool) -> (Job, Option<Montage>) needs { std.sys.Fs, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, std.sys.IoError } {
+    if is_montage(doc) {
+        st.keeps = haste
+        let r = st.reel(doc, dir, sets, a, 1)?
+        return (r.job_of(0), .Some(move r))
+    }
+    st.library.in_haste = haste
+    let j = st.plan(doc, dir, sets, a, 1) catch { e => {
+        st.library.in_haste = false
+        fail e
+    } }
+    st.library.in_haste = false
+    (move j, .None)
+}
+
+/// The moment of the scene that shows, which in a film is another one than that of the film.
+pub fn Showing.scene_time(s: Showing) -> f64 { if s.film is .Some(r) { r.moment(s.time).1 } else { s.time } }
+
+/// Has a film in the window. It shows from the next step on.
+pub fn Showing.show_film(mut s: Showing, move r: Montage) {
+    s.time = std.f64.clamp(s.time, 0.0, r.duration)
+    let n = r.cuts.len()
+    if s.cutter.picked is .Some(k) && k >= n { s.cutter.picked = .None }
+    let r = move r
+    if s.film.take() is .Some(old) { r.go_on_from(move old) }
+    if s.cutter.below.take() is .Some(b) {
+        // It may be another one now, but hands don't wait for that.
+        let b = move b
+        b.time = .None
+        s.cutter.below = .Some(move b)
+    }
+    s.film = .Some(move r)
+    s.marked = false
+    s.slices = Slices {}
+    s.turn_reel()
+}
+
+/// Goes on to the shot of this moment, whatever was there.
+priv fn Showing.turn_reel(mut s: Showing) {
+    let now: Option<(u64, Job)> = if s.film is .Some(r) {
+        let k = r.moment(s.time).0
+        .Some((k, r.job_of(k)))
+    } else { .None }
+    let .Some(n) = move now else { return }
+    let (k, j) = move n
+    s.stage.forget()
+    s.shot = k
+    s.job = move j
+    s.stops = .None
+    s.posed = false
+    s.unsent = true
+    // Nothing that is known of the other picture is of any use for this one.
+    s.was = .None
+    s.changed = true
+}
+
+/// Has the film as it is being tried out, and the shot that is on now.
+pub fn Showing.follow_film(mut s: Showing) needs { Window, std.sys.Fs, std.tasks.Tasks } {
+    if s.film is .None { return }
+    if s.cutter.draft.take() is .Some(doc) {
+        let dir = s.dir.clone()
+        // One that can't be is left alone. Once it is for good, whoever makes it hears why.
+        let some = try { Option.Some(s.stage.reel(doc, dir, [], Args {}, 1)?) } catch { _ => .None }
+        if move some is .Some(r) {
+            s.show_film(move r)
+            s.tell_time()
+        }
+    }
+    let k = if s.film is .Some(r) { r.moment(s.time).0 } else { 0 }
+    if k == s.shot { return }
+    s.turn_reel()
+    // One's own place was one in the other scene.
+    if s.own is .Some(_) || s.flight is .Some(_) {
+        s.own = .None
+        s.flight = .None
+        s.pinned = false
+        Window.away(0)
+    }
+}
+
+/// How many small frames each shot has, of about `n` in all.
+priv fn Montage.cells(r: Montage, n: u64) -> Vec<u64> { [std.num.max(std.f64.round(c.length / r.duration * n.to_f64()).to_u64(), 1) for c in r.cuts] }
+
+/// How many small frames there are.
+pub fn Showing.many_frames(s: Showing, n: u64) -> u64 {
+    let .Some(r) = s.film else { return n }
+    let all: u64 = 0
+    for c in r.cells(n) { all += c }
+    all
+}
+
+/// The job and the moment that small frame `i` shows.
+pub fn Montage.cell(r: Montage, i: u64, n: u64) -> (Job, f64) {
+    let left = i
+    let cells = r.cells(n)
+    for k in 0..cells.len() {
+        if left < cells[k] { return (r.job_of(k), r.cuts[k].from_ + (left.to_f64() + 0.5) / cells[k].to_f64() * r.cuts[k].length) }
+        left -= cells[k]
+    }
+    (r.job_of(0), 0.0)
+}
+
+/// Tells the window about the shots, or about the film that one can go back to.
+pub fn Showing.tell_shots(mut s: Showing) needs { Window } {
+    let json: str = if s.film is .Some(r) {
+        let cells = r.cells(s.frames().0)
+        let rows: Vec<str> = []
+        for k in 0..r.cuts.len() {
+            let c = r.cuts[k]
+            rows.push("{\"name\": ${quote(said(c.name))}, \"at\": ${number(c.start)}, \"long\": ${number(c.length)}, \"cells\": ${cells[k]}, \"fade\": ${number(c.fade)}, \"black\": ${c.black}}")
+        }
+        let rest: str = ""
+        if s.cutter.picked is .Some(k) && k < r.cuts.len() {
+            let c = r.cuts[k]
+            rest = ", \"length\": ${quote("${number(tidy(c.length, 2))} s")}, \"heard\": ${child(c.job.script.doc, "sounds").len() > 0}, \"silent\": ${c.silent}, \"last\": ${k + 1 == r.cuts.len() && !c.black}"
+        }
+        "{\"shots\": [${std.text.join(rows, ", ")}], \"picked\": ${if s.cutter.picked is .Some(k) { k.to_i64() } else { -1 }}$rest, ${s.titles_told()}}"
+    } else if s.cutter.back.is_empty() { "" } else { "{\"back\": ${quote(s.cutter.back)}}" }
+    if json == s.cutter.told { return }
+    Window.shots(std.bytes.of_str(json))
+    s.cutter.told = json
+}
+
+// ---- Hands on the shots.
+
+/// What a shot goes by in its file: its name, or its number if it has none there.
+priv fn shot_key(doc: std.json.Value, k: u64) -> str {
+    let name = text(child_at(child(doc, "shots"), k), .Null, "name")
+    if name.is_empty() { "$k" } else { name }
+}
+
+/// The number of the shot that goes by this.
+pub fn shot_index(doc: std.json.Value, key: str) -> Option<u64> { try { Option.Some(item_index(child(doc, "shots"), key)?) } catch { Issue { .. } => .None } }
+
+/// The shots as they are written, one by one.
+priv fn shots_in(written: str) -> Vec<str> {
+    let out: Vec<str> = []
+    loop {
+        // By number, as names may be missing.
+        let .Some(t) = written_at(written, ["shots", "${out.len()}"]) else { return out }
+        out.push(t)
+    }
+}
+/// The same shots with one more, which gets this number.
+priv fn with_shot(all: [str], at: u64, new: str) -> Vec<str> {
+    let out: Vec<str> = [all[i].clone() for i in 0..std.num.min(at, all.len())]
+    out.push(new.clone())
+    for i in at..all.len() { out.push(all[i].clone()) }
+    out
+}
+priv fn put_shots(all: [str]) -> Change { change(["shots"], "[\n    ${std.text.join(all.to_vec(), ",\n    ")}\n  ]") }
+
+/// A shot as it is written, with other fields, and without those that are empty.
+priv fn shot_with(shot: str, fields: [(str, str)]) -> str {
+    let make: Vec<Change> = [Change { path: [f.0.clone()], text: if f.1.is_empty() { .None } else { .Some(f.1.clone()) } } for f in fields]
+    (edited(shot, make) catch { Issue { .. } => return shot.clone() }).0
+}
+
+/// How long a scene goes on for in a film, if it says so itself.
+priv fn still_length(doc: std.json.Value) -> Option<str> {
+    let moves = child(child(doc, "render"), "duration").as_f64() is .Some(_) || keys_of(child(doc, "animate")).len() > 0 || mentions_physics(doc)
+    if moves { .None } else { .Some(number(STILL_SHOT)) }
+}
+
+/// A scene's file, by its way from a folder. One that isn't in there goes by all of its way.
+pub fn way_from(folder: str, file: str) -> str { if file.starts_with("$folder/") { file[folder.len() + 1..].clone() } else { file.clone() } }
+
+/// A new shot of a scene, as it is written.
+pub fn shot_of(file: str, folder: str, taken: [str]) -> str needs { std.sys.Fs } {
+    if file.is_empty() { return "{\"name\": ${quote(free_name(taken, "black"))}, \"length\": 1}" }
+    let doc = try { parse(std.sys.Fs.read_text(file)?)? } catch { _ => .Null }
+    let long = if still_length(doc) is .Some(t) { ", \"length\": $t" } else { "" }
+    "{\"name\": ${quote(free_name(taken, scene_name(file)))}, \"scene\": ${quote(way_from(folder, file))}$long}"
+}
+
+/// The shot in hand, or else the one that shows.
+priv fn Showing.shot_in_hand(s: Showing) -> u64 { s.cutter.picked ?? s.shot }
+
+/// Takes a shot in hand, and goes to where it begins if it isn't on now.
+/// Where a shot is first seen on its own: at its start, or once it has faded in.
+priv fn seen_from(r: Montage, k: u64) -> f64 {
+    let c = r.cuts[k]
+    c.start + c.fade.min(c.length * 0.9)
+}
+
+pub fn Showing.pick_shot(mut s: Showing, k: u64, now: u64) needs { Window } {
+    let start: Option<f64> = if s.film is .Some(r) && k < r.cuts.len() { .Some(seen_from(r, k)) } else { .None }
+    let .Some(t) = start else { return }
+    if !s.sound_in_hand().is_empty() { let _ = s.drop_sound() }
+    s.cutter.picked = .Some(k)
+    s.subject = ["shots", shot_key(s.plain, k)]
+    if s.shot != k { s.go_to(t, now) }
+    s.stir()
+}
+
+pub fn Showing.drop_shot(mut s: Showing) -> bool {
+    if s.cutter.picked is .None { return false }
+    s.cutter.picked = .None
+    s.subject = ["render"]
+    s.stir()
+    true
+}
+
+/// Puts these shots in the film, and takes one of them in hand.
+pub fn Showing.keep_shots(mut s: Showing, name: str, all: [str], pick: u64, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    if !s.make(name, "", [put_shots(all)], a, now) { return }
+    // What was picked before may have another number now.
+    s.cutter.picked = .None
+    s.cutter.below = .None
+    let start = if s.film is .Some(r) && pick < r.cuts.len() { seen_from(r, pick) } else { 0.0 }
+    let there = if s.film is .Some(r) { r.moment(s.time).0 == pick } else { true }
+    s.pick_shot(pick, now)
+    if !there { s.go_to(start, now) }
+    s.tell_time()
+}
+
+pub fn Showing.shot_names(s: Showing) -> Vec<str> { if s.film is .Some(r) { [c.name.clone() for c in r.cuts] } else { [] } }
+
+/// Moves an edge of a shot by so many seconds. What comes after it moves along, so the first edge takes from the front of
+/// the scene, and the last one from its end.
+priv fn Showing.trim(mut s: Showing, k: u64, by: f64, last: bool, sure: bool, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let shot = child_at(child(s.plain, "shots"), k)
+    let (from_, length, end, start, name) = if s.film is .Some(r) && k < r.cuts.len() {
+        let c = r.cuts[k]
+        // While it is only tried out, the film in the window isn't what the edge started from.
+        let own = c.job.script.given ?? c.job.script.length
+        let whole_ = if c.black || !(own > 0.0) { 86400.0 } else { std.f64.max(own, if c.job.script.fall is .Some(f) { f.lasts } else { 0.0 }) }
+        let was = moment_of(shot, "from") ?? 0.0
+        let next = moment_of(child_at(child(s.plain, "shots"), k + 1), "fade") ?? 0.0
+        (was, time_at(s.plain, shot, "length", "shots[$k].length") ?? std.f64.max(whole_ - was - next, (whole_ - was) * 0.5), whole_, c.start, c.name.clone())
+    } else { return }
+    let (new_from, new_long) = (from_, length)
+    // It has to be there by the time that it is over.
+    let least = std.f64.max(LEAST_SHOT, moment_of(shot, "fade") ?? 0.0)
+    if last { new_long = std.f64.clamp(length + by, least, std.f64.max(std.f64.max(end - from_, length), least)) } else {
+        let most = std.f64.max(length - least, 0.0)
+        // One without anything that moves has nothing before its start.
+        let d = std.f64.clamp(by, if end >= 86400.0 { -86400.0 } else { -from_ }, most)
+        new_long = length - d
+        if end < 86400.0 { new_from = from_ + d }
+    }
+    let key = shot_key(s.plain, k)
+    let make: Vec<Change> = []
+    if tidy(new_from, 2) != tidy(from_, 2) { make.push(Change { path: ["shots", key.clone(), "from"], text: if tidy(new_from, 2) == 0.0 { .None } else { .Some(number(tidy(new_from, 2))) } }) }
+    if tidy(new_long, 2) != tidy(length, 2) { make.push(change(["shots", key.clone(), "length"], moved_time(child(shot, "length"), length, new_long))) }
+    s.cutter.picked = .Some(k)
+    s.subject = ["shots", key]
+    let title = "Trim ${said(name)}"
+    if sure {
+        s.trial = .None
+        if make.is_empty() { s.redraft([], now) } else { let _ = s.make(title, "", make, a, now) }
+        s.tell_time()
+    } else { s.try_out(title, "", move make, now) }
+    // One sees where it is cut now.
+    s.go_to(if last { start + std.f64.max(new_long - 1.0 / 30.0, 0.0) } else { start }, now)
+}
+
+/// Does what hands want of the shots.
+pub fn Showing.attend_shots(mut s: Showing, e: Deed, words: str, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    if e.held != TRIM_SHOT && e.held != FADE_SHOT { s.settle_trial(a, now, true) }
+    let all = shots_in(s.written)
+    let k = std.num.min(e.x.to_u64(), std.num.max(all.len(), 1) - 1)
+    if all.is_empty() { return }
+    if e.held == PICK_SHOT { if e.x < 0.0 { let _ = s.drop_shot() } else { s.pick_shot(k, now) } } else if e.held == TRIM_SHOT { s.trim(k, e.y.to_f64(), e.dx > 0.5, e.dy > 0.5, a, now) } else if e.held == SHOT_LENGTH {
+        let was = if s.film is .Some(r) { r.cuts[s.shot_in_hand()].length } else { 0.0 }
+        if e.y > 0.0 { s.trim(s.shot_in_hand(), e.y.to_f64() - was, true, true, a, now) }
+    } else if e.held == PLACE_SHOT {
+        let to = std.num.min(e.y.to_u64(), all.len())
+        // Before itself or the next one is where it is.
+        if to == k || to == k + 1 { return }
+        let one = all[k].clone()
+        let put: Vec<str> = []
+        for i in 0..all.len() {
+            if i == to { put.push(one.clone()) }
+            if i != k { put.push(all[i].clone()) }
+        }
+        if to == all.len() { put.push(one.clone()) }
+        let name = if s.film is .Some(r) { said(r.cuts[k].name) } else { "" }
+        s.keep_shots("Move $name", put, if to > k { to - 1 } else { to }, a, now)
+    } else if e.held == SPLIT_SHOT { s.split(all, a, now) } else if e.held == ADD_SHOT {
+        let new = shot_of(words, s.dir, s.shot_names())
+        let none: Vec<str> = []
+        // A new film is a black shot until there is something in it.
+        let bare = !words.is_empty() && all.len() == 1 && (if s.film is .Some(r) { r.cuts[0].black } else { false })
+        let at = if bare { 0 } else { s.shot_in_hand() + 1 }
+        s.keep_shots(if words.is_empty() { "Add Black" } else { "Add ${said(scene_name(words))}" }, with_shot(if bare { none } else { all }, at, new), at, a, now)
+    } else if e.held == SHOT_SOUND {
+        let i = s.shot_in_hand()
+        let quiet = if s.film is .Some(r) { r.cuts[i].silent } else { false }
+        let name = if s.film is .Some(r) { said(r.cuts[i].name) } else { "" }
+        let _ = s.make(if quiet { "Unmute $name" } else { "Mute $name" }, "", [Change { path: ["shots", shot_key(s.plain, i), "silent"], text: if quiet { .None } else { .Some("true") } }], a, now)
+        s.stir()
+    } else if e.held == FADE_SHOT { s.fade_shot(if e.x < 0.0 { s.shot_in_hand() } else { k }, e.y.to_f64(), e.dy > 0.5, a, now) } else if e.held == FADE_OUT { s.fade_out(a, now) }
+}
+
+/// Makes two of the shot that is on, at this moment. Nothing about the film changes, until one of them does.
+priv fn Showing.split(mut s: Showing, all: [str], a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let parts: Option<(u64, f64, f64, f64, str, bool)> = if s.film is .Some(r) {
+        let (k, _) = r.moment(s.time)
+        let c = r.cuts[k]
+        .Some((k, c.from_, tidy(s.time - c.start, 2), c.length, c.name.clone(), c.black))
+    } else { .None }
+    let .Some((k, from_, first, length, name, black)) = parts else { return }
+    if first < 0.04 || length - first < 0.04 {
+        Window.note("Go to a moment inside of a shot to split it there")
+        return
+    }
+    let fade = if s.film is .Some(r) { r.cuts[k].fade } else { 0.0 }
+    let one = shot_with(all[k], [("length", number(first)), ("fade", if fade > 0.0 { number(std.f64.min(fade, first)) } else { "" })])
+    // One that lasts until a word is said still does.
+    let old = child(child_at(child(s.plain, "shots"), k), "length")
+    let fields: Vec<(str, str)> = [("name", quote(free_name(s.shot_names(), name))), ("length", if word_in(old) is .Some(_) { old.encode() } else { number(tidy(length - first, 2)) })]
+    if !black { fields.push(("from", number(tidy(from_ + first, 2)))) }
+    // It goes on where the first one ends, and has nothing to fade in over.
+    if fade > 0.0 { fields.push(("fade", "")) }
+    let two = shot_with(all[k], fields)
+    let put: Vec<str> = [t.clone() for t in all]
+    put[k] = one
+    s.keep_shots("Split ${said(name)}", with_shot(put, k + 1, two), k + 1, a, now)
+}
+
+/// Another one like it, right after it.
+priv fn Showing.double_shot(mut s: Showing, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let k = s.shot_in_hand()
+    let all = shots_in(s.written)
+    if k >= all.len() { return }
+    let name = if s.film is .Some(r) { r.cuts[k].name.clone() } else { "" }
+    let two = shot_with(all[k], [("name", quote(free_name(s.shot_names(), name)))])
+    s.keep_shots("Duplicate ${said(name)}", with_shot(all, k + 1, two), k + 1, a, now)
+}
+
+priv fn Showing.delete_shot(mut s: Showing, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let .Some(k) = s.cutter.picked else { return }
+    let all = shots_in(s.written)
+    if all.len() < 2 {
+        Window.note("A film needs at least one shot")
+        return
+    }
+    let name = if s.film is .Some(r) { said(r.cuts[k].name) } else { "" }
+    let left: Vec<str> = [all[i].clone() for i in 0..all.len() if i != k]
+    s.keep_shots("Delete $name", left, if k == 0 { 0 } else { k - 1 }, a, now)
+}
+
+/// Has the shot seen from here. What moved its camera doesn't any more.
+priv fn Showing.aim_shot(mut s: Showing, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    if s.own is .None { return }
+    let v = s.view(now)
+    let k = s.shot
+    let key = shot_key(s.plain, k)
+    let how = if v.tall > 0.0 { "\"flat\": true, \"tall\": ${number(short(v.tall))}" } else { "\"fov\": ${number(short(v.fov))}" }
+    let make: Vec<Change> = [change(["shots", key.clone(), "camera"], "{\"position\": ${spot(v.position)}, \"look_at\": ${spot(v.look_at)}, $how}")]
+    for t in keys_of(child(child_at(child(s.plain, "shots"), k), "animate")) { if t.starts_with("camera.") { make.push(Change { path: ["shots", key.clone(), "animate", t.clone()], text: .None }) } }
+    if s.make("Move Camera", "", make, a, now) {
+        s.pick_shot(k, now)
+        s.fly(.None, now)
+    }
+}
+
+/// Does what is different with a film in the window. Gives whether that was all there is to do.
+pub fn Showing.handle_film(mut s: Showing, e: Deed, words: str, a: Args, now: u64) -> bool needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    if e.kind == SHOT { s.attend_shots(e, words, a, now) } else if e.kind == TITLING { s.attend_titles(e, words, a, now) } else if s.touch_title(e, a, now) {} else if e.kind == TAP {
+        s.press = .None
+        if !s.drop_sound() && !s.drop_title() { let _ = s.drop_shot() }
+    } else if e.kind == BACK {
+        if s.pull is .Some(_) || s.trial is .Some(_) || !s.course.picked.is_empty() || !s.sound_in_hand().is_empty() { return false }
+        return s.drop_title() || s.drop_shot()
+    } else if e.kind == DELETE {
+        if !s.course.picked.is_empty() || !s.sound_in_hand().is_empty() { return false }
+        s.settle_trial(a, now, true)
+        if !s.delete_title(a, now) { s.delete_shot(a, now) }
+    } else if e.kind == DUPLICATE {
+        s.settle_trial(a, now, true)
+        if !s.double_title(a, now) { s.double_shot(a, now) }
+    } else if e.kind == SET_CAMERA {
+        s.settle_trial(a, now, true)
+        s.aim_shot(a, now)
+    } else if e.kind == PENCIL || e.kind == SIX || e.kind == SUN || e.kind == WORDS || e.kind == CIRCLE || e.kind == HOLD || e.kind == COMPARE || e.kind == BALL || e.kind == SET || e.kind == MORE {
+        Window.note("That belongs to a scene. Double-click a shot to open its scene")
+    } else { return false }
+    true
+}
+
+/// The format of a film, with that of a scene where they are alike. The details of a film are made from it.
+pub fn film_format() -> std.json.Value {
+    try {
+        let root = parse(SCHEMA)?
+        let shot = child(child(child(child(child(root, "$$defs"), "film"), "properties"), "shots"), "items")
+        let fields: Vec<str> = ["${quote(k)}: ${child(child(shot, "properties"), k).encode()}" for k in ["name", "from", "length", "fade", "silent"]]
+        fields.push("\"camera\": ${part(root, "camera").encode()}")
+        let title = child(child(child(child(child(child(root, "$$defs"), "film"), "properties"), "titles"), "items"), "properties")
+        let about: Vec<str> = ["${quote(k)}: ${child(title, k).encode()}" for k in keys_of(title) if k != "scene"]
+        let render = part(root, "render")
+        let kept: Vec<str> = ["${quote(k)}: ${child(child(render, "properties"), k).encode()}" for k in keys_of(child(render, "properties")) if k != "duration"]
+        parse("{\"$$defs\": ${child(root, "$$defs").encode()}, \"properties\": {\"render\": {\"type\": \"object\", \"properties\": {${std.text.join(kept, ", ")}}}, \"sounds\": ${child(child(root, "properties"), "sounds").encode()}, \"titles\": {\"type\": \"array\", \"items\": {\"type\": \"object\", \"properties\": {${std.text.join(about, ", ")}}}}, \"shots\": {\"type\": \"array\", \"items\": {\"type\": \"object\", \"properties\": {${std.text.join(fields, ", ")}}}}}}")?
+    } catch { Issue { .. } => .Null }
+}
+
+// ---- From the film to a scene and back.
+
+/// Opens the scene of a shot, at the moment that shows.
+priv fn Home.open_shot(mut d: Home, mut s: Showing, mut a: Args, k: u64, now: u64) needs { Gpu, Window, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let to: Option<(str, f64, f64)> = if s.film is .Some(r) && k < r.cuts.len() {
+        let there = if s.shot == k { r.moment(s.time).1 } else { r.cuts[k].from_ }
+        .Some((text(child_at(child(s.plain, "shots"), k), .Null, "scene"), there, if s.shot == k { s.time } else { r.cuts[k].start }))
+    } else { .None }
+    let .Some((file, time, at)) = to else { return }
+    if file.is_empty() {
+        Window.note(if s.film is .Some(r) && r.cuts[k].black { "This shot is black, and has no scene" } else { "This scene is inside of the film’s own file" })
+        return
+    }
+    let film = d.path.clone()
+    let path = std.path.join(s.dir, file)
+    d.go_to(mut s, mut a, path, "", now)
+    if d.path != path { return }
+    d.film = .Some((film.clone(), k, at))
+    s.cutter.back = scene_name(film)
+    s.go_to(time, now)
+}
+
+/// Goes back to the film that this scene was opened from.
+priv fn Home.back_to_film(mut d: Home, mut s: Showing, mut a: Args, now: u64) needs { Gpu, Window, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some((film, k, at)) = d.film.take() else { return }
+    d.go_to(mut s, mut a, film, "", now)
+    if d.path != film || s.film is .None { return }
+    s.go_to(at, now)
+    s.follow_film()
+    s.pick_shot(k, now)
+}
+
+/// A new film, which begins with the scene that is in the window.
+pub fn Home.start_film(mut d: Home, mut s: Showing, mut a: Args, now: u64) needs { Gpu, Window, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let there = s.film is .None && (std.sys.Fs.exists(d.path) ?? false)
+    let folder = if there { folder_of(d.path) } else { d.scenes.clone() }
+    let name = if there { "${scene_name(d.path)} film" } else { "Film" }
+    d.go_to(mut s, mut a, free_file(folder, name), "{\n  \"shots\": [\n    ${shot_of(if there { d.path } else { "" }, folder, [])}\n  ]\n}\n", now)
+}
+
+/// What someone wants of a shot that takes more than the film.
+pub fn Home.attend_shot(mut d: Home, mut s: Showing, mut a: Args, e: Deed, now: u64) needs { Gpu, Window, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } { if e.held == TO_FILM { d.back_to_film(mut s, mut a, now) } else { d.open_shot(mut s, mut a, e.x.to_u64(), now) } }

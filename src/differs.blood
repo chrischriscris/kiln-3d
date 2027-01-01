@@ -1,0 +1,337 @@
+/// `kiln compare`: what differs between two pictures, or between two versions of a scene. So whoever changed something can
+/// tell whether that did what it was meant to, and nothing else.
+namespace kiln
+
+/// Pixels on each side of a cell. What differs is averaged over one, with its sign, so that noise cancels out.
+const CELL: u64 = 4
+/// The smallest difference that counts, in OKLab, where black and white are 1 apart. An eye can just about see 0.02.
+const VISIBLE: f32 = 0.02
+/// A lone cell has to differ by this much more.
+const LONE: f32 = 2.0
+const MOST_PLACES: u64 = 8
+
+@derive(std.Json)
+pub struct PlaceDiffers {
+    /// Pixels: left, top, right, bottom.
+    screen: Vec<u32>
+    /// How different it is there on average, from 0 to 100. From 2 on one can see it.
+    difference: f64
+    /// How much of that is that it got brighter, or darker if below 0.
+    brighter: f64
+    /// What is there, before or after.
+    @std.Json(omit_empty: true)
+    objects: Vec<str>
+}
+@derive(std.Json)
+pub struct ObjectDiffers {
+    name: str
+    /// The share of what one sees of it that is different.
+    changed: f64
+}
+@derive(std.Json)
+pub struct DiffersReport {
+    ok: bool = true
+    /// Whether nobody could tell them apart.
+    same: bool
+    /// The share of the picture that is different, and how much it is there, from 0 to 100.
+    changed: f64
+    difference: f64
+    @std.Json(omit_empty: true)
+    warnings: Vec<str>
+    /// Where, the most different first.
+    places: Vec<PlaceDiffers>
+    @std.Json(omit_empty: true)
+    more_places: Option<u64>
+    @std.Json(omit_empty: true)
+    objects: Vec<ObjectDiffers>
+    @std.Json(omit_empty: true)
+    image: Option<str>
+    width: u32
+    height: u32
+    @std.Json(omit_empty: true)
+    crop: Vec<u32>
+    seconds: f64
+}
+
+/// Where two pictures differ, by cells.
+pub struct Differs { across: u64, down: u64, by: Vec<math.Vec3>, places: Vec<Vec<u64>> }
+
+priv fn strength(v: math.Vec3) -> f32 { v.length() }
+
+/// A pixel as the eye has it. What is see-through shows some grey.
+priv fn lab_at(px: [u8], i: u64, light: [f32]) -> math.Vec3 {
+    let c = v3(light[px[i].to_u64()], light[px[i + 1].to_u64()], light[px[i + 2].to_u64()])
+    let a = px[i + 3].to_f32() / 255.0
+    to_oklab(if a < 1.0 { c.scale(a).add(math.Vec3.splat(0.2 * (1.0 - a))) } else { c })
+}
+
+pub fn differing(a: [u8], b: [u8], width: u64, height: u64) -> Differs {
+    let light: Vec<f32> = [from_srgb(i.to_u32()) for i in 0u64..256]
+    let across = (width + CELL - 1) / CELL
+    let down = (height + CELL - 1) / CELL
+    let by: Vec<math.Vec3> = Vec.filled(across * down, math.Vec3.ZERO)
+    for y in 0..height { for x in 0..width {
+        let i = (y * width + x) * 4
+        if a[i] == b[i] && a[i + 1] == b[i + 1] && a[i + 2] == b[i + 2] && a[i + 3] == b[i + 3] { continue }
+        let c = y / CELL * across + x / CELL
+        by[c] = by[c].add(lab_at(b, i, light).sub(lab_at(a, i, light)))
+    } }
+    for y in 0..down { for x in 0..across {
+        let n = std.num.min(CELL, width - x * CELL) * std.num.min(CELL, height - y * CELL)
+        by[y * across + x] = by[y * across + x].scale(1.0 / n.to_f32())
+    } }
+    // Cells that lie together are one place, also with a gap of one between them.
+    let taken: Vec<bool> = [strength(v) < VISIBLE for v in by]
+    let places: Vec<Vec<u64>> = []
+    for c in 0..by.len() {
+        if taken[c] { continue }
+        taken[c] = true
+        let place: Vec<u64> = [c]
+        let at: u64 = 0
+        while at < place.len() {
+            let (x, y) = (place[at] % across, place[at] / across)
+            at += 1
+            for v in y - std.num.min(y, 2)..std.num.min(y + 3, down) { for u in x - std.num.min(x, 2)..std.num.min(x + 3, across) {
+                let q = v * across + u
+                if taken[q] { continue }
+                taken[q] = true
+                place.push(q)
+            } }
+        }
+        if place.len() == 1 && strength(by[c]) < VISIBLE * LONE { continue }
+        places.push(move place)
+    }
+    let weight: Vec<(u64, f32)> = []
+    for i in 0..places.len() {
+        let sum: f32 = 0.0
+        for c in places[i] { sum += strength(by[c]) }
+        weight.push((i, sum))
+    }
+    weight.sort_by() { x, y => if x.1 > y.1 { .Less } else if x.1 < y.1 { .Greater } else { x.0.cmp(y.0) } }
+    let sorted: Vec<Vec<u64>> = [places[w.0].clone() for w in weight]
+    Differs { across, down, by: move by, places: move sorted }
+}
+
+/// Left, top, right and bottom of a place, in pixels.
+priv fn Differs.box(d: Differs, place: [u64], width: u64, height: u64) -> (u64, u64, u64, u64) {
+    let b = (width, height, 0u64, 0u64)
+    for c in place {
+        let (x, y) = (c % d.across * CELL, c / d.across * CELL)
+        b = (std.num.min(b.0, x), std.num.min(b.1, y), std.num.max(b.2, std.num.min(x + CELL, width) - 1), std.num.max(b.3, std.num.min(y + CELL, height) - 1))
+    }
+    b
+}
+
+/// One of the two: its pixels, and if it is a scene, what each of them shows and what the objects are called.
+pub struct Sided { px: Vec<u8>, w: u32, h: u32, first: Vec<First> = [], names: Vec<str> = [] }
+
+priv fn Sided.name_at(s: Sided, i: u64) -> str { if i < s.first.len() && s.first[i].object != NOTHING { s.names[s.first[i].object.to_u64()].clone() } else { "" } }
+
+/// Puts into words where `a` and `b` differ.
+pub fn Differs.told(d: Differs, a: Sided, b: Sided) -> DiffersReport {
+    let (w, h) = (a.w.to_u64(), a.h.to_u64())
+    let out = DiffersReport { same: d.places.len() == 0, changed: 0.0, difference: 0.0, warnings: [], places: [], more_places: .None, objects: [], image: .None, width: a.w, height: a.h, crop: [], seconds: 0.0 }
+    let cells: u64 = 0
+    let sum: f64 = 0.0
+    let changed: Vec<bool> = Vec.filled(d.by.len(), false)
+    for p in d.places {
+        cells += p.len()
+        let own: f64 = 0.0
+        let light: f64 = 0.0
+        let names: Vec<str> = []
+        let counts: Vec<u64> = []
+        for c in p {
+            changed[c] = true
+            own += strength(d.by[c]).to_f64()
+            light += d.by[c].x.to_f64()
+            let i = std.num.min(c / d.across * CELL + CELL / 2, h - 1) * w + std.num.min(c % d.across * CELL + CELL / 2, w - 1)
+            let x = a.name_at(i)
+            let y = if b.name_at(i) == x { "" } else { b.name_at(i) }
+            for n in [x.clone(), y.clone()] {
+                if n.is_empty() { continue }
+                if position_of(names, n) is .Some(k) { counts[k] += 1 } else {
+                    names.push(n.clone())
+                    counts.push(1)
+                }
+            }
+        }
+        sum += own
+        if out.places.len() == MOST_PLACES { continue }
+        let q = d.box(p, w, h)
+        let order: Vec<u64> = [i for i in 0..names.len() if counts[i] * 10 >= p.len()]
+        order.sort_by() { x, y => counts[y].cmp(counts[x]) }
+        let n = p.len().to_f64()
+        out.places.push(PlaceDiffers { screen: [q.0.to_u32(), q.1.to_u32(), q.2.to_u32(), q.3.to_u32()], difference: tenth(own / n), brighter: tenth(light / n), objects: [names[i].clone() for i in order[..std.num.min(order.len(), 4)]] })
+    }
+    if d.places.len() > MOST_PLACES { out.more_places = .Some(d.places.len() - MOST_PLACES) }
+    out.changed = precise(cells.to_f64() / std.num.max(d.by.len(), 1).to_f64())
+    out.difference = tenth(sum / std.num.max(cells, 1).to_f64())
+    // For each object, how much of what one sees of it.
+    let names: Vec<str> = a.names.clone()
+    for n in b.names { if position_of(names, n) is .None { names.push(n.clone()) } }
+    let all: Vec<u64> = Vec.filled(names.len(), 0)
+    let hit: Vec<u64> = Vec.filled(names.len(), 0)
+    let place_a: Vec<u64> = [position_of(names, n) ?? 0 for n in a.names]
+    let place_b: Vec<u64> = [position_of(names, n) ?? 0 for n in b.names]
+    for i in 0..std.num.min(a.first.len(), b.first.len()) {
+        let is = changed[i / w / CELL * d.across + i % w / CELL]
+        let x = if a.first[i].object != NOTHING { Option.Some(place_a[a.first[i].object.to_u64()]) } else { Option<u64>.None }
+        let y = if b.first[i].object != NOTHING { Option.Some(place_b[b.first[i].object.to_u64()]) } else { Option<u64>.None }
+        for k in [x, if x == y { Option<u64>.None } else { y }] {
+            let .Some(q) = k else { continue }
+            all[q] += 1
+            if is { hit[q] += 1 }
+        }
+    }
+    let order: Vec<u64> = [i for i in 0..names.len() if hit[i] > 0 && hit[i] * 200 >= all[i]]
+    order.sort_by() { x, y => (hit[y] * all[x]).cmp(hit[x] * all[y]) }
+    out.objects = [ObjectDiffers { name: names[i].clone(), changed: precise(hit[i].to_f64() / all[i].to_f64()) } for i in order[..std.num.min(order.len(), 20)]]
+    out
+}
+
+priv fn tenth(x: f64) -> f64 { std.f64.round(x * 1000.0) / 10.0 }
+
+/// Before, after, and after once more with colours only where something changed, and a line around each place.
+pub fn Differs.shown(d: Differs, a: Sided, b: Sided) -> Vec<u8> {
+    let (w, h) = (a.w.to_u64(), a.h.to_u64())
+    let out: Vec<u8> = Vec.filled(w * 3 * h * 4, 255)
+    let changed: Vec<bool> = Vec.filled(d.by.len(), false)
+    for p in d.places { for c in p { changed[c] = true } }
+    for y in 0..h { for x in 0..w {
+        let i = (y * w + x) * 4
+        let at = y * w * 3 * 4 + x * 4
+        for k in 0u64..4 {
+            out[at + k] = a.px[i + k]
+            out[at + w * 4 + k] = b.px[i + k]
+            out[at + w * 8 + k] = b.px[i + k]
+        }
+        if !changed[y / CELL * d.across + x / CELL] {
+            let l = ((b.px[i].to_u32() * 54 + b.px[i + 1].to_u32() * 183 + b.px[i + 2].to_u32() * 19) / 1024 + 16).to_u8()
+            for k in 0u64..3 { out[at + w * 8 + k] = l }
+            out[at + w * 8 + 3] = 255
+        }
+        // A thin line keeps neighbours apart.
+        if x == 0 { for k in 0u64..3 {
+            out[at + w * 4 + k] = 25
+            out[at + w * 8 + k] = 25
+        } }
+    } }
+    for p in d.places[..std.num.min(d.places.len(), MOST_PLACES)] {
+        let q = d.box(p, w, h)
+        let (x0, y0, x1, y1) = (q.0 - std.num.min(q.0, 3), q.1 - std.num.min(q.1, 3), std.num.min(q.2 + 3, w - 1), std.num.min(q.3 + 3, h - 1))
+        for y in y0..y1 + 1 { for x in x0..x1 + 1 {
+            if y != y0 && y != y1 && x != x0 && x != x1 { continue }
+            let at = (y * w * 3 + w * 2 + x) * 4
+            out[at] = 255
+            out[at + 1] = 176
+            out[at + 2] = 32
+            out[at + 3] = 255
+        } }
+    }
+    let dot = std.num.clamp(h / 150, 2, 6)
+    label(mut out, w * 3, h, 0, 0, "before", dot)
+    label(mut out, w * 3, h, w, 0, "after", dot)
+    label(mut out, w * 3, h, w * 2, 0, "changed", dot)
+    out
+}
+
+priv fn is_photo(path: str) -> bool { path.ends_with(".png") || path.ends_with(".jpg") || path.ends_with(".jpeg") }
+
+priv fn picture_at(path: str) -> Sided needs { std.sys.Fs } fails { Usage, std.sys.IoError } {
+    let p = image.decode(std.sys.Fs.read(path)?, image.Caps { max_pixels: 1 << 28 }) catch { _ => fail Usage { message: "$path can't be read; use a .png or .jpg" } }
+    Sided { w: p.w, h: p.h, px: p.pixels.clone() }
+}
+
+/// Whether two cameras see the same.
+priv fn View.is_like(a: View, b: View) -> bool {
+    let near = 1.0e-4 * std.f32.max(a.look_at.sub(a.position).length(), 1.0e-3)
+    a.position.sub(b.position).length() < near && a.look_at.sub(b.look_at).length() < near && (a.fov - b.fov).abs() < 1.0e-3 && (a.tall - b.tall).abs() < 1.0e-4 && a.up.sub(b.up).length() < 1.0e-4
+}
+
+/// Takes both scenes from one place, in one light, and with one crop.
+priv fn two_scenes(a: Args, mut notes: Vec<str>) -> (Sided, Sided, Vec<u32>) needs { std.sys.Host, Gpu, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, GpuError, std.sys.IoError } {
+    let time = a.time ?? 0.0
+    if a.shots.len() > 0 && a.shots[0].time >= 0.0 { time = a.shots[0].time }
+    let stages: Vec<Stage> = []
+    let jobs: Vec<Job> = []
+    let views: Vec<View> = []
+    for i in 1u64..3 {
+        let own = a.clone()
+        own.words = ["compare", a.words[i].clone()]
+        let (text, dir) = read_text(own)?
+        if i == 1 && (a.beside || a.words[1] == "-") { dir = folder_of(a.words[2]) }
+        let st = Stage {}
+        let j = st.plan(doc_of(text, own)?, dir, first_sets(a), a, 1)?
+        let (_, _, v) = st.moment(j, time)?
+        views.push(v)
+        stages.push(move st)
+        jobs.push(move j)
+    }
+    if jobs[0].width != jobs[1].width || jobs[0].height != jobs[1].height { fail Usage { message: "one is ${jobs[0].width}x${jobs[0].height} and the other ${jobs[1].width}x${jobs[1].height}; give both the same with --size" } }
+    if !views[0].is_like(views[1]) { notes.push("the camera isn't where it was. Both are shown from where the first one has it, so that only the things differ") }
+    open_device(a.without)?
+    jobs[0].view = .Some(views[0])
+    jobs[1].view = .Some(views[0])
+    if a.crop is .Some(r) {
+        // An object that moved is in it at both places.
+        let part: Option<Crop> = .None
+        let why = ""
+        for i in 0u64..2 {
+            let c = stages[i].crop_of(jobs[i], r, a.closer, [time]) catch {
+                Usage { message } => {
+                    why = message.clone()
+                    continue
+                }
+                BadMesh { path, message } => fail BadMesh { path, message }
+                std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+            }
+            part = .Some(if part is .Some(p) { Crop { x0: std.num.min(p.x0, c.x0), y0: std.num.min(p.y0, c.y0), x1: std.num.max(p.x1, c.x1), y1: std.num.max(p.y1, c.y1), closer: std.f32.min(p.closer, c.closer) } } else { c })
+        }
+        if part is .None { fail Usage { message: why } }
+        for i in 0u64..2 {
+            // One light for both, that of the first.
+            if i == 0 { stages[0].settle_part(mut jobs[0], time)? }
+            jobs[i].crop = part
+        }
+    }
+    let sides: Vec<Sided> = []
+    for i in 0u64..2 {
+        if i == 1 && jobs[1].script.at(time).render.auto_exposure { jobs[1].stops = jobs[0].stops }
+        let p = stages[i].take(jobs[i], time)?
+        if i == 0 && p.scene.render.auto_exposure { jobs[0].stops = .Some(p.stops) }
+        let (w, h) = jobs[i].size()
+        sides.push(Sided { px: p.pixels.clone(), w, h, first: p.first.clone(), names: [t.name.clone() for t in p.world.things] })
+    }
+    let cropped = jobs[0].cropped()
+    let second = sides.pop() ?? Sided { px: [], w: 0, h: 0 }
+    let first = sides.pop() ?? Sided { px: [], w: 0, h: 0 }
+    (move first, move second, cropped)
+}
+
+priv fn cmd_compare(a: Args, t0: u64, person: bool) needs { std.sys.Host, Gpu, Scissors, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, GpuError, image.Error, std.sys.IoError } {
+    if a.words.len() != 3 { fail Usage { message: "compare takes two pictures, two scenes, or a photo and a scene: kiln compare before.png after.png" } }
+    if a.sheet || a.strip > 0 || a.shots.len() > 1 { fail Usage { message: "compare looks from one place at one moment; drop --sheet, --strip and all but one --shot" } }
+    if a.out is .Some(o) {
+        if !o.ends_with(".png") { fail Usage { message: "compare shows its result in a .png, not $o" } }
+        check_out(o, a, false)?
+    }
+    let pictures = is_photo(a.words[1])
+    if pictures != is_photo(a.words[2]) { return cmd_photo(a, t0, person)? }
+    if pictures && (a.crop is .Some(_) || a.shots.len() > 0 || a.sets.len() > 0 || a.quality != .Final || a.time is .Some(_)) { fail Usage { message: "these are pictures already, so only -o goes with them" } }
+    let notes: Vec<str> = []
+    let (x, y, crop) = if pictures { (picture_at(a.words[1])?, picture_at(a.words[2])?, Vec<u32>.new()) } else { two_scenes(a, mut notes)? }
+    if x.w != y.w || x.h != y.h { fail Usage { message: "one is ${x.w}x${x.h} and the other ${y.w}x${y.h}, so they can't be compared" } }
+    let d = differing(x.px, y.px, x.w.to_u64(), x.h.to_u64())
+    let r = d.told(x, y)
+    r.warnings = move notes
+    r.crop = move crop
+    if a.out is .Some(o) {
+        save(o, d.shown(x, y), [], x.w * 3, x.h)?
+        r.image = .Some(o.clone())
+    }
+    r.seconds = seconds(t0, std.sys.Clock.now())
+    if !person { return say("${std.json.encode(r)}\n")? }
+    if r.same { say("no difference that one could see\n")? } else { say("${percent(r.changed)} of the picture is different\n")? }
+    for p in r.places { say("  ${p.screen[0]},${p.screen[1]},${p.screen[2]},${p.screen[3]}: ${number(p.difference)}${if p.objects.is_empty() { "" } else { ", ${std.text.join(p.objects, ", ")}" }}\n")? }
+    for w in r.warnings { say("warning: $w\n")? }
+}

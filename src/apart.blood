@@ -1,0 +1,1330 @@
+/// Inside a model: one of its parts in hand, with dots on its sides or along its outline, and what they do.
+namespace kiln
+
+/// Rows of the card of one part, and of the model it is in.
+pub const ROW_PART: u32 = 70
+pub const ROW_DOES: u32 = 71
+pub const ROW_PART_COLOR: u32 = 72
+pub const ROW_MELT: u32 = 73
+pub const ROW_ROUND: u32 = 74
+pub const ROW_TOP: u32 = 75
+pub const ROW_THICK: u32 = 76
+pub const ROW_CURVE: u32 = 77
+pub const ROW_POINTS: u32 = 78
+pub const ROW_TAKE_OUT: u32 = 79
+pub const ROW_APART: u32 = 80
+pub const ROW_EVERY: u32 = 81
+pub const ROW_WEARS: u32 = 82
+pub const ROW_JOIN: u32 = 83
+
+/// What a part can do to those before it, and how that is written.
+const DOES: [(str, str); 4] = [("add", "Adds"), ("cut", "Cuts"), ("keep", "Keeps What Is in It"), ("paint", "Paints")]
+
+/// A side whose dot would be this near to the middle of the part faces the viewer, or is behind it. In points.
+const NEAR_MIDDLE: f32 = 14.0
+/// Steps of a smooth line from one point to the next.
+const BENDS: u64 = 16
+
+/// A model that is open, as it shows right now.
+pub struct Opened {
+    mesh: str
+    parts: std.json.Value
+    solid: Solid
+    /// From the model to the scene, without what bones do.
+    here: math.Transform
+}
+
+/// The part in hand, as it shows right now.
+pub struct Chunk {
+    name: str
+    kind: str
+    fields: std.json.Value
+    /// From this copy of the part to the model, and from the model to the scene.
+    own: math.Transform
+    here: math.Transform
+    /// What this copy does to the first one.
+    copied: math.Transform
+    /// How far it shows from where it really is, while the parts are spread out.
+    off: math.Vec3
+    /// The points of its outline or its line.
+    spots: Vec<math.Vec3> = []
+    /// The room it takes around its own origin.
+    room: Box3
+    /// It alone, as something solid.
+    solid: Solid
+    places: u32 = 4
+}
+
+/// What a drag does to a part.
+@derive(Copy, Eq)
+pub enum Shaping { Shift, Turn, Size, Dot { means: Means } }
+
+pub struct ChunkPull {
+    chunk: Chunk, doing: Shaping
+    /// Where it began in the scene, and which way the plane faces that the hand moves on.
+    start: math.Vec3, facing: math.Vec3
+    /// The same direction in the model.
+    axis: math.Vec3
+    angle: f64 = 0.0, last: f64 = 0.0
+    /// How far a side is pulled, in the part.
+    by: f32 = 0.0
+}
+priv fn changes_op(sets: [(str, str)]) -> bool {
+    for x in sets { if x.0 == "op" { return true } }
+    false
+}
+priv fn has_change(all: [Change], path: [str]) -> bool {
+    for c in all { if c.path.len() == path.len() && std.text.join(c.path, "\n") == std.text.join(path.to_vec(), "\n") { return true } }
+    false
+}
+
+/// Whether the parts of a model are what one has in hand.
+pub fn Showing.has_parts_out(s: Showing) -> bool {
+    let .Some(t) = s.touch else { return false }
+    if !t.inside || t.bones { return false }
+    let k = makeup(s.plain, t.name)
+    k == .Parts || k == .Plain
+}
+priv fn Showing.every(s: Showing) -> bool { if s.touch is .Some(t) { t.every } else { false } }
+
+// ---- The model, as it shows.
+
+/// The text of the scene at this moment, with what hands try and with the parts spread out.
+priv fn Showing.text_now(s: Showing) -> std.json.Value {
+    if s.job.script.tracks.len() == 0 { return s.job.script.doc.clone() }
+    patched(s.job.script.doc, patches_at(s.job.script.tracks, s.time)) catch { Issue { .. } => s.job.script.doc.clone() }
+}
+
+/// Notes where a thing stands before its parts change. One that is put down by its foot would otherwise go somewhere
+/// else with every part that sticks out further.
+priv fn Showing.note_stand(mut s: Showing, i: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    if s.spread.len() > 0 || s.trial is .Some(_) { return }
+    s.stood = .None
+    let o = s.scene.objects[i]
+    if !o.bottom || o.on is .Some(_) || o.grip != math.Vec3.ZERO { return }
+    let past = s.scene.past.len()
+    let at = s.stage.spot(s.scene, past, i)?.at
+    s.stood = .Some((o.name.clone(), at.sub(o.position)))
+}
+/// Whether the origin of the open model still has to become its place, and how far that is.
+priv fn Showing.unsettled(s: Showing, name: str) -> Option<math.Vec3> {
+    let .Some(w) = s.stood else { return .None }
+    if w.0 != name || text(object_of(s.plain, name), .Null, "anchor") != "bottom" { return .None }
+    .Some(w.1)
+}
+/// Changes to the parts of a thing, with what keeps the rest of it where it is.
+priv fn Showing.kept_there(s: Showing, name: str, move make: Vec<Change>) -> Vec<Change> {
+    let .Some(by) = s.unsettled(name) else { return make }
+    let out = moved_by(s.plain, name, by, 5)
+    out.push(Change { path: ["objects", name.clone(), "anchor"], text: .None })
+    for c in make { out.push(Change { path: c.path.clone(), text: c.text.clone(), at: c.at }) }
+    out
+}
+
+pub fn Showing.opened(mut s: Showing, i: u64) -> Option<Opened> needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    s.note_stand(i)?
+    let doc = s.text_now()
+    let name = s.world.things[i].name.clone()
+    let .Some(m) = parts_in(doc, name) else { return .None }
+    let none: Vec<Issue> = []
+    let materials = keys_of(child(doc, "materials"))
+    let plain = makeup(doc, name) == .Plain
+    let solid = if plain {
+        let meshes = try { parse("{${quote(m.mesh)}: {\"parts\": ${m.parts.encode()}}}")? } catch { Issue { .. } => return .None }
+        read_solid(meshes, m.mesh, materials, mut none)
+    } else { read_solid(child(doc, "meshes"), m.mesh, materials, mut none) }
+    if solid.leaves.len() == 0 { return .None }
+    let past = s.scene.past.len()
+    let stands = s.stage.spot(s.scene, past, i)?
+    .Some(Opened { mesh: m.mesh.clone(), parts: m.parts.clone(), solid: move solid, here: stands.sized(if m.baked { math.Vec3.ONE } else { s.scene.objects[i].scale }) })
+}
+
+/// The bone that a part goes with, by name. One that nobody chose goes with the one that holds most of it.
+priv fn Solid.bone_of_leaf(g: Solid, i: u64) -> str {
+    let l = g.leaves[i]
+    if l.bone != NOTHING { return g.sticks[l.bone.to_u64()].name.clone() }
+    let bends: Vec<u64> = [k for k in 0..g.sticks.len() if g.sticks[k].bends]
+    if bends.len() == 0 { return "" }
+    let body = g.on(NOTHING)
+    let (j, w) = body.weigh(body.grips(bends), bends, l.bounds.center())
+    let best: u64 = 0
+    for k in 1u64..4 { if w[k] > w[best] { best = k } }
+    g.sticks[bends[j[best].to_u64()]].name.clone()
+}
+
+/// Which part of the model made its surface at a point of the scene, and which copy of it.
+priv fn Showing.part_at(mut s: Showing, i: u64, o: Opened, at: math.Vec3) -> Option<(str, u64)> needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let live: Vec<u32> = [k.to_u32() for k in o.solid.first..o.solid.leaves.len()]
+    let long = o.solid.bounds().size().length()
+    let names: Vec<str> = [""]
+    for k in o.solid.sticks { names.push(k.name.clone()) }
+    let best = FAR
+    let out: Option<u64> = .None
+    for n in names {
+        // Where that point was before this bone moved it.
+        let .Some(back) = o.here.mul(s.carried(i, n)?).try_inverse() else { continue }
+        let q = back.transform_point3(at)
+        let leaf = o.solid.made_by(q, live)
+        let off = o.solid.value(q, live).abs() + (if o.solid.sticks.len() > 0 && o.solid.bone_of_leaf(leaf) != n { long * 0.03 } else { 0.0 })
+        if off >= best { continue }
+        best = off
+        // Paint lies on what others made.
+        let paint = o.solid.spot(q, live).paint
+        if paint != NOTHING { for k in live { if o.solid.leaves[k.to_u64()].part == paint && o.solid.leaf(o.solid.leaves[k.to_u64()], q) < 0.0 { leaf = k.to_u64() } } }
+        out = .Some(leaf)
+    }
+    let .Some(leaf) = out else { return .None }
+    let part = o.solid.leaves[leaf].part
+    let before: u64 = 0
+    let count: u64 = 0
+    for k in live { if o.solid.leaves[k.to_u64()].part == part {
+        if k.to_u64() < leaf { before += 1 }
+        count += 1
+    } }
+    let copies: u64 = if o.parts.at_view(part.to_u64()) is .Some(p) { placements(p.to_owned()).len() } else { 1 }
+    .Some((o.solid.parts[part.to_u64()].clone(), before / std.num.max(count / std.num.max(copies, 1), 1)))
+}
+
+/// The part in hand, if there is one.
+pub fn Showing.chunk(mut s: Showing) -> Option<Chunk> needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let part = s.part()
+    if part.is_empty() || !s.has_parts_out() { return .None }
+    let .Some(i) = s.touched() else { return .None }
+    let .Some(o) = s.opened(i)? else { return .None }
+    let .Some(k) = position_of(o.solid.parts, part) else { return .None }
+    let .Some(p) = o.parts.at_view(k) else { return .None }
+    let all = placements(p.to_owned())
+    let copy = if s.touch is .Some(t) { std.num.min(t.copy, all.len() - 1) } else { 0 }
+    let mine: Vec<u64> = [n for n in o.solid.first..o.solid.leaves.len() if o.solid.leaves[n].part == k.to_u32()]
+    if mine.len() == 0 { return .None }
+    let each = std.num.max(mine.len() / all.len(), 1)
+    let own: Vec<u64> = [n for n in mine[copy * each..std.num.min((copy + 1) * each, mine.len())]]
+    let alone = o.solid.some([n < o.solid.first || listed(own, n) for n in 0..o.solid.leaves.len()], 0)
+    for n in alone.first..alone.leaves.len() {
+        alone.leaves[n].op = .Add
+        alone.leaves[n].blend = 0.0
+    }
+    let room = Box3 {}
+    let back = all[copy].inverse()
+    if own.len() == 1 && o.solid.leaves[own[0]].bump == 0.0 { room = o.solid.own_room(o.solid.leaves[own[0]]) }
+    if room.min.x > room.max.x { for n in own { for c in 0u64..8 { room = room.add(back.transform_point3(o.solid.leaves[n].bounds.corner(c))) } } }
+    let bone = o.solid.bone_of_leaf(own[0])
+    let kind = text(p, .Null, "shape")
+    let carried = s.carried(i, bone)?
+    let off = math.Vec3.ZERO
+    for q in s.spread { if q.0 == part { off = q.1 } }
+    let long = room.size().length() * all[copy].x_axis.length()
+    .Some(Chunk {
+        name: part, kind: kind.clone(), fields: p.to_owned(), own: all[copy], here: o.here.mul(carried), copied: all[copy].mul(all[0].inverse()), off
+        spots: if kind == "extrude" || kind == "lathe" { point_list(child(p, "outline")) } else if kind == "tube" { point_list(child(p, "points")) } else { [] }
+        room, solid: move alone, places: places_for(math.Vec3.ONE.scale(long)) + 1
+    })
+}
+
+/// How much room a body takes around its own origin, as far as that is easy to say.
+priv fn Solid.own_room(g: Solid, l: Leaf) -> Box3 {
+    let half = match l.body {
+        .Box { half, .. } => half
+        .Ball { half } => half
+        .Drum { rx, ry, half, top, .. } => v3(rx * most(top, 1.0), ry * most(top, 1.0), half)
+        .Ring { major, minor } => v3(major + minor, major + minor, minor)
+        _ => return Box3 {}
+    }
+    Box3 { min: half.neg(), max: half }
+}
+
+// ---- Where it is in the picture.
+
+/// Where a ray first meets something solid, or none if it doesn't. `back` goes from the scene to the model.
+priv fn Solid.met(g: Solid, live: [u32], room: Box3, back: math.Transform, eye: math.Vec3, way: math.Vec3) -> Option<math.Vec3> {
+    let o = back.transform_point3(eye)
+    let d = back.transform_vector3(way).normalize_or_zero()
+    let from_: f32 = 0.0
+    let to: f32 = FAR
+    for a in [(o.x, d.x, room.min.x, room.max.x), (o.y, d.y, room.min.y, room.max.y), (o.z, d.z, room.min.z, room.max.z)] {
+        if a.1.abs() < 1.0e-9 {
+            if a.0 < a.2 || a.0 > a.3 { return .None }
+            continue
+        }
+        let (p, q) = ((a.2 - a.0) / a.1, (a.3 - a.0) / a.1)
+        from_ = most(from_, least(p, q))
+        to = least(to, most(p, q))
+    }
+    if from_ > to { return .None }
+    let close = room.size().length() * 1.0e-3
+    let t = from_
+    for _ in 0u64..96 {
+        let p = o.add(d.scale(t))
+        let away = g.value(p, live)
+        if away < close { return .Some(p) }
+        t += away
+        if t > to { return .None }
+    }
+    .None
+}
+
+priv fn Chunk.live(c: Chunk) -> Vec<u32> { [k.to_u32() for k in c.solid.first..c.solid.leaves.len()] }
+
+/// Where a pointer meets the part in hand, also where others hide it.
+priv fn Chunk.under(c: Chunk, p: Params, x: f32, y: f32) -> Option<math.Vec3> {
+    let .Some(back) = c.here.try_inverse() else { return .None }
+    if c.solid.met(c.live(), c.solid.bounds(), back, eye_at(p, x, y), way_to(p, x, y)) is .Some(q) { .Some(c.here.transform_point3(q)) } else { .None }
+}
+
+/// The spots of the picture that the part in hand takes, whether one sees it there or not.
+priv fn Chunk.stamped(c: Chunk, p: Params, g: Grid) -> Vec<bool> needs { std.tasks.Tasks } {
+    let .Some(back) = c.here.try_inverse() else { return [] }
+    let live = c.live()
+    let room = c.solid.bounds()
+    let w = g.w.to_u64()
+    let out: Vec<bool> = Vec.filled(w * g.h.to_u64(), false)
+    std.tasks.par_for_chunks_mut(mut out, w) { row, line =>
+        let y = g.y0 + (g.y1 - g.y0) * (row.to_f32() + 0.5) / g.h.to_f32()
+        for k in 0..line.len() {
+            let x = g.x0 + (g.x1 - g.x0) * (k.to_f32() + 0.5) / g.w.to_f32()
+            line[k] = c.solid.met(live, room, back, eye_at(p, x, y), way_to(p, x, y)) is .Some(_)
+        }
+    }
+    out
+}
+
+/// The part of the picture that a box takes that is turned.
+priv fn room_in(p: Params, t: math.Transform, b: Box3) -> Option<(f32, f32, f32, f32)> {
+    let out: (f32, f32, f32, f32) = (1.0e9, 1.0e9, -1.0e9, -1.0e9)
+    for i in 0u64..8 {
+        let .Some(q) = place_of(p, t.transform_point3(b.corner(i))) else { return .None }
+        out = (std.f32.min(out.0, q.0), std.f32.min(out.1, q.1), std.f32.max(out.2, q.0), std.f32.max(out.3, q.1))
+    }
+    .Some(out)
+}
+
+/// The axis of the model that most faces whoever looks, in the scene and in the model. A hand moves things across it.
+priv fn facing_axis(p: Params, t: math.Transform, at: math.Vec3) -> (math.Vec3, math.Vec3) {
+    let to = to_eye(p, at).normalize_or_zero()
+    let best: (math.Vec3, math.Vec3) = (math.Vec3.Y, math.Vec3.Y)
+    let most_: f32 = -1.0
+    for a in [math.Vec3.X, math.Vec3.Y, math.Vec3.Z] {
+        // The side one sees, not the axis itself, which a stretched model bends.
+        let u = if a == math.Vec3.X { t.y_axis.cross(t.z_axis) } else if a == math.Vec3.Y { t.z_axis.cross(t.x_axis) } else { t.x_axis.cross(t.y_axis) }
+        let n = u.normalize_or_zero()
+        let k = n.dot(to)
+        if k.abs() > most_ {
+            most_ = k.abs()
+            best = if k < 0.0 { (n.neg(), a.neg()) } else { (n, a) }
+        }
+    }
+    best
+}
+
+priv fn Chunk.world(c: Chunk) -> math.Transform { c.here.mul(c.own) }
+priv fn Chunk.number(c: Chunk, k: str, usual: f32) -> f32 { or(c.fields, k, usual) }
+priv fn Chunk.is_on(c: Chunk, k: str, usual: bool) -> bool { if c.fields.get_view(k) is .Some(v) { v.as_bool() ?? usual } else { usual } }
+priv fn Chunk.closed(c: Chunk) -> bool { c.kind == "extrude" || c.is_on("closed", false) }
+
+/// The end of a pushed-out shape that one sees: 1 for the top.
+priv fn Chunk.near_end(c: Chunk, p: Params) -> f32 {
+    let t = c.world()
+    if t.x_axis.cross(t.y_axis).dot(to_eye(p, t.translation)) * (if t.x_axis.cross(t.y_axis).dot(t.z_axis) < 0.0 { -1.0 } else { 1.0 }) >= 0.0 { 1.0 } else { 0.0 }
+}
+/// Which way from its axis a spun shape shows its outline: to the side of whoever looks.
+priv fn Chunk.side_way(c: Chunk, p: Params) -> math.Vec3 {
+    let .Some(back) = c.world().try_inverse() else { return math.Vec3.X }
+    let q = back.transform_vector3(to_eye(p, c.world().translation))
+    let v = v3(-q.y, q.x, 0.0).normalize_or_zero()
+    if v == math.Vec3.ZERO { return math.Vec3.X }
+    // The right one, as one sees it.
+    if c.world().transform_vector3(v).dot(p.cam_right) < 0.0 { v.neg() } else { v }
+}
+
+/// Where a point of the outline or the line is, in the part.
+priv fn Chunk.lifted(c: Chunk, q: math.Vec3, p: Params) -> math.Vec3 {
+    if c.kind == "tube" { return q }
+    if c.kind == "lathe" { return c.side_way(p).scale(q.x).add(v3(0.0, 0.0, q.y)) }
+    let end = c.near_end(p)
+    let k = 1.0 + (c.number("top", 1.0) - 1.0) * end
+    let (sin, cos) = std.f32.sin_cos(radians(c.number("twist", 0.0)) * end)
+    v3((q.x * cos - q.y * sin) * k, (q.x * sin + q.y * cos) * k, c.number("height", 1.0) * (end - 0.5))
+}
+/// Where a place in the part is in the outline.
+priv fn Chunk.flattened(c: Chunk, q: math.Vec3, p: Params) -> math.Vec3 {
+    if c.kind == "tube" { return q }
+    if c.kind == "lathe" { return v3(q.dot(c.side_way(p)), q.z, 0.0) }
+    let end = c.near_end(p)
+    let k = most(1.0 + (c.number("top", 1.0) - 1.0) * end, 0.001)
+    let (sin, cos) = std.f32.sin_cos(radians(c.number("twist", 0.0)) * end)
+    v3((q.x * cos + q.y * sin) / k, (q.y * cos - q.x * sin) / k, 0.0)
+}
+/// The plane that points of the outline move on, in the scene.
+priv fn Chunk.sheet(c: Chunk, p: Params) -> math.Vec3 {
+    let t = c.world()
+    if c.kind == "lathe" { return t.transform_vector3(c.side_way(p)).cross(t.z_axis).normalize_or_zero() }
+    if c.kind == "extrude" { return t.x_axis.cross(t.y_axis).normalize_or_zero() }
+    facing_axis(p, c.here, t.translation).0
+}
+/// The whole line through its points, and how many steps there are from one to the next.
+priv fn Chunk.way_round(c: Chunk) -> (Vec<math.Vec3>, u64) {
+    let smooth = c.is_on("curve", c.kind == "tube") && c.spots.len() > 2
+    if !smooth { return (c.spots.clone(), 1) }
+    let line = curved(c.spots, c.closed())
+    if c.kind == "lathe" { for i in 0..line.len() { line[i].x = most(line[i].x, 0.0) } }
+    (line, BENDS)
+}
+
+/// Where a dot is that stands so far off a side that a hand finds it. None if that side looks straight at the eye.
+priv fn Showing.on_stem(s: Showing, p: Params, at: math.Vec3, way: math.Vec3, a: (f32, f32)) -> Option<(f32, f32)> {
+    let far = to_eye(p, at).length()
+    let long = far * 0.01
+    while long < (if p.flat != 0 { 1.0e5 } else { far * 0.35 }) {
+        if place_of(p, at.add(way.scale(long))) is .Some(b) && s.points_off(b, a.0, a.1) >= STEM { return .Some(b) }
+        long *= 1.15
+    }
+    .None
+}
+const STEM: f32 = 26.0
+
+/// The dots of the part in hand, and the lines between them.
+pub fn Showing.chunk_dots(s: Showing, c: Chunk, p: Params) -> (Vec<Dot>, Vec<f32>) {
+    let out: Vec<Dot> = []
+    let lines: Vec<f32> = []
+    let t = c.world()
+    let mid = c.room.center()
+    let picked: Option<Nub> = if s.touch is .Some(q) { q.knot } else { .None }
+    let half = c.room.size().scale(0.5)
+    if place_of(p, t.transform_point3(mid)) is .Some(m) {
+        for axis in 0u64..3 {
+            // A point of an outline does more than a side, and a line has none.
+            if c.kind == "tube" || c.kind == "lathe" || c.kind == "extrude" && axis < 2 || position_of(PART_SHAPES, c.kind) is .None { continue }
+            for far in [false, true] {
+                let way = (if axis == 0 { v3(half.x, 0.0, 0.0) } else if axis == 1 { v3(0.0, half.y, 0.0) } else { v3(0.0, 0.0, half.z) }).scale(if far { 1.0 } else { -1.0 })
+                let at = t.transform_point3(mid.add(way))
+                let .Some(a) = place_of(p, at) else { continue }
+                // Those one sees through the part are smaller.
+                let seen = t.transform_vector3(way).dot(to_eye(p, at)) >= 0.0
+                if s.points_off(a, m.0, m.1) < NEAR_MIDDLE {
+                    // The front of something thin: its dot stands on a stem, out of the way of its middle.
+                    if !seen { continue }
+                    let .Some(b) = s.on_stem(p, at, t.transform_vector3(way).normalize_or_zero(), a) else { continue }
+                    for x in [a.0, a.1, b.0, b.1] { lines.push(x) }
+                    a = b
+                }
+                out.push(Dot { x: a.0, y: a.1, look: if seen { DOT_POINT } else { DOT_FAR }, means: .Side { axis, far } })
+            }
+        }
+    }
+    if c.spots.len() == 0 { return (out, lines) }
+    let (line, _) = c.way_round()
+    let n = line.len()
+    for i in 0..(if c.closed() { n } else { n - 1 }) {
+        if place_of(p, t.transform_point3(c.lifted(line[i], p))) is .Some(a) && place_of(p, t.transform_point3(c.lifted(line[(i + 1) % n], p))) is .Some(b) { for x in [a.0, a.1, b.0, b.1] { lines.push(x) } }
+    }
+    for i in 0..c.spots.len() {
+        let on = picked == .Some(.Point { trace: 0, i })
+        let at = t.transform_point3(c.lifted(c.spots[i], p))
+        let .Some(a) = place_of(p, at) else { continue }
+        if on && c.kind == "tube" {
+            let r = c.thick_at(i) * t.x_axis.length()
+            let up = p.cam_up.normalize_or_zero()
+            if place_of(p, at.add(up.scale(r))) is .Some(b) {
+                out.push(Dot { x: b.0, y: b.1, look: DOT_HANDLE, means: .Thick { i } })
+                for x in [a.0, a.1, b.0, b.1] { lines.push(x) }
+            }
+        }
+        out.push(Dot { x: a.0, y: a.1, look: if on { DOT_PICKED } else { DOT_POINT }, means: .Spot { i } })
+    }
+    (out, lines)
+}
+
+/// How thick a tube is at one of its points.
+priv fn Chunk.thick_at(c: Chunk, i: u64) -> f32 {
+    let v = child(c.fields, "radius")
+    if v.is_array() { item(v, i) } else { c.number("radius", 0.1) }
+}
+
+/// How much of a spot is in: all or nothing. Next to the edge it goes on as at the edge.
+priv fn spot_at(on: [bool], w: u64, h: u64, x: i64, y: i64) -> f32 { if on[(std.num.clamp(y, 0, h.to_i64() - 1) * w.to_i64() + std.num.clamp(x, 0, w.to_i64() - 1)).to_u64()] { 1.0 } else { 0.0 } }
+/// The same spots, each made of `many` by `many`.
+priv fn finer(on: [bool], g: Grid, many: u64) -> Vec<bool> needs { std.tasks.Tasks } {
+    let (w, h) = (g.w.to_u64(), g.h.to_u64())
+    let out: Vec<bool> = Vec.filled(w * h * many * many, false)
+    std.tasks.par_for_chunks_mut(mut out, w * many) { row, line =>
+        let y = (row.to_f32() + 0.5) / many.to_f32() - 0.5
+        let top = std.f32.floor(y)
+        for k in 0..line.len() {
+            let x = (k.to_f32() + 0.5) / many.to_f32() - 0.5
+            let left = std.f32.floor(x)
+            let (i, j, u, v) = (left.to_i64(), top.to_i64(), x - left, y - top)
+            line[k] = (spot_at(on, w, h, i, j) * (1.0 - u) + spot_at(on, w, h, i + 1, j) * u) * (1.0 - v) + (spot_at(on, w, h, i, j + 1) * (1.0 - u) + spot_at(on, w, h, i + 1, j + 1) * u) * v > 0.5
+        }
+    }
+    out
+}
+
+/// Shows the part in hand: its line, its dots and its knobs.
+pub fn Showing.mark_chunk(mut s: Showing, p: Params, well: bool) needs { Window, std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    s.knobs = []
+    let .Some(c) = s.chunk()? else {
+        Window.outline([], 0, 0, 0.0, 0.0, 0.0, 0.0)
+        Window.knobs([])
+        s.show_dots([], [])
+        return
+    }
+    let r = room_in(p, c.here, c.solid.bounds()) ?? (0.0, 0.0, 1.0, 1.0)
+    if s.grid_of(r, if well { 720.0 } else { 260.0 }) is .Some(g) {
+        let on = c.stamped(p, g)
+        // Spots that are too large would lie on both sides of the line, and miss it.
+        let many = std.f32.ceil(1.0 / (g.per * s.density)).to_u64()
+        if many > 1 { s.draw_outline(finer(on, g, many), Grid { w: g.w * many.to_u32(), h: g.h * many.to_u32(), per: g.per * many.to_f32(), ..g }, well) } else { s.draw_outline(on, g, well) }
+        // The knobs go around what one sees, which is less than its box.
+        let q: (u64, u64, u64, u64) = (std.u64.MAX, std.u64.MAX, 0, 0)
+        let w = g.w.to_u64()
+        for k in 0..on.len() { if on[k] { q = (std.num.min(q.0, k % w), std.num.min(q.1, k / w), std.num.max(q.2, k % w + 1), std.num.max(q.3, k / w + 1)) } }
+        if q.0 != std.u64.MAX {
+            let (dx, dy) = ((g.x1 - g.x0) / g.w.to_f32(), (g.y1 - g.y0) / g.h.to_f32())
+            s.knobs = box_knobs((g.x0 + q.0.to_f32() * dx, g.y0 + q.1.to_f32() * dy, g.x0 + q.2.to_f32() * dx, g.y0 + q.3.to_f32() * dy), s.width.to_f32() / s.height.to_f32(), s.density / s.height.to_f32())
+        }
+    } else { Window.outline([], 0, 0, 0.0, 0.0, 0.0, 0.0) }
+    Window.knobs(s.knobs)
+    let (dots, lines) = s.chunk_dots(c, p)
+    s.show_dots(dots, lines)
+}
+
+// ---- Hands.
+
+/// Takes a part in hand, and which copy of it.
+pub fn Showing.pick_chunk(mut s: Showing, part: str, copy: u64) {
+    s.pick_part(part, .None)
+    if s.touch.take() is .Some(t) {
+        let t = move t
+        t.copy = copy
+        s.touch = .Some(move t)
+    }
+}
+
+/// The only part there is is in hand at once.
+pub fn Showing.first_part(mut s: Showing) { if s.touch is .Some(t) && parts_in(s.plain, t.name) is .Some(m) && m.parts.len() == 1 { s.pick_chunk(part_names(m.parts)[0], 0) } }
+
+/// The point of an outline that a tap on its line adds, and where in the list.
+priv fn Showing.point_between(s: Showing, c: Chunk, p: Params, x: f32, y: f32) -> Option<(u64, math.Vec3)> {
+    if c.spots.len() == 0 { return .None }
+    let (line, steps) = c.way_round()
+    let t = c.world()
+    let n = line.len()
+    let near = NEAR_LINE
+    let out: Option<(u64, math.Vec3)> = .None
+    for i in 0..(if c.closed() { n } else { n - 1 }) {
+        let (a, b) = (line[i], line[(i + 1) % n])
+        let Option.Some(q) = place_of(p, t.transform_point3(c.lifted(a, p))) else { continue }
+        let Option.Some(r) = place_of(p, t.transform_point3(c.lifted(b, p))) else { continue }
+        let (dx, dy) = ((r.0 - q.0) * s.width.to_f32(), (r.1 - q.1) * s.height.to_f32())
+        let long = dx * dx + dy * dy
+        let k = if long > 0.0 { std.f32.clamp(((x - q.0) * s.width.to_f32() * dx + (y - q.1) * s.height.to_f32() * dy) / long, 0.0, 1.0) } else { 0.0 }
+        let off = s.points_off((q.0 + (r.0 - q.0) * k, q.1 + (r.1 - q.1) * k), x, y)
+        if off < near {
+            near = off
+            out = .Some((i / steps, a.lerp(b, k)))
+        }
+    }
+    out
+}
+
+priv fn Chunk.spots_text(c: Chunk, spots: [math.Vec3]) -> (str, str) {
+    let all: Vec<str> = [if c.kind == "tube" { spoken_vec(q, c.places) } else { listed_text([tidy(q.x.to_f64(), c.places), tidy(q.y.to_f64(), c.places)]) } for q in spots]
+    (if c.kind == "tube" { "points" } else { "outline" }, "[${std.text.join(all, ", ")}]")
+}
+
+priv fn Showing.given(s: Showing, c: Chunk, sets: [(str, str)]) -> Vec<Change> { s.kept_there(s.hand_object(), part_given(s.written, s.plain, s.job.script.root, s.hand_object(), c.name, sets, s.time, s.every())) }
+
+/// Where a pointer meets a thing, or right beside it if that is small there.
+priv fn Showing.hit_beside(s: Showing, i: u64, x: f32, y: f32, now: u64) -> Option<First> needs { Gpu } fails { GpuError } {
+    if s.hit(x, y, now)? is .Some(f) && f.object.to_u64() == i { return .Some(f) }
+    let (rx, ry) = (BESIDE * s.density / s.width.to_f32(), BESIDE * s.density / s.height.to_f32())
+    let all = look(s.params(s.view(now), s.width, s.height).part_of(x - rx, y - ry, x + rx, y + ry, 15, 15))?
+    let far: f32 = 50.0
+    let out: Option<First> = .None
+    for k in 0..all.len() {
+        let (dx, dy) = ((k % 15).to_f32() - 7.0, (k / 15).to_f32() - 7.0)
+        if all[k].object.to_u64() != i || dx * dx + dy * dy >= far { continue }
+        far = dx * dx + dy * dy
+        out = .Some(all[k])
+    }
+    out
+}
+
+/// What a tap does while a model is open. Gives whether it was about that.
+pub fn Showing.tap_parts(mut s: Showing, e: Deed, i: u64, a: Args, now: u64) -> bool needs { Gpu, Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    if s.dot_under(e.x, e.y) is .Some(d) {
+        if d.means is .Spot { i: k } {
+            s.pick_part(s.part(), .Some(.Point { trace: 0, i: k }))
+        }
+        s.show_card(now)
+        return true
+    }
+    let p = s.params(s.view(now), s.width, s.height)
+    if s.chunk()? is .Some(c) && s.point_between(c, p, e.x, e.y) is .Some((k, at)) {
+        let spots = c.spots.clone()
+        spots.insert(k + 1, at) catch { std.NotFound { .. } => return true }
+        let sets: Vec<(str, str)> = [c.spots_text(spots)]
+        let v = child(c.fields, "radius")
+        if v.is_array() {
+            let r: Vec<f64> = [item(v, n).to_f64() for n in 0..v.len()]
+            let between = precise((r[k] + r[(k + 1) % r.len()]) * 0.5)
+            r.insert(k + 1, between) catch { std.NotFound { .. } => return true }
+            sets.push(("radius", "[${std.text.join([number(x) for x in r], ", ")}]"))
+        }
+        if s.make("Add Point to ${said(c.name)}", s.hand_object(), s.given(c, sets), a, now) { s.pick_part(c.name, .Some(.Point { trace: 0, i: k + 1 })) }
+        return true
+    }
+    let hit = s.hit_beside(i, e.x, e.y, now)?
+    let .Some(f) = hit else { return false }
+    let .Some(o) = s.opened(i)? else { return false }
+    let .Some((part, copy)) = s.part_at(i, o, f.p)? else { return false }
+    s.pick_chunk(part, copy)
+    s.show_card(now)
+    true
+}
+
+/// Finds out what a drag inside of a model is about. Gives whether it was about a part.
+pub fn Showing.grasp_chunk(mut s: Showing, mut q: Pull, i: u64, e: Deed, now: u64) -> bool needs { Gpu, Window, std.sys.Fs, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    let doing: Shaping = .Shift
+    let found = false
+    let whole = one_piece(s.plain, s.world.things[i].name)
+    if s.dot_under(e.x, e.y) is .Some(d) {
+        doing = .Dot { means: d.means }
+        found = true
+        if d.means is .Spot { i: k } { s.pick_part(s.part(), .Some(.Point { trace: 0, i: k })) }
+    } else if !whole && !s.part().is_empty() && s.knobs.len() > 0 {
+        for k in 0u64..2 { if std.f32.hypot((s.knobs[k * 2] - e.x) * s.width.to_f32(), (s.knobs[k * 2 + 1] - e.y) * s.height.to_f32()) < REACH * s.density {
+            doing = if k == 0 { .Turn } else { .Size }
+            found = true
+        } }
+    }
+    // The only part of a model is the thing itself, and that moves as ever.
+    if whole && !found { return false }
+    let at: Option<math.Vec3> = .None
+    if !found {
+        if s.chunk()? is .Some(c) { at = c.under(q.p, e.x, e.y) }
+        if at is .None {
+            let hit = s.hit_beside(i, e.x, e.y, now)?
+            let .Some(f) = hit else { return false }
+            let .Some(o) = s.opened(i)? else { return false }
+            let .Some((part, copy)) = s.part_at(i, o, f.p)? else { return false }
+            s.pick_chunk(part, copy)
+            at = .Some(f.p)
+        } else if s.touch is .Some(t) && t.knot is .Some(_) { s.pick_chunk(t.part.clone(), t.copy) }
+    }
+    let .Some(c) = s.chunk()? else { return false }
+    let t = c.world()
+    let mid = t.transform_point3(c.room.center())
+    let start = at ?? mid
+    if doing is .Dot { means } {
+        match means {
+            .Side { axis, far } => {
+                let half = c.room.size().scale(if far { 0.5 } else { -0.5 })
+                start = t.transform_point3(c.room.center().add(if axis == 0 { v3(half.x, 0.0, 0.0) } else if axis == 1 { v3(0.0, half.y, 0.0) } else { v3(0.0, 0.0, half.z) }))
+            }
+            .Spot { i: k } => { start = t.transform_point3(c.lifted(c.spots[k], q.p)) }
+            .Thick { i: k } => { start = t.transform_point3(c.spots[k]) }
+            _ => return false
+        }
+    }
+    let (facing, axis) = facing_axis(q.p, c.here, start)
+    if doing is .Dot { means } && means is .Spot { .. } && c.kind != "tube" { facing = c.sheet(q.p) }
+    q.how = .Part
+    q.name = s.world.things[i].name.clone()
+    let m = place_of(q.p, mid) ?? (e.x, e.y)
+    let last = std.f64.atan2(((m.1 - e.y) * s.height.to_f32()).to_f64(), ((e.x - m.0) * s.width.to_f32()).to_f64())
+    q.chunk = .Some(ChunkPull { chunk: move c, doing, start, facing, axis, last })
+    true
+}
+
+/// Where along a line in the scene a pointer is nearest to it. `way` has a length of 1.
+priv fn far_along(p: Params, x: f32, y: f32, at: math.Vec3, way: math.Vec3) -> Option<f32> {
+    let eye = eye_at(p, x, y)
+    let d = way_to(p, x, y).normalize_or_zero()
+    let k = d.dot(way)
+    let flat = 1.0 - k * k
+    if flat < 1.0e-3 { return .None }
+    let w = at.sub(eye)
+    .Some((k * d.dot(w) - way.dot(w)) / flat)
+}
+
+/// The fields of a part with one of its sides pulled out by so much, while the other side stays. With `both` that one
+/// goes as far the other way. What is pushed past its own other side turns from something into a hole, and back.
+pub fn Chunk.side_pulled(c: Chunk, axis: u64, far: bool, by: f32, both: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let sign: f32 = if far { 1.0 } else { -1.0 }
+    let grow = by * sign * (if both { 2.0 } else { 1.0 })
+    let size = vec(c.fields, .Null, "size") ?? (if c.kind == "torus" { v3(1.0, 1.0, 0.25) } else { math.Vec3.ONE })
+    if c.kind == "extrude" { size.z = c.number("height", 1.0) }
+    let was = if axis == 0 { size.x } else if axis == 1 { size.y } else { size.z }
+    let to = most(was + grow, was * 0.02)
+    // How far its middle goes along that axis.
+    let shift = if both { 0.0 } else { sign * (to - was) * 0.5 }
+    let op = text(c.fields, .Null, "op")
+    if axis == 2 && !both && was + grow < -was * 0.05 && (c.kind == "box" || c.kind == "cylinder" || c.kind == "extrude") && (op.is_empty() || op == "add" || op == "cut") {
+        // Where it starts is a little inside of what it stands on, and a hole has to start a little outside.
+        let flat = c.room.size()
+        let sink = most(flat.x, flat.y) * SINK
+        let deep = -(was + grow)
+        let start = -sign * was * 0.5
+        let edge = start + sign * 2.0 * sink * (if op == "cut" { -1.0 } else { 1.0 })
+        let end = start - sign * deep
+        to = (edge - end).abs()
+        shift = (edge + end) * 0.5
+        out.push(("op", if op == "cut" { "" } else { "\"cut\"" }))
+    }
+    if c.kind == "torus" {
+        if axis < 2 {
+            size = v3(to, to, least(size.z, to * 0.5))
+        } else { size.z = least(to, size.x * 0.5) }
+        if axis == 2 && !both { shift = sign * (size.z - was) * 0.5 }
+    } else if axis == 0 { size.x = to } else if axis == 1 { size.y = to } else { size.z = to }
+    if c.kind == "extrude" { out.push(("height", number(tidy(to.to_f64(), c.places)))) } else { out.push(("size", spoken_vec(size, c.places))) }
+    if shift != 0.0 {
+        let own = c.first().transform_vector3(if axis == 0 { v3(shift, 0.0, 0.0) } else if axis == 1 { v3(0.0, shift, 0.0) } else { v3(0.0, 0.0, shift) })
+        out.push(("position", c.moved_text(own)))
+    }
+    out
+}
+/// How deep something stands in what it stands on, for how wide it is.
+pub const SINK: f32 = 0.01
+
+/// From the part to the model, for the first of its copies and as the parts are spread out.
+priv fn Chunk.first(c: Chunk) -> math.Transform { c.copied.inverse().mul(c.own) }
+/// Where it really is, for a text that says that it goes this far from there.
+priv fn Chunk.moved_text(c: Chunk, by: math.Vec3) -> str {
+    let at = (vec(c.fields, .Null, "position") ?? math.Vec3.ZERO).sub(c.off)
+    let small = 0.5 * std.f64.pow(10.0, -c.places.to_f64())
+    listed_text([put_by(at.x, by.x, small, c.places), put_by(at.y, by.y, small, c.places), put_by(at.z, by.z, small, c.places)])
+}
+priv fn put_by(was: f32, d: f32, small: f64, places: u32) -> f64 { if d.to_f64().abs() < small { precise(was.to_f64()) } else { tidy((was + d).to_f64(), places) } }
+/// The same for where its origin shows.
+priv fn Chunk.put_text(c: Chunk, at: math.Vec3) -> str { c.moved_text(at.sub(vec(c.fields, .Null, "position") ?? math.Vec3.ZERO)) }
+
+/// Only the largest of the three.
+priv fn one_way(v: math.Vec3) -> math.Vec3 {
+    let (x, y, z) = (v.x.abs(), v.y.abs(), v.z.abs())
+    if x >= y && x >= z { v3(v.x, 0.0, 0.0) } else if y >= z { v3(0.0, v.y, 0.0) } else { v3(0.0, 0.0, v.z) }
+}
+
+/// Goes on with it.
+pub fn Showing.pull_chunk(mut s: Showing, mut q: Pull, e: Deed, now: u64) {
+    let .Some(h) = q.chunk.take() else { return }
+    let h = move h
+    let (what, sets) = s.chunk_pulled(q, mut h, e)
+    if sets.len() > 0 {
+        let make = s.given(h.chunk, sets)
+        if h.doing is .Dot { means } && means is .Side { axis, far } && e.held & 1 == 0 && h.by != 0.0 && !changes_op(sets) {
+            for x in s.cuts_along(h.chunk, axis, far, h.by) { for y in part_given(s.written, s.plain, s.job.script.root, q.name, x.0, x.1, s.time, s.every()) {
+                // What makes the model its own is there already.
+                if !has_change(make, y.path) { make.push(Change { path: y.path.clone(), text: y.text.clone(), at: y.at }) }
+            } }
+        }
+        s.try_out("$what ${said(h.chunk.name)}", q.name, move make, now)
+    }
+    q.chunk = .Some(move h)
+}
+
+priv fn Showing.chunk_pulled(s: Showing, q: Pull, mut h: ChunkPull, e: Deed) -> (str, Vec<(str, str)>) {
+    let shift = e.held & 1 == 1
+    let c = h.chunk
+    let t = c.world()
+    let none: Vec<(str, str)> = []
+    let .Some(back) = c.here.try_inverse() else { return ("", none) }
+    let there = c.copied.inverse()
+    match h.doing {
+        .Shift => {
+            if meets(q.p, q.x, q.y, h.start, h.facing) is .Some(m) && meets(q.p, e.x, e.y, h.start, h.facing) is .Some(n) {
+                let by = back.transform_vector3(n.sub(m))
+                if shift { by = one_way(by) }
+                return ("Move", [("position", c.moved_text(there.transform_vector3(by)))])
+            }
+        }
+        .Turn => {
+            let mid = c.own.transform_point3(c.room.center())
+            let m = place_of(q.p, c.here.transform_point3(mid)) ?? return ("", none)
+            let to = std.f64.atan2(((m.1 - e.y) * s.height.to_f32()).to_f64(), ((e.x - m.0) * s.width.to_f32()).to_f64())
+            let d = to - h.last
+            h.angle += d - 2.0 * std.f64.PI * std.f64.round(d / (2.0 * std.f64.PI))
+            h.last = to
+            let angle = if shift { std.f64.round(h.angle * 12.0 / std.f64.PI) * std.f64.PI / 12.0 } else { h.angle }
+            let spin = math.Transform.from_translation(mid).mul(math.Transform.from_axis_angle(h.axis, angle.to_f32())).mul(math.Transform.from_translation(mid.neg()))
+            let x = there.mul(spin).mul(c.copied)
+            let was = vec(c.fields, .Null, "rotation") ?? math.Vec3.ZERO
+            let turned = quat_of(math.Mat3.from_cols(x.x_axis, x.y_axis, x.z_axis)).mul(turn_of(was)).normalize_or_identity()
+            return ("Turn", [("rotation", spoken_vec(degrees_of(turned, was), 1)), ("position", c.put_text(x.transform_point3(vec(c.fields, .Null, "position") ?? math.Vec3.ZERO)))])
+        }
+        .Size => {
+            let f = place_of(q.p, t.transform_point3(c.room.center())) ?? (q.x, q.y + 0.2)
+            let high = std.f32.max(f.1 - q.y, 0.08)
+            let k = std.f32.clamp((high + q.y - e.y) / high, 0.02, 50.0)
+            let at = vec(c.fields, .Null, "position") ?? math.Vec3.ZERO
+            let mid = c.first().transform_point3(c.room.center())
+            return ("Resize", [("scale", number(precise((c.number("scale", 1.0) * k).to_f64()))), ("position", c.put_text(mid.add(at.sub(mid).scale(k))))])
+        }
+        .Dot { means } => {
+            if means is .Side { axis, far } {
+                let way = t.transform_vector3(if axis == 0 { math.Vec3.X } else if axis == 1 { math.Vec3.Y } else { math.Vec3.Z })
+                let long = way.length()
+                if long < 1.0e-9 { return ("", none) }
+                let u = way.scale(1.0 / long)
+                if far_along(q.p, q.x, q.y, h.start, u) is .Some(a) && far_along(q.p, e.x, e.y, h.start, u) is .Some(b) {
+                    // No further than the part goes.
+                    let sign: f32 = if far { 1.0 } else { -1.0 }
+                    let was = c.room.size().dot(if axis == 0 { math.Vec3.X } else if axis == 1 { math.Vec3.Y } else { math.Vec3.Z })
+                    h.by = sign * most((b - a) / long * sign, -was * 0.98)
+                    return ("Shape", c.side_pulled(axis, far, (b - a) / long, shift))
+                }
+            }
+            if means is .Spot { i } {
+                let .Some(own) = t.try_inverse() else { return ("", none) }
+                if meets(q.p, q.x, q.y, h.start, h.facing) is .Some(m) && meets(q.p, e.x, e.y, h.start, h.facing) is .Some(n) {
+                    let by = c.flattened(own.transform_point3(n), q.p).sub(c.flattened(own.transform_point3(m), q.p))
+                    if shift { by = one_way(by) }
+                    let spots = c.spots.clone()
+                    let was = spots[i]
+                    spots[i] = was.add(by)
+                    // What meets on the axis of a spun shape stays there, unless someone really pulls it off.
+                    if c.kind == "lathe" && (spots[i].x < 0.0 || was.x == 0.0 && spots[i].x < c.room.size().x * 0.06) { spots[i].x = 0.0 }
+                    return ("Shape", [c.spots_text(spots)])
+                }
+            }
+            if means is .Thick { i } && meets(q.p, e.x, e.y, h.start, q.p.cam_fwd.normalize_or_zero()) is .Some(m) {
+                let r = precise(most(m.sub(h.start).length() / t.x_axis.length(), c.thick_at(i) * 0.02).to_f64())
+                let all: Vec<f64> = [if k == i { r } else { precise(c.thick_at(k).to_f64()) } for k in 0..c.spots.len()]
+                return ("Shape", [("radius", "[${std.text.join([number(x) for x in all], ", ")}]")])
+            }
+        }
+    }
+    ("", none)
+}
+
+/// Takes out the point in hand, or else the part. Gives whether there was one.
+pub fn Showing.delete_chunk(mut s: Showing, a: Args, now: u64) -> bool needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let .Some(c) = s.chunk()? else { return false }
+    let name = s.hand_object()
+    if s.touch is .Some(t) && t.knot is .Some(.Point { i, .. }) && i < c.spots.len() {
+        let fewest: u64 = if c.kind == "extrude" || c.closed() { 3 } else { 2 }
+        if c.spots.len() > fewest {
+            let left: Vec<math.Vec3> = [c.spots[k] for k in 0..c.spots.len() if k != i]
+            let sets: Vec<(str, str)> = [c.spots_text(left)]
+            let v = child(c.fields, "radius")
+            if v.is_array() { sets.push(("radius", "[${std.text.join([number(precise(item(v, k).to_f64())) for k in 0..v.len() if k != i], ", ")}]")) }
+            s.pick_part(c.name, .None)
+            let _ = s.make("Delete Point of ${said(c.name)}", name, s.given(c, sets), a, now)
+            return true
+        }
+    }
+    let .Some(make) = part_removed(s.written, s.plain, name, c.name, s.every()) else { return false }
+    s.pick_part("", .None)
+    if !s.make("Delete ${said(c.name)}", name, s.kept_there(name, make), a, now) { s.pick_part(c.name, .None) }
+    true
+}
+
+/// Another one of the part in hand, a little beside it.
+pub fn Showing.copy_chunk(mut s: Showing, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let .Some(c) = s.chunk()? else { return }
+    let name = s.hand_object()
+    // To the right, as one sees it, along one of the model's own ways.
+    let right = one_way(c.here.inverse().transform_vector3(s.params(s.view(now), 8, 8).cam_right)).normalize_or_zero()
+    let box = c.solid.bounds().size()
+    let by = c.copied.inverse().transform_vector3(right.scale(right.abs().dot(box) * 1.1))
+    let (new, make) = part_copied(s.written, s.plain, name, c.name, c.moved_text(by), s.every()) catch { Issue { .. } => return }
+    if s.make("Duplicate ${said(c.name)}", name, s.kept_there(name, make), a, now) { s.pick_chunk(new, 0) }
+}
+
+// ---- Spreading the parts out.
+
+/// The text of the scene with the parts of the open model spread out, if someone wants them that way.
+pub fn Showing.spread_text(mut s: Showing, move doc: std.json.Value) -> std.json.Value {
+    s.spread = []
+    let much = if s.touch is .Some(t) { t.apart } else { 0.0 }
+    if much <= 0.0 || !s.has_parts_out() { return doc }
+    let name = s.hand_object()
+    if makeup(s.plain, name) != .Parts || makeup(doc, name) != .Parts { return doc }
+    // From the scene as it is saved, so that nothing runs away from the hand that moves it.
+    let .Some(m) = parts_in(s.plain, name) else { return doc }
+    let .Some(now) = parts_in(doc, name) else { return doc }
+    let moving = keys_of(child(s.plain, "animate"))
+    let patches: Vec<Patch> = []
+    for q in spread_out(child(s.plain, "meshes"), m.mesh, much) {
+        if q.1 == math.Vec3.ZERO || position_of(moving, "meshes.${m.mesh}.parts.${q.0}.position") is .Some(_) { continue }
+        let .Some(p) = part_named(now.parts, q.0) else { continue }
+        patches.push(Patch { path: ["meshes", now.mesh.clone(), "parts", q.0.clone(), "position"], text: spoken_vec((vec(p, .Null, "position") ?? math.Vec3.ZERO).add(q.1), 6) })
+        s.spread.push((q.0.clone(), q.1))
+    }
+    if patches.len() == 0 { return doc }
+    if s.unsettled(name) is .Some(by) && text(object_of(doc, name), .Null, "anchor") == "bottom" { for c in moved_by(s.plain, name, by, 5) { if c.path[0] == "objects" && c.text is .Some(t) {
+        patches.push(Patch { path: [k.clone() for k in c.path], text: t.clone() })
+        patches.push(Patch { path: ["objects", name.clone(), "anchor"], text: "\"origin\"" })
+    } } }
+    if position_of(s.loose, now.mesh) is .None { s.loose.push(now.mesh.clone()) }
+    patched(doc, patches) catch { Issue { .. } => doc }
+}
+
+/// Spreads the parts of the open model by so much, from 0 to 1.
+priv fn Showing.set_apart(mut s: Showing, much: f32, now: u64) {
+    if s.touch.take() is .Some(t) {
+        let t = move t
+        t.apart = much
+        s.touch = .Some(move t)
+    }
+    s.redraft([], now)
+}
+
+/// Once nobody is in there any more, everything goes back to its place.
+pub fn Showing.gather(mut s: Showing, now: u64) { if s.spread.len() > 0 && s.trial is .None && !s.has_parts_out() { s.redraft([], now) } }
+
+// ---- The card.
+
+/// A slider for a length that is mostly small: its middle is a quarter of `most_`.
+priv fn small_slide(id: u32, less: str, more: str, value: f32, most_: f32) -> str { slide(id, less, more, std.f32.sqrt(std.f32.clamp(value / most(most_, 1.0e-9), 0.0, 1.0)), if value <= 0.0 { "None" } else { length_said(value) }) }
+
+/// The largest blend and round that the sliders give.
+priv fn Chunk.most_melt(c: Chunk) -> f32 { c.room.size().length() * 0.5 }
+priv fn Chunk.most_round(c: Chunk) -> f32 {
+    let b = c.room.size()
+    least(b.x, least(b.y, b.z)) * 0.5
+}
+
+/// The material that a part has, itself or from the thing.
+priv fn Showing.chunk_material(s: Showing, c: Chunk) -> str {
+    let own = text(c.fields, .Null, "material")
+    if own.is_empty() { text(object_of(s.plain, s.hand_object()), .Null, "material") } else { own }
+}
+
+/// What the card says about the part in hand, or about the model as long as there is none.
+pub fn Showing.parts_card(mut s: Showing, i: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let name = s.world.things[i].name.clone()
+    let nice = said(name)
+    let doc = s.plain.clone()
+    let .Some(m) = parts_in(doc, name) else { return "" }
+    let whole = makeup(doc, name) == .Plain
+    let names = part_names(m.parts)
+    let apart = if s.touch is .Some(t) { t.apart } else { 0.0 }
+    let rows: Vec<str> = []
+    let picked = s.chunk()?
+    if names.len() > 1 {
+        let all: Vec<str> = [said(n) for n in names]
+        if picked is .None { all.insert(0, "None") catch { std.NotFound { .. } => {} } }
+        rows.push(pick_row(ROW_PART, "Part", all, if picked is .Some(c) { position_of(names, c.name) ?? 0 } else { 0 }))
+    }
+    let spread = slide(ROW_APART, "Together", "Apart", apart, "")
+    let shared: u64 = if whole { 0 } else { sharers(doc, m.mesh) }
+    let who = pick_row(ROW_EVERY, "Changes", ["Only $nice", if shared == 2 { "Both Like It" } else { "All $shared Like It" }], if s.every() { 1 } else { 0 })
+    let .Some(c) = picked else {
+        if names.len() > 1 { rows.push(spread) }
+        if shared > 1 { rows.push(who) }
+        return card_text(if whole { nice.clone() } else { "Parts" }, if whole { "" } else { nice.clone() }, "Click a part to change it", rows, "none", false)
+    }
+    let op = text(c.fields, .Null, "op")
+    if op.is_empty() { op = "add" }
+    if !whole {
+        let words: Vec<str> = [d.1.clone() for d in DOES]
+        let which: u64 = 0
+        for k in 0..DOES.len() { if DOES[k].0 == op { which = k } }
+        rows.push(pick_row(ROW_DOES, "Does", words, which))
+        let mine = text(c.fields, .Null, "material")
+        let wears: Vec<str> = ["Like the Rest"]
+        for n in keys_of(child(doc, "materials")) { wears.push(said(n)) }
+        rows.push(pick_row(ROW_WEARS, "Material", wears, if position_of(keys_of(child(doc, "materials")), mine) is .Some(k) { k + 1 } else { 0 }))
+    }
+    if (op == "add" || op == "paint" || !text(c.fields, .Null, "material").is_empty()) && material_paint(doc, s.chunk_material(c)) is .Some(w) { rows.push(color_row(ROW_PART_COLOR, "Colour", hex_of(w.color))) }
+    if !whole && op != "paint" && names.len() > 1 { rows.push(small_slide(ROW_MELT, "Sharp", "Melted", c.number("blend", 0.0), c.most_melt())) }
+    if has_field(c.kind, "round") { rows.push(small_slide(ROW_ROUND, "Edges", "Round", c.number("round", 0.0), c.most_round())) }
+    if has_field(c.kind, "top") {
+        let top = c.number("top", if c.kind == "cone" { 0.0 } else { 1.0 })
+        rows.push(slide(ROW_TOP, "Pointed", "Wide Top", top * 0.5, "${number(std.f64.round((top * 100.0).to_f64()))}%"))
+    }
+    if c.kind == "tube" { rows.push(slide(ROW_THICK, "Thin", "Thick", std.f32.log2(most(c.thick_at(0), 1.0e-9) / c.usual_thick()) / 8.0 + 0.5, length_said(c.thick_at(0) * 2.0))) }
+    if has_field(c.kind, "curve") { rows.push(pick_row(ROW_CURVE, "Line", ["Straight", "Curved"], if c.is_on("curve", c.kind == "tube") { 1 } else { 0 })) }
+    let buttons: Vec<(u32, str)> = []
+    if c.as_points() is .Some(_) { buttons.push((ROW_POINTS, "Points")) }
+    if names.len() > 1 { buttons.push((ROW_TAKE_OUT, "Take Out")) }
+    if buttons.len() > 0 { rows.push(button_row("part", buttons)) }
+    if names.len() > 1 { rows.push(spread) }
+    if shared > 1 { rows.push(who) }
+    let moves = marks_of(doc, part_group(m.mesh, c.name)).len() > 0
+    card_text(if whole { nice } else { said(c.name) }, if whole { "" } else { nice }, if moves { "Changes are for ${number(tidy(s.time, 2))} s" } else { "" }, rows, "shape", moves)
+}
+
+/// A radius in the middle of the slider suits the length of the line.
+priv fn Chunk.usual_thick(c: Chunk) -> f32 { most(round_length(ink_length_of(c.spots) * 0.05), 1.0e-6) }
+priv fn ink_length_of(p: [math.Vec3]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 1..std.num.max(p.len(), 1) { sum += p[i].sub(p[i - 1]).length() }
+    sum
+}
+priv fn has_field(shape: str, field: str) -> bool {
+    for f in ONLY { if f.0 == field { return position_of(split_words(f.1), shape) is .Some(_) } }
+    false
+}
+priv fn split_words(s: str) -> Vec<str> { [w.clone() for w in std.text.split(s, " ")] }
+
+/// The same shape with an outline that hands can change, or none for what has one already or can't have it.
+priv fn Chunk.as_points(c: Chunk) -> Option<Vec<(str, str)>> {
+    let size = vec(c.fields, .Null, "size") ?? math.Vec3.ONE
+    let (x, z) = (size.x * 0.5, size.z * 0.5)
+    let top = c.number("top", if c.kind == "cone" { 0.0 } else { 1.0 })
+    let n = c.places
+    let out: Vec<(str, str)> = []
+    if c.kind == "box" {
+        let y = size.y * 0.5
+        out = [("shape", "\"extrude\""), ("size", ""), ("height", number(tidy(size.z.to_f64(), n))), ("outline", "[${two_text(-x, -y, n)}, ${two_text(x, -y, n)}, ${two_text(x, y, n)}, ${two_text(-x, y, n)}]")]
+    } else if (c.kind == "cylinder" || c.kind == "cone") && size.x == size.y {
+        let high = if top <= 0.0 { "" } else { ", ${two_text(x * top, z, n)}, ${two_text(0.0, z, n)}" }
+        out = [("shape", "\"lathe\""), ("size", ""), ("round", ""), ("top", ""), ("outline", "[${two_text(0.0, -z, n)}, ${two_text(x, -z, n)}${if top <= 0.0 { ", ${two_text(0.0, z, n)}" } else { high }}]")]
+    } else if c.kind == "sphere" && size.x == size.y {
+        let all: Vec<str> = []
+        for k in 0u64..9 {
+            let (sin, cos) = std.f32.sin_cos((k.to_f32() / 8.0 - 0.5) * std.f32.PI)
+            all.push(two_text(if k == 0 || k == 8 { 0.0 } else { x * cos }, z * sin, n))
+        }
+        out = [("shape", "\"lathe\""), ("size", ""), ("curve", "true"), ("outline", "[${std.text.join(all, ", ")}]")]
+    } else { return .None }
+    .Some([(f.0.clone(), f.1.clone()) for f in out if !f.1.is_empty() || c.fields.get_view(f.0) is .Some(_)])
+}
+priv fn two_text(a: f32, b: f32, places: u32) -> str { listed_text([tidy(a.to_f64(), places), tidy(b.to_f64(), places)]) }
+
+/// Changes how the material of a part looks. One that others have too becomes one of its own.
+priv fn Showing.chunk_painted(s: Showing, c: Chunk, fields: [(str, str)]) -> Vec<Change> fails { Issue } {
+    let m = s.chunk_material(c)
+    let name = s.hand_object()
+    if m.is_empty() { return [] }
+    // The only part of a plain shape wears what the thing wears.
+    if makeup(s.plain, name) == .Plain { return painted(s.written, s.plain, name, fields)? }
+    let own = text(c.fields, .Null, "material") == m
+    if own && others_with(s.plain, m, "") == 1 { return [change(["materials", m.clone(), f.0.clone()], f.1) for f in fields] }
+    let touches: Vec<Change> = [change([f.0.clone()], f.1) for f in fields]
+    let (new, look) = copy_of_material(s.written, s.plain, c.name, m, touches)?
+    let out: Vec<Change> = [change(["materials", new.clone()], look)]
+    for x in s.given(c, [("material", quote(new))]) { out.push(Change { path: x.path.clone(), text: x.text.clone(), at: x.at }) }
+    out
+}
+
+/// Does what someone set on the card of a part.
+pub fn Showing.set_chunk(mut s: Showing, e: Deed, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let name = s.hand_object()
+    if e.held == ROW_APART {
+        if s.touched() is .Some(i) { s.note_stand(i)? }
+        s.set_apart(e.x, now)
+        return
+    }
+    if e.held == ROW_EVERY {
+        if s.touch.take() is .Some(t) {
+            let t = move t
+            t.every = e.x > 0.5
+            s.touch = .Some(move t)
+        }
+        return
+    }
+    let .Some(m) = parts_in(s.plain, name) else { return }
+    let picked = s.chunk()?
+    if e.held == ROW_PART {
+        let names = part_names(m.parts)
+        let k = e.x.to_u64()
+        // As long as there is none, that comes first.
+        if picked is .None { if k > 0 && k <= names.len() { s.pick_chunk(names[k - 1], 0) } } else if k < names.len() { s.pick_chunk(names[k], 0) }
+        s.show_card(now)
+        return
+    }
+    let .Some(c) = picked else { return }
+    let nice = said(c.name)
+    if e.held == ROW_TAKE_OUT {
+        s.take_out(c, a, now)
+        return
+    }
+    if e.held == ROW_DOES || e.held == ROW_WEARS || e.held == ROW_CURVE || e.held == ROW_POINTS {
+        let k = e.x.to_u64()
+        let sets: Vec<(str, str)> = []
+        let what = "Change $nice"
+        if e.held == ROW_DOES {
+            if k >= DOES.len() { return }
+            what = "$nice ${DOES[k].1}"
+            sets.push(("op", if k == 0 { "" } else { quote(DOES[k].0) }))
+            let some = keys_of(child(s.plain, "materials"))
+            if DOES[k].0 == "paint" && text(c.fields, .Null, "material").is_empty() && some.len() > 0 {
+                // Paint like the rest wouldn't show.
+                let mine = s.chunk_material(c)
+                let other = some[0].clone()
+                for n in some { if n != mine { other = n.clone() } }
+                sets.push(("material", quote(other)))
+            }
+        } else if e.held == ROW_WEARS {
+            let some = keys_of(child(s.plain, "materials"))
+            if k > some.len() { return }
+            what = "Paint $nice"
+            sets.push(("material", if k == 0 { "" } else { quote(some[k - 1]) }))
+        } else if e.held == ROW_CURVE {
+            what = if k == 1 { "Curve $nice" } else { "Straighten $nice" }
+            sets.push(("curve", if k == 1 { "true" } else { "false" }))
+        } else if c.as_points() is .Some(p) {
+            what = "Points of $nice"
+            sets = move p
+        }
+        if s.make(what, name, s.given(c, sets), a, now) { s.show_card(now) }
+        return
+    }
+    let sets: Vec<(str, str)> = []
+    let what = "Change $nice"
+    if e.held == ROW_MELT {
+        what = "Melt $nice"
+        let v = e.x * e.x * c.most_melt()
+        sets.push(("blend", number(precise(v.to_f64()))))
+    } else if e.held == ROW_ROUND {
+        what = "Round $nice"
+        // The last digit may not make it more than there is room for.
+        sets.push(("round", number(precise((e.x * e.x * c.most_round() * 0.999).to_f64()))))
+    } else if e.held == ROW_TOP {
+        what = "Shape $nice"
+        let v = std.f64.round(e.x.to_f64() * 40.0) / 20.0
+        sets.push(("top", number(if c.kind == "extrude" || c.kind == "box" { std.f64.max(v, 0.05) } else { v })))
+    } else if e.held == ROW_THICK {
+        what = "Thickness of $nice"
+        let v = c.usual_thick() * std.f32.exp2((e.x - 0.5) * 8.0)
+        let was = child(c.fields, "radius")
+        if was.is_array() {
+            let k = v / most(c.thick_at(0), 1.0e-9)
+            sets.push(("radius", "[${std.text.join([number(precise((item(was, i) * k).to_f64())) for i in 0..was.len()], ", ")}]"))
+        } else { sets.push(("radius", number(precise(v.to_f64())))) }
+    } else if e.held == ROW_PART_COLOR {
+        let .Some(w) = material_paint(s.plain, s.chunk_material(c)) else { return }
+        let make = s.chunk_painted(c, [(w.color_field.clone(), quote(hex_of(v3(e.x, e.y, e.dx))))]) catch { Issue { .. } => return }
+        s.try_out("Colour $nice", name, move make, now)
+        if e.dy > 0.5 { s.settle_trial(a, now, true) }
+        return
+    } else { return }
+    s.try_out(what, name, s.given(c, sets), now)
+    if e.dy > 0.5 { s.settle_trial(a, now, true) }
+}
+
+// ---- Out of a model, and into one.
+
+/// Makes the part in hand a thing of its own.
+priv fn Showing.take_out(mut s: Showing, c: Chunk, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let name = s.hand_object()
+    let repeated = false
+    for k in ["repeat", "around", "mirror"] { if c.fields.get_view(k) is .Some(_) { repeated = true } }
+    // Nor can one that goes somewhere have its place taken from it.
+    if marks_of(s.plain, part_group(text(object_of(s.plain, name), .Null, "shape"), c.name)).len() > 0 { repeated = true }
+    // One that is there only once turns around its own middle from now on.
+    let there = c.here.mul(if repeated { math.Transform.IDENTITY } else { math.Transform.from_translation(c.off.neg()).mul(c.own) })
+    let alone = !repeated && set_in(there) is .Some(_)
+    if !alone { there = c.here }
+    let size = v3(there.x_axis.length(), there.y_axis.length(), there.z_axis.length())
+    let turn = quat_of(math.Mat3.from_cols(there.x_axis.scale(1.0 / size.x), there.y_axis.scale(1.0 / size.y), there.z_axis.scale(1.0 / size.z)))
+    let even = set_in(there)
+    let places = places_for(c.solid.bounds().size()) + 1
+    let w = Standing { at: there.translation, turn, size: if even is .Some(k) { math.Vec3.splat(k.size) } else { size }, places }
+    if (w.size.x - 1.0).abs() < 1.0e-4 && (w.size.y - 1.0).abs() < 1.0e-4 && (w.size.z - 1.0).abs() < 1.0e-4 { w.size = math.Vec3.ONE }
+    let .Some((new, make)) = part_taken_out(s.written, s.plain, name, c.name, w, alone, s.every()) else {
+        Window.note(std.bytes.of_str("${said(name)} has nothing else in it"))
+        return
+    }
+    if s.make("Take Out ${said(c.name)}", name, s.kept_there(name, make), a, now) { s.take(new) }
+}
+
+/// Makes the touched thing a part of another one.
+pub fn Showing.join_to(mut s: Showing, i: u64, into: str, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let name = s.world.things[i].name.clone()
+    let .Some(k) = object_index(s.plain, into) else { return }
+    if k >= s.world.things.len() { return }
+    let .Some(from_) = s.opened(i)? else { return }
+    let .Some(to) = s.opened(k)? else { return }
+    let .Some(back) = to.here.try_inverse() else { return }
+    let long = to.solid.bounds().size()
+    let made = try { joined_to(s.written, s.plain, name, into, back.mul(from_.here), places_for(long) + 1, s.every())? } catch { Issue { message, .. } => {
+        Window.note(std.bytes.of_str(message))
+        return
+    } }
+    if !s.make("Join ${said(name)} to ${said(into)}", into, s.kept_there(into, made.1), a, now) { return }
+    s.take(into)
+    s.step_inside(true, false)
+    s.pick_chunk(made.0, 0)
+    s.show_card(now)
+}
+
+// ---- A hole stays a hole.
+
+/// The parts after this one that cut into it through one of its sides, and how they go along when that is pulled out by
+/// `by`. A mug that grows taller stays open at the top.
+priv fn Showing.cuts_along(s: Showing, c: Chunk, axis: u64, far: bool, by: f32) -> Vec<(str, Vec<(str, str)>)> {
+    let out: Vec<(str, Vec<(str, str)>)> = []
+    let op = text(c.fields, .Null, "op")
+    if !op.is_empty() && op != "add" { return out }
+    let .Some(m) = parts_in(s.plain, s.hand_object()) else { return out }
+    let none: Vec<Issue> = []
+    let g = read_solid(child(s.plain, "meshes"), m.mesh, [], mut none)
+    let after = false
+    let way = if axis == 0 { math.Vec3.X } else if axis == 1 { math.Vec3.Y } else { math.Vec3.Z }
+    let half = c.room.size().scale(0.5).dot(way)
+    let mid = c.room.center().dot(way)
+    let sign: f32 = if far { 1.0 } else { -1.0 }
+    let own = math.Transform.from_translation(c.off.neg()).mul(c.first())
+    let .Some(back) = own.try_inverse() else { return out }
+    for i in 0..m.parts.len() {
+        let .Some(p) = m.parts.at_view(i) else { continue }
+        let name = text(p, .Null, "name")
+        if name == c.name {
+            after = true
+            continue
+        }
+        let kind = text(p, .Null, "shape")
+        if !after || text(p, .Null, "op") != "cut" { continue }
+        let leaves: Vec<u64> = [n for n in g.first..g.leaves.len() if g.leaves[n].part == i.to_u32()]
+        if leaves.len() == 0 { continue }
+        // Its own box in the part that is pulled: whether it sticks out of that side, and starts inside.
+        let there = back.mul(g.leaves[leaves[0]].back.inverse())
+        let b = Box3 {}
+        let room = g.own_room(g.leaves[leaves[0]])
+        if room.min.x > room.max.x { for n in leaves { for k in 0u64..8 { b = b.add(back.transform_point3(g.leaves[n].bounds.corner(k))) } } } else { for k in 0u64..8 { b = b.add(there.transform_point3(room.corner(k))) } }
+        let (lo, hi) = (b.min.dot(way) - mid, b.max.dot(way) - mid)
+        if far && (hi < half * 0.999 || lo > half) || !far && (lo > -half * 0.999 || hi < -half) { continue }
+        let side = v3(1.0, 1.0, 1.0).sub(way)
+        let c0 = b.center().sub(c.room.center()).mul(side)
+        if c0.length() > c.room.size().mul(side).length() * 0.5 { continue }
+        let t = there
+        let it = Chunk { name: name.clone(), kind: kind.clone(), fields: p.to_owned(), own: placements(p.to_owned())[0], here: math.Transform.IDENTITY, copied: math.Transform.IDENTITY, off: math.Vec3.ZERO, room, solid: Solid {}, places: c.places }
+        // Along one of its own ways it gets longer, and else it goes along.
+        let done = false
+        if room.min.x <= room.max.x && kind != "torus" && kind != "sphere" || kind == "extrude" {
+            for k in 0u64..3 {
+                let v = t.transform_vector3(if k == 0 { math.Vec3.X } else if k == 1 { math.Vec3.Y } else { math.Vec3.Z })
+                let d = v.dot(way)
+                if done || d.abs() < v.length() * 0.999 || kind == "extrude" && k < 2 { continue }
+                out.push((name.clone(), it.side_pulled(k, d * sign > 0.0, by / d, false)))
+                done = true
+            }
+        }
+        if !done { out.push((name.clone(), [("position", it.moved_text(own.transform_vector3(way.scale(by))))])) }
+    }
+    out
+}
+
+// ---- Adding to a model.
+
+/// Puts another part in the open model: where one drops it, or on the side that one sees. Gives whether it could.
+pub fn Showing.put_part(mut s: Showing, which: u64, x: f32, y: f32, exactly: bool, a: Args, now: u64) -> bool needs { Gpu, Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { GpuError } {
+    let .Some(i) = s.touched() else { return false }
+    let name = s.world.things[i].name.clone()
+    let opened: Option<Opened> = s.opened(i) catch {
+        BadMesh { .. } => return false
+        std.sys.IoError { .. } => return false
+    }
+    let .Some(o) = opened else { return false }
+    let p = s.params(s.view(now), s.width, s.height)
+    let box = o.solid.bounds()
+    let at = o.here.transform_point3(box.center())
+    let (px, py) = if exactly { (x, y) } else { place_of(p, at) ?? (0.5, 0.5) }
+    if s.hit_beside(i, px, py, now)? is .Some(f) { at = f.p } else if exactly {
+        // Beside it, as far away as the model is.
+        let (facing, _) = facing_axis(p, o.here, at)
+        if meets(p, x, y, at, facing) is .Some(m) { at = m }
+    }
+    let .Some(back) = o.here.try_inverse() else { return false }
+    let long = most(box.size().x, most(box.size().y, box.size().z))
+    let k = round_length(long * 0.3).to_f64()
+    let places = places_for(math.Vec3.ONE.scale(long)) + 1
+    let shape = (["box", "sphere", "cylinder", "cone", "torus"])[which]
+    let size = if shape == "torus" { [k, k, precise(k * 0.25)] } else { [k, k, k] }
+    let (new, make) = part_added(s.written, s.plain, name, (["box", "ball", "cylinder", "cone", "ring"])[which], "\"shape\": ${quote(shape)}, \"size\": ${listed_text(size)}, \"position\": ${spoken_vec(back.transform_point3(at), places)}", "", s.every())
+    if new.is_empty() || !s.make("Add ${said(new)} to ${said(name)}", name, s.kept_there(name, make), a, now) { return true }
+    s.pick_chunk(new, 0)
+    s.show_card(now)
+    true
+}
+
+/// A sheet of paper on the side of a thing that is under a pointer.
+pub fn Showing.side_under(mut s: Showing, p: Params, i: u64, x: f32, y: f32, now: u64) -> Option<math.Transform> needs { Gpu, std.sys.Fs, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    if i >= s.scene.objects.len() { return .None }
+    let hit = s.hit(x, y, now)?
+    let .Some(f) = hit else { return .None }
+    if f.object.to_u64() != i { return .None }
+    let past = s.scene.past.len()
+    let turn = s.stage.spot(s.scene, past, i)?.turn
+    let n = f.n.normalize_or_zero()
+    // Upright is whichever way of the thing itself looks most like it from here.
+    let up = math.Vec3.ZERO
+    let best: f32 = -2.0
+    for v in [math.Vec3.X, math.Vec3.Y, math.Vec3.Z, math.Vec3.NEG_X, math.Vec3.NEG_Y, math.Vec3.NEG_Z] {
+        let u = turn.mul_vec3(v)
+        let flat = u.sub(n.scale(u.dot(n)))
+        if flat.length() < 0.5 { continue }
+        let k = flat.normalize_or_zero().dot(p.cam_up.normalize_or_zero())
+        if k > best {
+            best = k
+            up = flat.normalize_or_zero()
+        }
+    }
+    .Some(math.Transform.from_cols(n.neg().cross(up), n.neg(), up, f.p))
+}
+
+/// Makes a part of a line on a side of a model: something flat that stands out a little where it goes around, and a
+/// thin bead where it doesn't.
+pub fn Showing.carve(mut s: Showing, p: Params, line: [Pt], neat: Option<Neat>, closed: bool, point: f64, a: Args, now: u64) needs { Gpu, Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    let name = s.pencil.model.clone()
+    let .Some(i) = object_index(s.plain, name) else { return }
+    let .Some(o) = s.opened(i)? else { return }
+    let paper = s.pencil.paper
+    let there = math.Transform.from_cols(paper.x_axis, paper.z_axis, paper.y_axis.neg(), paper.translation)
+    let .Some(back) = o.here.try_inverse() else { return }
+    let .Some(w) = set_in(back.mul(there)) else {
+        Window.ink([], 0.0, 0.0, 0.0, 0.0, 0)
+        Window.note(std.bytes.of_str("${said(name)} is stretched, so nothing can be drawn on it"))
+        return
+    }
+    let trace = if neat is .Some(n) { n.line() } else { smoothed(line, closed, point) }
+    let (lo, hi) = box_of([trace.spots(point * 0.2)])
+    let mid = lo.toward(hi, 0.5)
+    let k = w.size.to_f64()
+    let size = hi.less(lo).by(k)
+    let long = std.f64.max(size.x, size.y)
+    let places = places_for(math.Vec3.ONE.scale(long.to_f32())) + 1
+    let sink = long * SINK.to_f64()
+    let high = long * 0.12
+    let fields = ""
+    let word = "shape"
+    // Where its middle is off the paper.
+    let off = (high - sink) * 0.5
+    let corners = false
+    for q in 0..trace.points() { if !trace.is_round(q) { corners = true } }
+    if !trace.closed {
+        word = "line"
+        off = 0.0
+        let few = if neat is .Some(_) { [trace.point(q) for q in 0..trace.points()] } else { thinned(trace.spots(point * 0.5), point * 1.5) }
+        let spots: Vec<str> = [listed_text([tidy((q.x - mid.x) * k, places), tidy((q.y - mid.y) * k, places), 0.0]) for q in few]
+        fields = "\"shape\": \"tube\", \"points\": [${std.text.join(spots, ", ")}], \"radius\": ${number(precise(s.pencil_wide(p) * 0.5 * k))}${if neat is .Some(_) { ", \"curve\": false" } else { "" }}"
+    } else if neat is .Some(.Box { .. }) {
+        word = "box"
+        fields = "\"shape\": \"box\", \"size\": ${listed_text([tidy(size.x, places), tidy(size.y, places), tidy(high + sink, places)])}"
+    } else if neat is .Some(.Oval { .. }) {
+        word = "disc"
+        fields = "\"shape\": \"cylinder\", \"size\": ${listed_text([tidy(size.x, places), tidy(size.y, places), tidy(high + sink, places)])}"
+    } else {
+        let around = trace.spots(point * 0.5)
+        if around.len() > 1 && around[0].less(around[around.len() - 1]).long() < point * 0.5 { around.truncate(around.len() - 1) }
+        let few: Vec<Pt> = if neat is .Some(_) { [trace.point(q) for q in 0..trace.points()] } else if corners { thinned(around, point * 1.2) } else {
+            let even = evened(around, std.f64.max(ink_length(around) / 14.0, point * 12.0))
+            // The last is the first again.
+            if even.len() > 4 { even.truncate(even.len() - 1) }
+            move even
+        }
+        let spots: Vec<str> = [listed_text([tidy((q.x - mid.x) * k, places), tidy((q.y - mid.y) * k, places)]) for q in few]
+        fields = "\"shape\": \"extrude\", \"outline\": [${std.text.join(spots, ", ")}], \"height\": ${number(tidy(high + sink, places))}${if corners { "" } else { ", \"curve\": true" }}"
+    }
+    let t = math.Transform.from_scale_rotation_translation(math.Vec3.ONE, w.turn, w.at)
+    let at = t.transform_point3(v3((mid.x * k).to_f32(), (mid.y * k).to_f32(), off.to_f32()))
+    let turn = degrees_of(w.turn, math.Vec3.ZERO)
+    let (new, make) = part_added(s.written, s.plain, name, word, "$fields, \"position\": ${spoken_vec(at, places)}${if turn.length() > 0.005 { ", \"rotation\": ${spoken_vec(turn, 2)}" } else { "" }}", "", false)
+    if new.is_empty() || !s.make("Draw ${said(new)} on ${said(name)}", name, s.kept_there(name, make), a, now) {
+        Window.ink([], 0.0, 0.0, 0.0, 0.0, 0)
+        return
+    }
+    // Now a hand pulls it out, or pushes it in.
+    s.pencil.model = ""
+    s.lay_down()
+    s.take(name)
+    s.step_inside(true, false)
+    s.pick_chunk(new, 0)
+    s.show_card(now)
+}

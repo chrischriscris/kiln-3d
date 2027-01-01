@@ -1,0 +1,111 @@
+/// Lines as a hand draws them, and what becomes of those.
+namespace kiln
+
+/// Points along a line, trembling by up to `shake`, always in the same way for a seed.
+priv fn by_hand(t: Trace, steps: u64, shake: f64, seed: u64) -> Vec<Pt> {
+    let p = evened(t.spots(0.0005), ink_length(t.spots(0.0005)) / steps.to_f64())
+    // Hands sway slowly rather than jump.
+    let a = (seed % 7).to_f64()
+    let b = (seed % 11).to_f64()
+    let out: Vec<Pt> = []
+    for i in 0..p.len() {
+        let k = i.to_f64()
+        out.push(p[i].plus(pt(std.f64.sin(k * 0.31 + a) + 0.4 * std.f64.sin(k * 0.9 + b), std.f64.sin(k * 0.27 + b) + 0.4 * std.f64.sin(k * 1.1 + a)).by(shake)))
+    }
+    out
+}
+
+priv fn farthest(t: Trace, p: [Pt]) -> f64 {
+    let line = t.spots(0.0002)
+    if t.closed { line.push(line[0]) }
+    let far: f64 = 0.0
+    for q in p {
+        let near: f64 = 1.0e9
+        for i in 1..line.len() { near = std.f64.min(near, q.off(line[i - 1], line[i])) }
+        far = std.f64.max(far, near)
+    }
+    far
+}
+
+test "strokes: a wavy line is a few smooth curves" (seed: u64) {
+    let wave = Trace { start: pt(0.0, 0.0) }
+    wave.curve_to(pt(0.3, 0.6), pt(0.5, 0.6), pt(0.8, 0.0))
+    wave.curve_to(pt(1.1, -0.6), pt(1.4, -0.4), pt(1.6, 0.1))
+    let p = by_hand(wave, 160, 0.002, seed)
+    let t = smoothed(p, false, 0.004)
+    assert t.curves.len() <= 6 && !t.closed
+    assert farthest(t, p) < 0.02
+    for i in 1..t.curves.len() {
+        // No corner where two of them meet.
+        let (a, b) = (t.curves[i - 1].to.less(t.curves[i - 1].b).unit(), t.curves[i].a.less(t.curves[i - 1].to).unit())
+        assert a.along(b) > 0.999
+    }
+}
+
+test "strokes: corners stay corners, and sides are straight" (seed: u64) {
+    let star = Trace { start: pt(0.0, 1.0), closed: true }
+    for i in 1u64..11 {
+        let r = if i % 2 == 0 { 1.0 } else { 0.42 }
+        let (s, c) = std.f64.sin_cos(i.to_f64() * std.f64.PI / 5.0)
+        star.line_to(pt(s * r, c * r))
+    }
+    let t = smoothed(by_hand(star, 260, 0.003, seed), true, 0.006)
+    assert t.closed && t.curves.len() >= 9 && t.curves.len() <= 13
+    assert farthest(t, star.spots(0.01)) < 0.06
+}
+
+test "strokes: around and round, with no seam" (seed: u64) {
+    let p = by_hand(ellipse_at(pt(0.2, 0.1), 1.0, 0.8), 180, 0.004, seed)
+    // The hand went a little past where it began.
+    for i in 0u64..8 { p.push(p[i].plus(pt(0.01, 0.01))) }
+    assert goes_around(p, 0.05)
+    let t = smoothed(p, true, 0.006)
+    let n = t.curves.len()
+    assert n <= 9 && t.curves[n - 1].to == t.start
+    assert t.start.less(t.curves[n - 1].b).unit().along(t.curves[0].a.less(t.start).unit()) > 0.999
+    assert !goes_around(by_hand(through_points([pt(0.0, 0.0), pt(1.0, 0.0)], false, false), 50, 0.001, seed), 0.05)
+}
+
+priv fn told_by(t: Trace, seed: u64) -> Option<Neat> { meant(by_hand(t, 160, 0.012, seed), t.closed, 0.006) }
+
+test "strokes: simple shapes are recognised, and others aren't" (seed: u64) {
+    assert told_by(ellipse_at(pt(0.0, 0.0), 1.0, 0.95), seed) is .Some(.Oval { size, .. }) && size.x == size.y
+    assert told_by(ellipse_at(pt(0.0, 0.0), 1.0, 0.5), seed) is .Some(.Oval { size, .. }) && size.x > size.y * 1.7
+    assert told_by(rounded(pt(-1.0, -0.5), pt(1.0, 0.5), 0.08, 0.08), seed) is .Some(.Box { size, .. }) && size.x > size.y * 1.7
+    assert told_by(rounded(pt(-0.7, -0.7), pt(0.7, 0.7), 0.1, 0.1), seed) is .Some(.Box { size, .. }) && size.x == size.y
+    assert told_by(through_points([pt(-1.0, -0.8), pt(1.0, -0.7), pt(0.1, 1.0)], true, false), seed) is .Some(.Corners { points, closed }) && points.len() == 3 && closed
+    assert told_by(through_points([pt(0.0, 0.0), pt(1.5, 0.05)], false, false), seed) is .Some(.Line { a, b }) && a.y == b.y
+    assert told_by(through_points([pt(0.0, 0.0), pt(1.0, 0.8), pt(2.0, 0.0)], false, false), seed) is .Some(.Corners { points, .. }) && points.len() == 3
+    // A crescent is no oval.
+    let moon = Trace { start: pt(0.0, 1.0), closed: true }
+    moon.curve_to(pt(1.4, 0.9), pt(1.4, -0.9), pt(0.0, -1.0))
+    moon.curve_to(pt(0.7, -0.6), pt(0.7, 0.6), pt(0.0, 1.0))
+    assert !(told_by(moon, seed) is .Some(.Oval { .. }) || told_by(moon, seed) is .Some(.Box { .. }))
+}
+
+test "knots: points come and go without a jump in the line" {
+    // Something like a leaf: three points, all of it bent.
+    let t = Trace { start: pt(0.0, 0.0), curves: [
+        Curved { a: pt(0.3, 0.4), b: pt(0.7, 0.4), to: pt(1.0, 0.0) },
+        Curved { a: pt(0.9, -0.3), b: pt(0.6, -0.5), to: pt(0.4, -0.5) },
+        Curved { a: pt(0.2, -0.5), b: pt(-0.1, -0.2), to: pt(0.0, 0.0) },
+    ], closed: true }
+    assert t.points() == 3
+    let (trace, k, at, off) = nearest_on([t.clone()], pt(0.5, 0.35)) ?? (9, 9, 0.0, 9.0)
+    assert trace == 0 && k == 0 && (at - 0.5).abs() < 0.05 && off < 0.06
+    let more = split_at([t.clone()], trace, k, at)
+    assert more[0].points() == 4 && farthest(t, more[0].spots(0.001)) < 0.002 && more[0].is_round(1)
+    // A point and what bends the line there go together, and the ends of a closed line are one.
+    let far = dragged([t.clone()], .Point { trace: 0, i: 0 }, pt(-0.2, 0.1), false)
+    assert far[0].start == far[0].curves[2].to && far[0].start.less(pt(-0.2, 0.1)).long() < 1.0e-9 && far[0].curves[0].a.less(pt(0.1, 0.5)).long() < 1.0e-9
+    let sharp = turned_over([more[0].clone()], 0, 1)
+    assert !sharp[0].is_round(1) && turned_over(sharp, 0, 1)[0].is_round(1)
+    let less: Vec<Trace> = without_point([more[0].clone()], 0, 1) ?? []
+    assert less.len() == 1 && less[0].points() == 3
+    // Next to a shape with more points, straight edges are written as curves. A hand finds edges.
+    let square = read_path("M0 0H1V1H0Z") catch { BadPath { .. } => [] }
+    let blend = matched_paths([square, more])[0].clone()
+    assert !blend[0].curves[0].straight
+    let edges = dragged(with_edges(blend), .Point { trace: 0, i: 0 }, pt(-0.5, -0.5), false)
+    assert edges[0].points() == 4 && edges[0].handles(0).0 is .None && edges[0].handles(0).1 is .None && edges[0].handles(1).0 is .None
+}

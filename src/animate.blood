@@ -1,0 +1,436 @@
+/// Keyframes: what a value is at any moment.
+namespace kiln
+
+@derive(Copy)
+pub enum Ease {
+    Smooth, Linear, In, Out, InOut, Hold
+    /// How far it is by when, both from 0 to 1: a line that leaves the start toward the first of these points and
+    /// reaches the end from the second. The same as `cubic-bezier` in CSS.
+    Curve { x1: f64, y1: f64, x2: f64, y2: f64 }
+}
+
+pub struct Key {
+    time: f64
+    /// Empty when the value is text, which can't be blended.
+    numbers: Vec<f64>
+    text: str
+    /// How the value gets here from the key before.
+    ease: Ease
+    made: Making = .Plain
+}
+
+/// How to write a value again with other numbers: as a number or a flat list, by putting them where they are in the
+/// text, colours included, or as the outline of a shape.
+@derive(Copy, Eq)
+pub enum Making { Plain, Within, Outline }
+
+pub struct Track {
+    path: Vec<str>
+    list: bool
+    keys: Vec<Key>
+    /// Whether its end runs on into its start, so that it can repeat without a stop.
+    round: bool = false
+}
+
+const EASES: [(str, Ease); 6] = [("smooth", .Smooth), ("linear", .Linear), ("in", .In), ("out", .Out), ("in-out", .InOut), ("hold", .Hold)]
+
+/// How far along such a curve is after `t` of its time, both from 0 to 1.
+pub fn eased_by(x1: f64, y1: f64, x2: f64, y2: f64, t: f64) -> f64 {
+    // The curve goes by a number of its own. Its time only ever grows with that, so halving finds it.
+    let low: f64 = 0.0
+    let high: f64 = 1.0
+    let u = t
+    for _ in 0u64..40 {
+        let v = 1.0 - u
+        if 3.0 * v * v * u * x1 + 3.0 * v * u * u * x2 + u * u * u < t { low = u } else { high = u }
+        u = (low + high) * 0.5
+    }
+    let v = 1.0 - u
+    3.0 * v * v * u * y1 + 3.0 * v * u * u * y2 + u * u * u
+}
+
+pub fn Ease.smooth(e: Ease) -> bool { if e is .Smooth { true } else { false } }
+priv fn Ease.holds(e: Ease) -> bool { if e is .Hold { true } else { false } }
+
+/// Change per second between two keys.
+priv fn slope(a: Key, b: Key, c: u64) -> f64 { (b.numbers[c] - a.numbers[c]) / (b.time - a.time) }
+
+/// Speed at key `i`. Zero at the ends and wherever the value turns around, so it never overshoots.
+pub fn Track.speed(k: Track, i: u64, c: u64) -> f64 {
+    let n = k.keys.len()
+    if (i == 0 || i + 1 == n) && !k.round { return 0.0 }
+    // The keys that start the stretch before and the stretch after.
+    let p = if i == 0 { n - 2 } else { i - 1 }
+    let q: u64 = if i + 1 == n { 0 } else { i }
+    if !k.keys[p + 1].ease.smooth() || !k.keys[q + 1].ease.smooth() { return 0.0 }
+    let a = slope(k.keys[p], k.keys[p + 1], c)
+    let b = slope(k.keys[q], k.keys[q + 1], c)
+    if a * b <= 0.0 { return 0.0 }
+    let h0 = k.keys[p + 1].time - k.keys[p].time
+    let h1 = k.keys[q + 1].time - k.keys[q].time
+    let w0 = 2.0 * h1 + h0
+    let w1 = h1 + 2.0 * h0
+    (w0 + w1) / (w0 / a + w1 / b)
+}
+
+/// The key that comes before `t`, which lies between the first and the last.
+priv fn Track.before(k: Track, t: f64) -> u64 {
+    let i: u64 = 0
+    while k.keys[i + 1].time <= t { i += 1 }
+    i
+}
+
+/// The numbers at `t`, some way between keys `i` and `i + 1`.
+priv fn Track.between(k: Track, i: u64, t: f64) -> Vec<f64> {
+    let a = k.keys[i]
+    let b = k.keys[i + 1]
+    let h = b.time - a.time
+    let u = (t - a.time) / h
+    let out: Vec<f64> = []
+    for c in 0..a.numbers.len() {
+        let p = a.numbers[c]
+        let q = b.numbers[c]
+        out.push(if b.ease.smooth() {
+            let u2 = u * u
+            let u3 = u2 * u
+            p * (2.0 * u3 - 3.0 * u2 + 1.0) + q * (3.0 * u2 - 2.0 * u3) + h * (k.speed(i, c) * (u3 - 2.0 * u2 + u) + k.speed(i + 1, c) * (u3 - u2))
+        } else {
+            let w = match b.ease {
+                .In => u * u
+                .Out => u * (2.0 - u)
+                .InOut => u * u * (3.0 - 2.0 * u)
+                .Curve { x1, y1, x2, y2 } => eased_by(x1, y1, x2, y2, u)
+                _ => u
+            }
+            p + (q - p) * w
+        })
+    }
+    move out
+}
+
+/// Since when the value has been what it is at `t`, which is `t` itself if it is changing. 0 before the first key.
+pub fn Track.since(k: Track, t: f64) -> f64 {
+    let n = k.keys.len()
+    if t <= k.keys[0].time { return 0.0 }
+    if t >= k.keys[n - 1].time { return k.keys[n - 1].time }
+    let i = k.before(t)
+    if k.keys[i].numbers.len() == 0 || k.keys[i + 1].ease.holds() { return k.keys[i].time }
+    if k.keys[i].numbers != k.keys[i + 1].numbers { return t }
+    if k.keys[i + 1].ease.smooth() { for c in 0..k.keys[i].numbers.len() { if k.speed(i, c) != 0.0 || k.speed(i + 1, c) != 0.0 { return t } } }
+    k.keys[i].time
+}
+
+/// The value at `t`, as JSON.
+pub fn Track.at(k: Track, t: f64) -> str {
+    let n = k.keys.len()
+    if t <= k.keys[0].time { return k.keys[0].text.clone() }
+    if t >= k.keys[n - 1].time { return k.keys[n - 1].text.clone() }
+    let i = k.before(t)
+    if k.keys[i].numbers.len() == 0 || k.keys[i + 1].ease.holds() { return k.keys[i].text.clone() }
+    let now = k.between(i, t)
+    if k.keys[i].made == .Within { return refilled(k.keys[i].text, now) }
+    if k.keys[i].made == .Outline { return quote(write_path(redrawn(outline_in(k.keys[i].text), now))) }
+    let out: Vec<str> = ["$x" for x in now]
+    if k.list { "[${std.text.join(out, ",")}]" } else { out[0].clone() }
+}
+
+/// The value at `t`, for one made of numbers.
+pub fn Track.values(k: Track, t: f64) -> Vec<f64> {
+    let n = k.keys.len()
+    if t <= k.keys[0].time { return k.keys[0].numbers.clone() }
+    if t >= k.keys[n - 1].time { return k.keys[n - 1].numbers.clone() }
+    let i = k.before(t)
+    if k.keys[i + 1].ease.holds() { k.keys[i].numbers.clone() } else { k.between(i, t) }
+}
+
+pub fn patches_at(tracks: [Track], t: f64) -> Vec<Patch> { [Patch { path: k.path.clone(), text: k.at(t) } for k in tracks] }
+
+pub fn last_key(tracks: [Track]) -> f64 {
+    let end: f64 = 0.0
+    for k in tracks { end = std.f64.max(end, k.keys[k.keys.len() - 1].time) }
+    end
+}
+
+priv fn step_into(s: std.json.Value, k: str) -> std.json.Value { if s.get_view(k) is .Some(c) { c.to_owned() } else { .Null } }
+
+/// The schema for the value at `path`, after checking that the path leads somewhere.
+priv fn schema_at(doc: std.json.Value, root: std.json.Value, path: [str]) -> std.json.Value fails { Issue } {
+    if (path[0] == "meshes" && !can_be_redrawn(path)) || path[0] == "animate" || (path[0] == "sounds" && path[path.len() - 1] != "volume" && path[path.len() - 1] != "pan") || (path[0] == "render" && (path.len() != 2 || path[1] != "exposure")) || (path[0] == "look" && (path[path.len() - 1] == "drawings" || path[path.len() - 1] == "colors")) || path[path.len() - 1] == "name" || path[path.len() - 1] == "on_from" || path[path.len() - 1] == "on_until" {
+        fail Issue { path: "", message: "can't change over time" }
+    }
+    schema_in(doc, root, root, path, 0)?
+}
+
+/// The same from step `n` on, where `d` is what the document has there and `s` what may be there. Documents are large, so none of `d` is copied.
+priv fn schema_in(d: std.json.Value, s: std.json.Value, root: std.json.Value, path: [str], n: u64) -> std.json.Value fails { Issue } {
+    if n == path.len() {
+        if step_into(s, "properties").is_object() || step_into(s, "additionalProperties").is_object() || step_into(step_into(s, "items"), "properties").is_object() {
+            fail Issue { path: "", message: "has several fields; animate one of them" }
+        }
+        return s.clone()
+    }
+    let k = path[n].clone()
+    // Some values can be written in several ways, and one of those has fields.
+    if d.is_object() && s.get_view("$$ref") is .Some(r) {
+        let any = step_into(step_into(step_into(root, "$$defs"), (r.as_str() ?? "").replace("#/$$defs/", "")), "anyOf")
+        for i in 0..any.len() { if any.at_view(any.len() - 1 - i) is .Some(o) && o.get_view("properties") is .Some(_) { return schema_in(d, o, root, path, n)? } }
+    }
+    let props = step_into(s, "properties")
+    if props.is_object() {
+        let next = step_into(props, k)
+        if next.is_null() { fail Issue { path: "", message: "there is no field ${quote(k)}", suggestion: suggest(k, keys_of(props)) } }
+        return if d.get_view(k) is .Some(c) { schema_in(c, next, root, path, n + 1)? } else { schema_in(.Null, next, root, path, n + 1)? }
+    }
+    if s.get_view("items") is .Some(each) && each.is_object() {
+        let i = item_index(d, k)?
+        return if d.at_view(i) is .Some(x) { schema_in(x, each, root, path, n + 1)? } else { schema_in(.Null, each, root, path, n + 1)? }
+    }
+    let each = step_into(s, "additionalProperties")
+    if !each.is_object() { fail Issue { path: "", message: "there is nothing inside this value to change; animate all of it" } }
+    if d.get_view(k) is .Some(c) { return schema_in(c, each, root, path, n + 1)? }
+    // Bones, clips and morphs are in the model, which is checked elsewhere.
+    if !(path[0] == "look" && path[1] == "focus") && !(path[0] == "objects" && path.len() > 3 && (path[2] == "bones" || path[2] == "blend" || path[2] == "morphs")) { fail Issue { path: "", message: "there is nothing called ${quote(k)}", suggestion: suggest(k, keys_of(d)) } }
+    schema_in(.Null, each, root, path, n + 1)?
+}
+
+/// The values of a drawing, or of a model made of parts, that can change over time.
+priv fn can_be_redrawn(path: [str]) -> bool {
+    if path.len() > 4 && path[2] == "parts" { return position_of(["shape", "op", "bone", "mirror", "curve", "closed"], path[4]) is .None && path[path.len() - 1] != "count" && path[path.len() - 1] != "axis" }
+    path.len() > 4 && path[2] == "drawing" && position_of(["shape", "file", "font", "bone", "material", "only", "without", "inside", "outside", "follow"], path[4]) is .None
+}
+
+/// The numbers of a colour, if it is one.
+priv fn color_numbers(h: str) -> Vec<f64> {
+    if is_clear_color(h) {
+        let c = color_numbers(h[..7].clone())
+        c.push((hex_digit(h.byte(7)) * 16 + hex_digit(h.byte(8))).to_f64() / 255.0)
+        return move c
+    }
+    if hex_color(h) is .Some(c) { [c.x.to_f64(), c.y.to_f64(), c.z.to_f64()] } else { [] }
+}
+
+/// All numbers in a value, however deep, with three for every colour, or four.
+priv fn numbers_deep(v: std.json.Value, mut out: Vec<f64>) {
+    if v.as_str() is .Some(h) { for x in color_numbers(h) { out.push(x) } } else if v.as_f64() is .Some(x) { out.push(x) } else if v is .Object { .. } { for k in keys_of(v) { numbers_deep(step_into(v, k), mut out) } } else {
+        for i in 0..v.len() { if v.at_view(i) is .Some(x) { numbers_deep(x.to_owned(), mut out) } }
+    }
+}
+/// Writes a value with other numbers. `at` counts those that were used.
+priv fn write_deep(v: std.json.Value, now: [f64], mut at: u64, mut out: str) {
+    if v.as_str() is .Some(h) && color_numbers(h).len() > 0 {
+        let n = color_numbers(h).len()
+        let all: Vec<str> = ["${std.f64.clamp(x, 0.0, 1.0)}" for x in now[at..at + n]]
+        out.push("[${std.text.join(all, ",")}]")
+        at += n
+    } else if v.is_number() {
+        out.push("${now[at]}")
+        at += 1
+    } else if v is .Object { .. } {
+        out.push("{")
+        let first = true
+        for k in keys_of(v) {
+            if !first { out.push(",") }
+            first = false
+            out.push("${quote(k)}:")
+            write_deep(step_into(v, k), now, mut at, mut out)
+        }
+        out.push("}")
+    } else if v.is_array() {
+        out.push("[")
+        for i in 0..v.len() {
+            if i > 0 { out.push(",") }
+            if v.at_view(i) is .Some(x) { write_deep(x.to_owned(), now, mut at, mut out) }
+        }
+        out.push("]")
+    } else { out.push(v.encode()) }
+}
+priv fn refilled(text: str, now: [f64]) -> str {
+    let v = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return text.clone() }
+    let out: str = ""
+    let at: u64 = 0
+    write_deep(v, now, mut at, mut out)
+    move out
+}
+/// What two values must have in common to be blended: everything but the numbers.
+priv fn mold(v: std.json.Value) -> str {
+    let many: Vec<f64> = []
+    numbers_deep(v, mut many)
+    let out: str = ""
+    let at: u64 = 0
+    write_deep(v, Vec.filled(many.len(), 0.0f64), mut at, mut out)
+    move out
+}
+
+priv fn outline_in(text: str) -> Vec<Trace> { read_path(plain(text)) catch { BadPath { .. } => [] } }
+priv fn outline_numbers(all: [Trace]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for t in all {
+        for x in [t.start.x, t.start.y] { out.push(x) }
+        for c in t.curves { for x in [c.a.x, c.a.y, c.b.x, c.b.y, c.to.x, c.to.y] { out.push(x) } }
+    }
+    move out
+}
+priv fn redrawn(move all: Vec<Trace>, now: [f64]) -> Vec<Trace> {
+    let out = move all
+    let at: u64 = 0
+    for i in 0..out.len() {
+        out[i].start = pt(now[at], now[at + 1])
+        at += 2
+        for k in 0..out[i].curves.len() {
+            out[i].curves[k].a = pt(now[at], now[at + 1])
+            out[i].curves[k].b = pt(now[at + 2], now[at + 3])
+            out[i].curves[k].to = pt(now[at + 4], now[at + 5])
+            at += 6
+        }
+    }
+    move out
+}
+/// Makes keys that are outlines blend into each other.
+priv fn match_outlines(mut keys: Vec<Key>) {
+    let all: Vec<Vec<Trace>> = [outline_in(k.text) for k in keys]
+    let same = matched_paths(all)
+    for i in 0..keys.len() {
+        keys[i].numbers = outline_numbers(same[i])
+        keys[i].text = quote(write_path(same[i]))
+        keys[i].made = .Outline
+    }
+}
+
+priv fn read_key(time: f64, v: std.json.Value, ease: Ease) -> Key {
+    let text = v.as_str() ?? ""
+    let numbers: Vec<f64> = []
+    let c = color_numbers(text)
+    if c.len() > 0 { numbers = move c } else if v.as_f64() is .Some(x) { numbers.push(x) } else {
+        for i in 0..v.len() { if v.at_view(i) is .Some(x) && x.as_f64() is .Some(n) { numbers.push(n) } }
+        if v is .Object { .. } || (v.is_array() && numbers.len() < v.len()) {
+            let all: Vec<f64> = []
+            numbers_deep(v, mut all)
+            return Key { time, numbers: move all, ease, text: v.encode(), made: .Within }
+        }
+    }
+    Key { time, numbers: move numbers, ease, text: v.encode() }
+}
+
+/// Reads the keys of one value, and whether it is a list. `None` when something is wrong with them, which then is in `out`.
+pub fn read_keys(here: str, keyed: std.json.Value, schema: std.json.Value, root: std.json.Value, mut out: Vec<Issue>) -> Option<(Vec<Key>, bool)> {
+    let keys: Vec<Key> = []
+    let list = false
+    let bad = false
+    for k in keys_of(keyed) {
+        let at = "$here.$k"
+        let digits: str = if k.ends_with("s") { k[..k.len() - 1].clone() } else { k.clone() }
+        let time = std.num.parse_f64(digits) ?? -1.0
+        if !(time >= 0.0 && time <= 86400.0) {
+            out.push(Issue { path: at, message: "expected a time such as \"1.5s\"" })
+            bad = true
+            continue
+        }
+        let v = step_into(keyed, k)
+        let ease: Ease = .Smooth
+        if v.is_object() && v.get_view("colors") is .None {
+            let names: Vec<str> = [e.0.clone() for e in EASES]
+            for f in keys_of(v) { if f != "value" && f != "ease" { out.push(Issue { path: "$at.$f", message: "unknown field; a key has \"value\" and \"ease\"" }) } }
+            if v.get_view("ease") is .Some(e) && e.is_array() {
+                let n: Vec<f64> = []
+                for i in 0..e.len() { if e.at_view(i) is .Some(x) && x.as_f64() is .Some(f) { n.push(f) } }
+                if n.len() == 4 && e.len() == 4 && n[0] >= 0.0 && n[0] <= 1.0 && n[2] >= 0.0 && n[2] <= 1.0 && n[1].abs() <= 10.0 && n[3].abs() <= 10.0 { ease = .Curve { x1: n[0], y1: n[1], x2: n[2], y2: n[3] } } else { out.push(Issue { path: "$at.ease", message: "a curve is four numbers [x1, y1, x2, y2] as in CSS, with x1 and x2 from 0 to 1" }) }
+            } else if v.get_view("ease") is .Some(e) {
+                let word = e.as_str() ?? ""
+                let found = false
+                for x in EASES {
+                    if x.0 == word {
+                        ease = x.1
+                        found = true
+                    }
+                }
+                if !found { out.push(Issue { path: "$at.ease", message: "expected one of ${std.text.join(names, ", ")}, or a curve [x1, y1, x2, y2]", suggestion: suggest(word, names) }) }
+            }
+            if v.get_view("value") is .None {
+                out.push(Issue { path: at, message: "missing required field \"value\"" })
+                bad = true
+                continue
+            }
+            v = step_into(v, "value")
+        }
+        let before = out.len()
+        check(v, schema, root, at, mut out)
+        if out.len() > before { bad = true }
+        if out.len() == before && step_into(schema, "format").as_str() is .Some(_) {
+            try { let _ = read_path(v.as_str() ?? "")? } catch { BadPath { message } => {
+                out.push(Issue { path: at.clone(), message })
+                bad = true
+            } }
+        }
+        let key = read_key(time, v, ease)
+        list = key.numbers.len() > 1
+        let i = keys.len()
+        while i > 0 && keys[i - 1].time > time { i -= 1 }
+        if i > 0 && keys[i - 1].time == time {
+            out.push(Issue { path: at, message: "there are two keys at this time" })
+            bad = true
+        }
+        // `i` is never past the end, so this can't fail.
+        keys.insert(i, move key) catch { NotFound => {} }
+    }
+    if keys.len() == 0 {
+        if !bad { out.push(Issue { path: here.clone(), message: "needs at least one time, such as \"0s\"" }) }
+        return .None
+    }
+    if !bad && step_into(schema, "format").as_str() is .Some(_) { match_outlines(mut keys) }
+    for k in keys {
+        if !bad && (k.made == .Within || keys[0].made == .Within) && (k.made != keys[0].made || mold_of(k) != mold_of(keys[0])) {
+            out.push(Issue { path: here.clone(), message: "every key must be written the same way, with as many points or colours as the others" })
+            bad = true
+        }
+        if !bad && k.numbers.len() != keys[0].numbers.len() {
+            out.push(Issue { path: here.clone(), message: "every key must be written the same way: all numbers, or all lists" })
+            bad = true
+        }
+    }
+    if bad { return .None }
+    .Some((move keys, list))
+}
+
+priv fn mold_of(k: Key) -> str { try { mold(std.json.Value.parse(k.text)?) } catch { std.json.Bad { .. } => "" } }
+
+/// Reads `animate`, adding what is wrong with it to `out`.
+pub fn read_tracks(doc: std.json.Value, root: std.json.Value, mut out: Vec<Issue>) -> Vec<Track> {
+    let all = step_into(doc, "animate")
+    let still = without_keys(doc)
+    let tracks: Vec<Track> = []
+    for name in keys_of(all) { if read_track(still, all, root, name, mut out) is .Some(t) { tracks.push(t) } }
+    move tracks
+}
+
+/// Each track looks something up in the scene, so that is done without the keys, which are most of it.
+priv fn without_keys(doc: std.json.Value) -> std.json.Value { with_values(doc, [("animate", .None)]) }
+
+/// The same, side by side.
+pub fn read_all_tracks(doc: std.json.Value, root: std.json.Value, mut out: Vec<Issue>) -> Vec<Track> needs { std.tasks.Tasks } {
+    let all = step_into(doc, "animate")
+    let tracks: Vec<Track> = []
+    let still = without_keys(doc)
+    let found = std.tasks.par_map_dynamic(keys_of(all), 16) { name =>
+        let wrong: Vec<Issue> = []
+        let track = read_track(still, all, root, name, mut wrong)
+        (move track, move wrong)
+    }
+    for f in move found {
+        let (track, wrong) = move f
+        for x in wrong { out.push(x.clone()) }
+        if move track is .Some(t) { tracks.push(move t) }
+    }
+    move tracks
+}
+
+priv fn read_track(still: std.json.Value, all: std.json.Value, root: std.json.Value, name: str, mut out: Vec<Issue>) -> Option<Track> {
+    let here = "animate.$name"
+    let path = split_path(name)
+    let .Some(keyed) = all.get_view(name) else { return .None }
+    if !keyed.is_object() { return .None }
+    let schema = schema_at(still, root, path) catch { Issue { message, suggestion, .. } => {
+        out.push(Issue { path: here, message, suggestion })
+        return .None
+    } }
+    if read_keys(here, keyed.to_owned(), schema, root, mut out) is .Some((keys, list)) { .Some(Track { path, list, keys: move keys }) } else { .None }
+}

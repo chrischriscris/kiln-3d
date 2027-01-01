@@ -1,0 +1,680 @@
+/// Morphs of models made of parts. A morph says what some parts are like in the other shape. This works out where the
+/// surface has to go for that: every corner of the mesh stays on the part it is on.
+namespace kiln
+
+/// A model on its way to another shape, and which parts are different there.
+pub struct Phase { solid: Solid, parts: Vec<u32> }
+pub struct Wish { name: str, phases: Vec<Phase> = [] }
+
+/// What a part is like when it doesn't say.
+const PLAIN: [(str, str); 11] = [("position", "[0,0,0]"), ("rotation", "[0,0,0]"), ("scale", "1"), ("size", "1"), ("round", "0"), ("top", "1"), ("twist", "0"), ("height", "1"), ("radius", "0.1"), ("blend", "0"), ("shell", "0")]
+/// Degrees that a part may turn in one straight line.
+const LONGEST_TURN: f32 = 25.0
+const MOST_PHASES: u64 = 8
+
+/// A value some of the way from one to another, as JSON. Numbers and lists of numbers can meet.
+priv fn part_way(a: std.json.Value, b: std.json.Value, f: f64) -> str {
+    if f == 1.0 { return b.encode() }
+    if a.as_f64() is .Some(x) && b.as_f64() is .Some(y) { return "${x + (y - x) * f}" }
+    let n = if a.is_array() { a.len() } else { b.len() }
+    if a.is_array() && b.is_array() && a.len() != b.len() { return b.encode() }
+    let out: Vec<str> = []
+    for i in 0..n {
+        let x = if a.at_view(i) is .Some(v) { v.to_owned() } else { a.clone() }
+        let y = if b.at_view(i) is .Some(v) { v.to_owned() } else { b.clone() }
+        out.push(part_way(x, y, f))
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// How far a part turns, in degrees.
+priv fn turned_by(a: math.Transform, b: math.Transform) -> f32 {
+    let t = a.x_axis.normalize_or_zero().dot(b.x_axis.normalize_or_zero()) + a.y_axis.normalize_or_zero().dot(b.y_axis.normalize_or_zero()) + a.z_axis.normalize_or_zero().dot(b.z_axis.normalize_or_zero())
+    std.f32.acos(std.f32.clamp((t - 1.0) * 0.5, -1.0, 1.0)) * 180.0 / std.f32.PI
+}
+
+/// Whether two bodies are made of the same pieces, so that every point of one has its place on the other.
+priv fn alike(a: Body, b: Body) -> bool {
+    match a {
+        .Box { .. } => b is .Box { .. }
+        .Ball { .. } => b is .Ball { .. }
+        .Drum { .. } => b is .Drum { .. }
+        .Ring { .. } => b is .Ring { .. }
+        .Path { count, .. } => if b is .Path { count: n, .. } { n == count } else { false }
+        .Sheet { count, .. } => if b is .Sheet { count: n, .. } { n == count } else { false }
+        .Spun { count, .. } => if b is .Spun { count: n, .. } { n == count } else { false }
+        .Group { .. } => b is .Group { .. }
+    }
+}
+
+/// Reads the `morphs` of a model that is fine so far, adding what is wrong with them to `out`.
+pub fn read_wishes(meshes: std.json.Value, name: str, materials: [str], base: Solid, mut out: Vec<Issue>) -> Vec<Wish> {
+    let def = child(meshes, name)
+    let parts = child(def, "parts")
+    let list = child(def, "morphs")
+    let all: Vec<Wish> = []
+    for m in keys_of(list) {
+        let here = "meshes.$name.morphs.$m"
+        if m.contains(".") { out.push(Issue { path: "meshes.$name.morphs", message: "${quote(m)} has a dot in its name, which paths can't tell from a field" }) }
+        let wanted = child(list, m)
+        let w = Wish { name: m.clone() }
+        // Part, field, how it is and how it will be.
+        let changes: Vec<(u64, str, std.json.Value, std.json.Value)> = []
+        let who: Vec<u32> = []
+        let before = out.len()
+        for p in keys_of(wanted) {
+            let .Some(i) = position_of(base.parts, p) else {
+                out.push(Issue { path: "$here.$p", message: "there is no part called ${quote(p)}", suggestion: suggest(p, base.parts) })
+                continue
+            }
+            let .Some(old) = parts.at_view(i) else { continue }
+            if text(old, .Null, "op") == "paint" {
+                out.push(Issue { path: "$here.$p", message: "only paints, and paint goes along with the surface it is on; change the part under it" })
+                continue
+            }
+            who.push(i.to_u32())
+            for f in keys_of(child(wanted, p)) {
+                let was = child(old, f)
+                if was.is_null() { for d in PLAIN { if d.0 == f { was = std.json.Value.parse(if f == "top" && text(old, .Null, "shape") == "cone" { "0" } else { d.1 }) ?? .Null } } }
+                changes.push((i, f.clone(), was, child(child(wanted, p), f)))
+            }
+        }
+        if out.len() > before { continue }
+        if changes.len() == 0 {
+            out.push(Issue { path: here, message: "changes nothing; say what some parts are like in it: {\"mouth\": {\"size\": [0.08, 0.1, 0.04]}}" })
+            continue
+        }
+        let steps: u64 = 1
+        let step: u64 = 1
+        while step <= steps {
+            let f = step.to_f64() / steps.to_f64()
+            let patches: Vec<Patch> = [Patch { path: [name.clone(), "parts", "${c.0}", c.1.clone()], text: part_way(c.2, c.3, f) } for c in changes]
+            let doc = patched(meshes, patches) catch { Issue { message, .. } => {
+                out.push(Issue { path: here.clone(), message })
+                break
+            } }
+            let wrong: Vec<Issue> = []
+            let solid = read_solid(doc, name, materials, mut wrong)
+            for q in wrong {
+                let path = q.path.clone()
+                for i in who { path = path.replace("meshes.$name.parts[$i]", "$here.${base.parts[i.to_u64()]}") }
+                out.push(Issue { path, message: q.message.clone(), suggestion: q.suggestion.clone() })
+            }
+            if wrong.len() > 0 { break }
+            let same = solid.leaves.len() == base.leaves.len() && solid.segs.len() == base.segs.len() && solid.outlines.len() == base.outlines.len()
+            for i in base.first..std.num.min(base.leaves.len(), solid.leaves.len()) { if !alike(base.leaves[i].body, solid.leaves[i].body) { same = false } }
+            if !same {
+                out.push(Issue { path: here.clone(), message: "needs its parts to stay of the same make: as many `points` or `outline` corners as before, and no `blend`, `round`, `top`, `twist` or `shell` where there was none (start with a tiny one)" })
+                break
+            }
+            if steps == 1 && step == 1 {
+                let most_: f32 = 0.0
+                for i in base.first..base.leaves.len() { most_ = most(most_, turned_by(base.leaves[i].back, solid.leaves[i].back)) }
+                let n = std.num.min(std.f32.max(std.f32.ceil(most_ / LONGEST_TURN - 0.01), 1.0).to_u64(), MOST_PHASES)
+                if n > 1 {
+                    steps = n
+                    continue
+                }
+            }
+            w.phases.push(Phase { solid: move solid, parts: who.clone() })
+            step += 1
+        }
+        all.push(move w)
+    }
+    move all
+}
+
+/// What a model says about the morphs it will have.
+pub fn morphs_of(wishes: [Wish]) -> Vec<Morph> {
+    let out: Vec<Morph> = []
+    let first: u64 = 0
+    for w in wishes {
+        out.push(Morph { label: w.name.clone(), name: w.name.clone(), first, steps: std.num.max(w.phases.len(), 1) })
+        first += std.num.max(w.phases.len(), 1)
+    }
+    move out
+}
+
+/// The nearest point of a line, from 0 at `a` to 1 at `b`.
+priv fn along(p: math.Vec3, a: math.Vec3, b: math.Vec3) -> f32 {
+    let d = b.sub(a)
+    std.f32.clamp(p.sub(a).dot(d) / most(d.dot(d), 1.0e-20), 0.0, 1.0)
+}
+
+/// The shortest turn from one direction to another.
+priv fn swing(from_: math.Vec3, to: math.Vec3) -> math.Quat {
+    let a = from_.normalize_or_zero()
+    let b = to.normalize_or_zero()
+    let c = a.cross(b)
+    let w = 1.0 + a.dot(b)
+    if w < 1.0e-4 { return math.Quat.IDENTITY }
+    math.Quat.from_xyzw(c.x, c.y, c.z, w).normalize_or_identity()
+}
+
+/// The same for outlines: what is next to edge `i` of one goes next to edge `j` of the other.
+priv fn moved_edge(a: Edge, b: Edge, x: f32, y: f32) -> (f32, f32) {
+    let p = v3(a.x0, a.y0, 0.0)
+    let q = v3(a.x1, a.y1, 0.0)
+    let r = v3(b.x0, b.y0, 0.0)
+    let s = v3(b.x1, b.y1, 0.0)
+    let at = v3(x, y, 0.0)
+    let t = along(at, p, q)
+    let off = at.sub(p.add(q.sub(p).scale(t)))
+    let out = r.add(s.sub(r).scale(t)).add(swing(q.sub(p), s.sub(r)).mul_vec3(off))
+    (out.x, out.y)
+}
+
+priv fn Solid.nearest_edge(g: Solid, first: u64, count: u64, x: f32, y: f32) -> u64 {
+    let best = FAR
+    let out = g.chains[first].first
+    for c in first..first + count { for i in g.chains[c].first..g.chains[c].first + g.chains[c].count {
+        let e = g.outlines[i]
+        if e.axis { continue }
+        let p = v3(e.x0, e.y0, 0.0)
+        let q = v3(e.x1, e.y1, 0.0)
+        let at = v3(x, y, 0.0)
+        let d = at.sub(p.add(q.sub(p).scale(along(at, p, q)))).length()
+        if d < best {
+            best = d
+            out = i
+        }
+    } }
+    out
+}
+
+/// Where a point of one body is on the other, both seen from their own origin.
+priv fn Solid.on_body(g: Solid, other: Solid, a: Body, b: Body, p: math.Vec3) -> math.Vec3 {
+    if a is .Box { half, .. } && b is .Box { half: to, .. } { return v3(p.x * to.x / half.x, p.y * to.y / half.y, p.z * to.z / half.z) }
+    if a is .Ball { half } && b is .Ball { half: to } { return v3(p.x * to.x / half.x, p.y * to.y / half.y, p.z * to.z / half.z) }
+    if a is .Drum { rx, ry, half, top, .. } && b is .Drum { rx: x2, ry: y2, half: h2, top: t2, .. } {
+        let u = std.f32.clamp(p.z / half * 0.5 + 0.5, 0.0, 1.0)
+        let k = most(1.0 + (t2 - 1.0) * u, 0.001) / most(1.0 + (top - 1.0) * u, 0.001)
+        return v3(p.x * x2 / rx * k, p.y * y2 / ry * k, p.z * h2 / half)
+    }
+    if a is .Ring { major, minor } && b is .Ring { major: m2, minor: n2 } {
+        let r = length2(p.x, p.y)
+        let k = (m2 + (r - major) * n2 / minor) / most(r, 1.0e-12)
+        return v3(p.x * k, p.y * k, p.z * n2 / minor)
+    }
+    if a is .Path { first, count } && b is .Path { first: f2, .. } {
+        let best = FAR
+        let at: u64 = 0
+        let start = g.spans[first].first
+        let end = g.spans[first + count - 1].first + g.spans[first + count - 1].count
+        for i in start..end {
+            let d = round_cone(p, g.segs[i])
+            if d < best {
+                best = d
+                at = i
+            }
+        }
+        let s = g.segs[at]
+        let q = other.segs[at - start + other.spans[f2].first]
+        let t = along(p, s.a, s.b)
+        let off = p.sub(s.a.add(s.b.sub(s.a).scale(t)))
+        let grow = (q.ra + (q.rb - q.ra) * t) / (s.ra + (s.rb - s.ra) * t)
+        return q.a.add(q.b.sub(q.a).scale(t)).add(swing(s.b.sub(s.a), q.b.sub(q.a)).mul_vec3(off).scale(grow))
+    }
+    if a is .Sheet { first, count, half, top, twist, .. } && b is .Sheet { first: f2, half: h2, top: t2, twist: w2, .. } {
+        // Straight up, without the twist and the taper, both are their outline.
+        let u = std.f32.clamp(p.z / half * 0.5 + 0.5, 0.0, 1.0)
+        let k = most(1.0 + (top - 1.0) * u, 0.001)
+        let (s, c) = std.f32.sin_cos(twist * u)
+        let x = (p.x * c + p.y * s) / k
+        let y = (p.y * c - p.x * s) / k
+        let i = g.nearest_edge(first, count, x, y)
+        let q = moved_edge(g.outlines[i], other.outlines[i - g.chains[first].first + other.chains[f2].first], x, y)
+        let k2 = most(1.0 + (t2 - 1.0) * u, 0.001)
+        let (s2, c2) = std.f32.sin_cos(w2 * u)
+        return v3((q.0 * c2 - q.1 * s2) * k2, (q.1 * c2 + q.0 * s2) * k2, p.z * h2 / half)
+    }
+    if a is .Spun { first, count } && b is .Spun { first: f2, .. } {
+        let r = length2(p.x, p.y)
+        let i = g.nearest_edge(first, count, r, p.z)
+        let q = moved_edge(g.outlines[i], other.outlines[i - g.chains[first].first + other.chains[f2].first], r, p.z)
+        let k = most(q.0, 0.0) / most(r, 1.0e-12)
+        return v3(p.x * k, p.y * k, q.1)
+    }
+    p
+}
+
+/// A part that is different in the other shape.
+@derive(Copy)
+priv struct Mover { leaf: u64, there: math.Transform, far: f32 }
+
+priv fn Solid.leaf_normal(g: Solid, i: u64, p: math.Vec3, e: f32) -> math.Vec3 {
+    let l = g.leaves[i]
+    let a = g.leaf(l, v3(p.x + e, p.y - e, p.z - e))
+    let b = g.leaf(l, v3(p.x - e, p.y - e, p.z + e))
+    let c = g.leaf(l, v3(p.x - e, p.y + e, p.z - e))
+    let d = g.leaf(l, v3(p.x + e, p.y + e, p.z + e))
+    v3(a - b - c + d, c - a - b + d, b - a - c + d).normalize_or_zero()
+}
+
+/// How the spot of a part nearest to `p` moves.
+priv fn Solid.carry(g: Solid, other: Solid, m: Mover, p: math.Vec3, d: f32, e: f32) -> math.Vec3 {
+    let l = g.leaves[m.leaf]
+    let c = if d.abs() < e { p } else { p.sub(g.leaf_normal(m.leaf, p, e).scale(d)) }
+    m.there.transform_point3(g.on_body(other, l.body, other.leaves[m.leaf].body, l.back.transform_point3(c))).sub(c)
+}
+
+priv fn eased(t: f32) -> f32 {
+    let x = std.f32.clamp(t, 0.0, 1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// How much nearer leaf `k` is than all that came before it. This is 0 along the edge where they meet.
+priv fn Solid.lead(g: Solid, p: math.Vec3, live: [u32], k: u64) -> f32 {
+    let acc = FAR
+    for i in live {
+        if i.to_u64() >= k { break }
+        let l = g.leaves[i.to_u64()]
+        if l.op != .Paint && !l.idle(p, acc) { acc = joined(acc, g.leaf(l, p), l.op, l.blend) }
+    }
+    let d = g.leaf(g.leaves[k], p)
+    if g.leaves[k].op == .Cut { acc + d } else { acc - d }
+}
+
+/// Moves a point back onto the edge of leaf `k`, and says how far off it was.
+priv fn Solid.to_rim(g: Solid, mut p: math.Vec3, live: [u32], k: u64, e: f32) -> f32 {
+    let a = g.lead(v3(p.x + e, p.y - e, p.z - e), live, k)
+    let b = g.lead(v3(p.x - e, p.y - e, p.z + e), live, k)
+    let c = g.lead(v3(p.x - e, p.y + e, p.z - e), live, k)
+    let d = g.lead(v3(p.x + e, p.y + e, p.z + e), live, k)
+    let slope = v3(a - b - c + d, c - a - b + d, b - a - c + d).scale(0.25 / e)
+    let off = g.lead(p, live, k)
+    // Where they hardly part, there is no telling where the edge is.
+    let steep = slope.dot(slope)
+    if steep < 0.01 { return off.abs() }
+    p = p.sub(slope.scale(off / steep))
+    off.abs()
+}
+
+/// The parts that end sharply at `p` against what came before them.
+priv fn Solid.rims(g: Solid, p: math.Vec3, live: [u32], room: f32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let acc = FAR
+    let depth: Vec<f32> = []
+    let melted: Vec<f32> = []
+    for i in live {
+        let l = g.leaves[i.to_u64()]
+        if l.op == .Paint { continue }
+        for q in 0..melted.len() { melted[q] = most(melted[q], l.blend) }
+        if l.op != .Keep && l.beyond(p, most(l.blend, room) + (if l.op == .Add { acc } else { -acc })) { continue }
+        let d = g.leaf(l, p)
+        if l.blend == 0.0 && acc < FAR && (if l.op == .Cut { acc + d } else { acc - d }).abs() < room {
+            out.push(i.to_u64())
+            depth.push(acc.abs())
+            melted.push(0.0)
+        }
+        acc = joined(acc, d, l.op, l.blend)
+    }
+    // What melts over an edge later on moves it, but leaves it there.
+    [out[q] for q in 0..out.len() if depth[q] < room + melted[q] * 0.5]
+}
+
+/// Brings a point onto the surface, unless that is far.
+priv fn Solid.settle_on(g: Solid, q: math.Vec3, live: [u32], e: f32, tol: f32, far: f32) -> math.Vec3 {
+    let at = q
+    let d = g.value(at, live)
+    let n = math.Vec3.ZERO
+    let stale = true
+    for _ in 0u64..10 {
+        // The slope hardly changes on so short a way, so look at it again only when it was of little help.
+        if d.abs() < tol { break }
+        if stale { n = g.normal(at, live, e) }
+        at = at.sub(n.scale(d))
+        let now = g.value(at, live)
+        stale = now.abs() > d.abs() * 0.2
+        d = now
+    }
+    if at.sub(q).length() > far || d.abs() > tol * 8.0 { q } else { at }
+}
+
+/// A body in pieces that can move by themselves: what is left of it, and every part that only touches the rest, where
+/// something moves. Each has all of its surface then, also what is covered at first, such as the back of an eyelid.
+/// The pieces are lists of leaves.
+pub fn Solid.split_up(g: Solid, turned: [Vec<Solid>], wishes: [Wish]) -> Vec<Vec<bool>> {
+    let n = g.leaves.len()
+    // Where a leaf is, in any shape. And where things move.
+    let rooms: Vec<Box3> = []
+    let moving: Vec<bool> = []
+    for i in 0..n {
+        let b = g.leaves[i].bounds
+        let moves = false
+        for w in 0..wishes.len() { if holds(wishes[w].phases[0].parts, g.leaves[i].part) && i >= g.first && g.leaves[i].op != .Paint {
+            moves = true
+            for t in turned[w] { b = b.join(t.leaves[i].bounds) }
+        } }
+        rooms.push(b)
+        moving.push(moves)
+    }
+    let rest: Vec<bool> = Vec.filled(n, true)
+    let out: Vec<Vec<bool>> = []
+    let first: Option<u32> = .None
+    for p in 0..g.parts.len() {
+        let mine: Vec<u64> = [i for i in g.first..n if g.leaves[i].part == p.to_u32()]
+        if mine.len() == 0 { continue }
+        if first is .None {
+            first = .Some(p.to_u32())
+            continue
+        }
+        let alone = true
+        let stirred = false
+        for i in mine {
+            if g.leaves[i].op != .Add || g.leaves[i].blend > 0.0 { alone = false }
+            if !alone { break }
+            for k in g.first..n {
+                let l = g.leaves[k]
+                if l.part == p.to_u32() {
+                    stirred = stirred || moving[i]
+                    continue
+                }
+                if !rooms[i].meets(rooms[k], l.blend) { continue }
+                if k > i && l.op == .Add && l.blend > 0.0 { alone = false }
+                if moving[k] { stirred = true }
+            }
+        }
+        if !alone || !stirred { continue }
+        // What cuts and paints later on does so everywhere.
+        let own: Vec<bool> = [i < g.first || g.leaves[i].part == p.to_u32() || (i > mine[0] && g.leaves[i].op != .Add) for i in 0..n]
+        for i in mine { rest[i] = false }
+        out.push(move own)
+    }
+    out.push(move rest)
+    out.reverse()
+    move out
+}
+
+priv fn Box3.meets(a: Box3, b: Box3, room: f32) -> bool {
+    a.min.x <= b.max.x + room && b.min.x <= a.max.x + room && a.min.y <= b.max.y + room && b.min.y <= a.max.y + room && a.min.z <= b.max.z + room && b.min.z <= a.max.z + room
+}
+
+/// The surface of a body as one sheet, with every place in it once.
+pub struct Hide {
+    at: Vec<math.Vec3>
+    /// For the vertices of its pieces, one after another.
+    place: Vec<u32>
+    tris: Vec<Corners>
+    /// What each place is next to: its stretch of `near`.
+    first: Vec<u32>
+    near: Vec<u32>
+    /// The leaf that made it there.
+    on: Vec<u32>
+    /// Whether it is on an edge, so that it faces several ways.
+    sharp: Vec<bool>
+    /// The one or two leaves whose edge it is on.
+    rims: Vec<[u32; 2]>
+}
+
+pub fn Solid.hide(g: Solid, pieces: [Piece], cell: f32) -> Hide needs { std.tasks.Tasks } {
+    let verts: Vec<math.Vec3> = []
+    let tris: Vec<Corners> = []
+    for p in pieces {
+        let base = verts.len().to_u32()
+        verts.append_copy(p.mesh.verts)
+        for t in p.mesh.tris { tris.push(Corners { a: t.a + base, b: t.b + base, c: t.c + base }) }
+    }
+    let (place, count) = welded(verts)
+    let at: Vec<math.Vec3> = Vec.filled(count, math.Vec3.ZERO)
+    for i in 0..verts.len() { at[place[i].to_u64()] = verts[i] }
+    for i in 0..tris.len() { tris[i] = Corners { a: place[tris[i].a.to_u64()], b: place[tris[i].b.to_u64()], c: place[tris[i].c.to_u64()] } }
+    // The surface is closed, so going around every triangle one way names each neighbour once.
+    let first: Vec<u32> = Vec.filled(count + 1, 0)
+    for t in tris { for c in [t.a, t.b, t.c] { first[c.to_u64() + 1] += 1 } }
+    for i in 0..count { first[i + 1] += first[i] }
+    let next = first.clone()
+    let near: Vec<u32> = Vec.filled(tris.len() * 3, 0)
+    for t in tris { for e in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
+        near[next[e.0.to_u64()].to_u64()] = e.1
+        next[e.0.to_u64()] += 1
+    } }
+    let all: Vec<u32> = [i.to_u32() for i in g.first..g.leaves.len()]
+    let sharp: Vec<bool> = Vec.filled(count, false)
+    let faces: Vec<math.Vec3> = Vec.filled(count, math.Vec3.ZERO)
+    let i: u64 = 0
+    for p in pieces { for v in p.mesh.normals {
+        let q = place[i].to_u64()
+        if faces[q] == math.Vec3.ZERO { faces[q] = v } else if faces[q].dot(v) < 0.99 { sharp[q] = true }
+        i += 1
+    } }
+    let ids: Vec<u32> = [i.to_u32() for i in 0..count]
+    let found = std.tasks.par_map(ids) { id =>
+        let p = at[id.to_u64()]
+        let (live, _) = g.near(p, cell * 2.0, all)
+        let out = g.made_by(p, live).to_u32()
+        let edges = g.rims(p, live, cell * (if sharp[id.to_u64()] { 0.75 } else { 0.1 }))
+        // The rim of a hole goes with the hole.
+        if sharp[id.to_u64()] { for k in edges { if g.leaves[k].op != .Add { out = k.to_u32() } } }
+        let pair: [u32; 2] = [if edges.len() == 1 || edges.len() == 2 { edges[0].to_u32() } else { NOTHING }, if edges.len() == 2 { edges[1].to_u32() } else { NOTHING }]
+        (out, pair)
+    }
+    let on: Vec<u32> = [f.0 for f in found]
+    let rims: Vec<[u32; 2]> = [f.1 for f in found]
+    Hide { rims: move rims, sharp: move sharp, at: move at, place: move place, tris: move tris, first: move first, near: move near, on: move on }
+}
+
+/// How many steps from another part a place has to be to follow its own alone.
+const HOPS: u32 = 6
+
+/// How the pieces of a body change when the model turns into `other`.
+///
+/// Every part takes its own surface along. In between, the skin is stretched evenly, like a sheet of rubber that is held
+/// where the parts are. After that every place is put on the new surface, and on the edges those that were on them.
+pub fn Solid.sway(g: Solid, other: Solid, parts: [u32], k: Hide, pieces: [Piece], cell: f32) -> Vec<Target> needs { std.tasks.Tasks } {
+    let movers: Vec<Mover> = []
+    let which: Vec<u32> = Vec.filled(g.leaves.len(), NOTHING)
+    for i in g.first..g.leaves.len() {
+        let l = g.leaves[i]
+        if l.op == .Paint || !holds(parts, l.part) { continue }
+        which[i] = movers.len().to_u32()
+        movers.push(Mover { leaf: i, there: other.leaves[i].back.inverse(), far: 0.0 })
+    }
+    if movers.len() == 0 { return [Target {} for _ in pieces] }
+    let n = k.at.len()
+    let all: Vec<u32> = [i.to_u32() for i in g.first..g.leaves.len()]
+    let ids: Vec<u32> = [i.to_u32() for i in 0..n]
+    let e = cell * 0.01
+    let tol = cell * 0.05
+
+    // How far each part takes what is its own.
+    let own = std.tasks.par_map(ids) { id =>
+        let i = id.to_u64()
+        let on = k.on[i].to_u64()
+        let out = if which[on] == NOTHING { math.Vec3.ZERO } else { g.carry(other, movers[which[on].to_u64()], k.at[i], g.leaf(g.leaves[on], k.at[i]), e) }
+        if which[on] != NOTHING && k.sharp[i] {
+            // An edge belongs to both its sides. Going by one of them, places next to each other would disagree.
+            // Across each side it goes by that side, and along the edge halfway between them.
+            let sum = math.Vec3.ZERO
+            let total: f32 = 0.0
+            let sides: Vec<(math.Vec3, math.Vec3, f32)> = []
+            for m in movers {
+                let reach = cell + g.leaves[m.leaf].blend
+                if g.leaves[m.leaf].bounds.away(k.at[i]) > reach { continue }
+                let d = g.leaf(g.leaves[m.leaf], k.at[i])
+                let w = eased(1.0 - d.abs() / reach)
+                if w == 0.0 { continue }
+                let goes = g.carry(other, m, k.at[i], d, e)
+                sides.push((goes, other.leaf_normal(m.leaf, k.at[i].add(goes), e), w * w))
+                sum = sum.add(goes.scale(w))
+                total += w
+            }
+            if total > 0.0 {
+                out = sum.scale(1.0 / total)
+                let mid = out
+                for _ in 0u64..12 {
+                    for (goes, across, w) in sides { out = out.add(across.scale(across.dot(goes.sub(out)) * w)) }
+                    out = out.add(mid.sub(out).scale(0.05))
+                }
+            }
+        }
+        out
+    }
+    for i in 0..n {
+        let q = which[k.on[i].to_u64()]
+        if q != NOTHING { movers[q.to_u64()].far = most(movers[q.to_u64()].far, own[i].length()) }
+    }
+
+    // Which places are free to follow others, and how many steps the rest are from where another part begins.
+    let free: Vec<bool> = std.tasks.par_map(ids) { id =>
+        let p = k.at[id.to_u64()]
+        let out = false
+        if which[k.on[id.to_u64()].to_u64()] == NOTHING { for m in movers {
+            let reach = m.far * 3.0 + g.leaves[m.leaf].blend
+            if m.far > 0.0 && g.leaves[m.leaf].bounds.away(p) <= reach && g.leaf(g.leaves[m.leaf], p).abs() <= reach { out = true }
+        } }
+        out
+    }
+    let hops: Vec<u32> = Vec.filled(n, HOPS)
+    for i in 0..n { for q in k.first[i]..k.first[i + 1] { if k.on[k.near[q.to_u64()].to_u64()] != k.on[i] { hops[i] = 0 } } }
+    for h in 0u32..HOPS { for i in 0..n { if hops[i] == h { for q in k.first[i]..k.first[i + 1] {
+        let j = k.near[q.to_u64()].to_u64()
+        if hops[j] > h + 1 { hops[j] = h + 1 }
+    } } } }
+
+    let push = own.clone()
+    // A first guess: like the nearest part, less the further away it is.
+    let guess = std.tasks.par_map(ids) { id =>
+        let i = id.to_u64()
+        let out = own[i]
+        if free[i] {
+            let sum = math.Vec3.ZERO
+            let total: f32 = 0.0
+            let much: f32 = 0.0
+            for m in movers {
+                if m.far == 0.0 { continue }
+                let d = g.leaf(g.leaves[m.leaf], k.at[i])
+                let near = eased(1.0 - d.abs() / (m.far * 3.0 + g.leaves[m.leaf].blend))
+                let w = near / (d * d + cell * cell)
+                if w == 0.0 { continue }
+                much = most(much, near)
+                sum = sum.add(g.carry(other, m, k.at[i], d, e).scale(w))
+                total += w
+            }
+            out = if total > 0.0 { sum.scale(much / total) } else { math.Vec3.ZERO }
+        }
+        out
+    }
+    push = move guess
+    let loose: Vec<u32> = [i.to_u32() for i in 0..n if free[i] || (hops[i] < HOPS && which[k.on[i].to_u64()] != NOTHING)]
+    let pull: Vec<f32> = Vec.filled(k.near.len(), 0.0)
+    for i in 0..n { for q in k.first[i].to_u64()..k.first[i + 1].to_u64() { pull[q] = 1.0 / most(k.at[k.near[q].to_u64()].sub(k.at[i]).length(), cell * 0.05) } }
+    let to = [k.at[i].add(push[i]) for i in 0..n]
+    let firm: Vec<u32> = [i.to_u32() for i in 0..n if !(free[i] || hops[i] < HOPS) && push[i] != math.Vec3.ZERO]
+    let set = std.tasks.par_map(firm) { id => g.land(other, k.at[id.to_u64()], push[id.to_u64()], all, k.on[id.to_u64()], k.rims[id.to_u64()], cell) }
+    for q in 0..firm.len() {
+        to[firm[q].to_u64()] = set[q]
+        push[firm[q].to_u64()] = set[q].sub(k.at[firm[q].to_u64()])
+    }
+    // Stretching pulls it off the new surface, and putting it back crumples it a little, so take turns.
+    let folded: Vec<bool> = Vec.filled(n, false)
+    let worst: u64 = 0
+    let asked: Vec<math.Vec3> = Vec.filled(n, math.Vec3.splat(FAR))
+    let bends: Vec<Corners> = [t for t in k.tris if free[t.a.to_u64()] || free[t.b.to_u64()] || free[t.c.to_u64()] || hops[t.a.to_u64()] < HOPS]
+    for turn in 0u64..12 {
+        for _ in 0u64..(if turn == 0 { 80 } else { 6 }) { for id in loose {
+            let i = id.to_u64()
+            let sum = math.Vec3.ZERO
+            let total: f32 = 0.0
+            for q in k.first[i].to_u64()..k.first[i + 1].to_u64() {
+                sum = sum.add(push[k.near[q].to_u64()].scale(pull[q]))
+                total += pull[q]
+            }
+            if total == 0.0 { continue }
+            let want = sum.scale(1.0 / total)
+            if free[i] { push[i] = push[i].add(want.sub(push[i]).scale(if turn == 0 { 1.6 } else { 1.0 })) } else {
+                // The further from the others, the more it goes by its own part.
+                let hold = (if k.sharp[i] { 4.0 } else { 0.3 }) * (1u32 << hops[i]).to_f32() * (if folded[i] { 0.02 } else { 1.0 })
+                push[i] = want.add(own[i].scale(hold)).scale(1.0 / (1.0 + hold))
+            }
+        } }
+        // What hardly moved since the last time ends up in the same place.
+        let put = std.tasks.par_map(loose) { id => if push[id.to_u64()].sub(asked[id.to_u64()]).length() < tol * 0.5 { to[id.to_u64()] } else { g.land(other, k.at[id.to_u64()], push[id.to_u64()], all, NOTHING, k.rims[id.to_u64()], cell) } }
+        for q in 0..loose.len() {
+            if put[q] != to[loose[q].to_u64()] { asked[loose[q].to_u64()] = push[loose[q].to_u64()] }
+            to[loose[q].to_u64()] = put[q]
+            push[loose[q].to_u64()] = put[q].sub(k.at[loose[q].to_u64()])
+        }
+        // Where it is folded over, evenness matters more than what the parts say.
+        let bad: u64 = 0
+        for t in bends {
+            let ids: [u64; 3] = [t.a.to_u64(), t.b.to_u64(), t.c.to_u64()]
+            let a = k.at[ids[1]].sub(k.at[ids[0]]).cross(k.at[ids[2]].sub(k.at[ids[0]]))
+            let b = to[ids[1]].sub(to[ids[0]]).cross(to[ids[2]].sub(to[ids[0]]))
+            if a.dot(b) >= 0.1 * a.length() * b.length() { continue }
+            bad += 1
+            for i in ids { folded[i] = true }
+        }
+        // The last few that stay folded don't get better by waiting.
+        if turn >= 4 && (bad == 0 || bad * 20 > worst * 19) { break }
+        worst = bad
+    }
+
+    // Which way it faces there. A step into a triangle tells the sides of an edge apart, as it did in the first shape.
+    let out: Vec<Target> = []
+    let base: u64 = 0
+    for p in pieces {
+        let count = p.mesh.verts.len()
+        let side: Vec<u32> = Vec.filled(count, NOTHING)
+        for i in 0..p.mesh.tris.len() { for c in [p.mesh.tris[i].a, p.mesh.tris[i].b, p.mesh.tris[i].c] { if side[c.to_u64()] == NOTHING { side[c.to_u64()] = i.to_u32() } } }
+        let own_ids: Vec<u32> = [i.to_u32() for i in 0..count]
+        let lean = std.tasks.par_map(own_ids) { id =>
+            let i = id.to_u64()
+            let there = to[k.place[base + i].to_u64()]
+            let turn = math.Vec3.ZERO
+            if there != p.mesh.verts[i] && side[i] != NOTHING {
+                let t = p.mesh.tris[side[i].to_u64()]
+                let mid = to[k.place[base + t.a.to_u64()].to_u64()].add(to[k.place[base + t.b.to_u64()].to_u64()]).add(to[k.place[base + t.c.to_u64()].to_u64()]).scale(1.0 / 3.0)
+                let (live, d) = other.near(there, mid.sub(there).length() + cell, all)
+                if d.abs() < cell && mid.sub(there).length() > cell * 0.02 {
+                    let a = other.normal(there.add(mid.sub(there).scale(0.1)), live, e)
+                    let b = other.normal(there, live, e)
+                    turn = (if a.dot(b) < 0.998 { a } else { b }).sub(p.mesh.normals[i])
+                }
+            }
+            turn
+        }
+        let by: Vec<math.Vec3> = [to[k.place[base + i].to_u64()].sub(p.mesh.verts[i]) for i in 0..count]
+        out.push(target_of(by, lean))
+        base += count
+    }
+    move out
+}
+
+/// Where a place ends up that is pushed by `push`. `alone` is the part it is on when no other has a say.
+priv fn Solid.land(g: Solid, other: Solid, p: math.Vec3, push: math.Vec3, all: [u32], alone: u32, rims: [u32; 2], cell: f32) -> math.Vec3 {
+    let e = cell * 0.01
+    let tol = cell * 0.05
+    let goes = push.length()
+    let start = p.add(push)
+    if goes == 0.0 && other.value(p, all).abs() < tol * 2.0 { return p }
+    if rims[0] != NOTHING {
+        let (near, _) = other.near(start, goes + cell * 4.0, all)
+        let q = start
+        let off = FAR
+        for _ in 0u64..24 {
+            let d = other.value(q, near)
+            off = d.abs()
+            q = q.sub(other.normal(q, near, e).scale(d))
+            for k in rims { if k != NOTHING { off = most(off, other.to_rim(mut q, near, k.to_u64(), e)) } }
+            if off < tol { break }
+        }
+        if off < tol * 4.0 && q.sub(start).length() <= goes * 1.5 + cell * 8.0 { return q }
+    }
+    let q = start
+    if alone != NOTHING {
+        // Exactly as near to its part as it was.
+        let i = alone.to_u64()
+        let away = g.leaf(g.leaves[i], p)
+        for _ in 0u64..6 {
+            let d = other.leaf(other.leaves[i], q) - away
+            if d.abs() < tol * 0.5 { break }
+            q = q.sub(other.leaf_normal(i, q, e).scale(d))
+        }
+    }
+    let far = goes + cell * 4.0
+    let (near, d) = other.near(q, far + cell, all)
+    // What has gone inside something else can't be seen, and what sticks out would be.
+    if alone != NOTHING && d < tol { return q }
+    other.settle_on(q, near, e, tol, far)
+}

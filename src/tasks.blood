@@ -1,0 +1,341 @@
+/// What the window leaves to the background Kiln: films, pictures, and agents at work. All of it goes on without the
+/// window, so the window never holds anything that would be missed. It only asks how things are.
+namespace kiln
+
+/// How often to see whether there is a background Kiln that someone else started, and to say that the graphics card is
+/// needed here, which holds for a little longer than that.
+const GLANCE_NANOS: u64 = 1_000_000_000
+const FIRST_NANOS: u64 = 150_000_000
+const FIRST_MS: u64 = 400
+
+/// The way to the background Kiln.
+pub struct Office {
+    line: Option<Line> = .None
+    /// Whether it has answered, so that it can be asked for things.
+    greeted: bool = false
+    known: Known = Known {}
+    /// What is still to be asked, and the files that go with that: how they are called there, and where they are.
+    asks: Vec<str> = []
+    files: Vec<(str, str)> = []
+    /// Whether there may be something to know, so that it is worth starting one.
+    eager: bool = false
+    /// When to try next, and when one was started.
+    due: u64 = 0
+    roused: u64 = 0
+    /// When it was last told that someone is at work here.
+    first: u64 = 0
+    /// Jobs that were at work while the window was open.
+    met: Vec<str> = []
+    /// What the window shows.
+    shown: str = ""
+}
+
+/// How long something still takes, as one would say it.
+pub fn time_said(seconds: u64) -> str {
+    if seconds < 10 { return "a few seconds" }
+    if seconds < 90 { return "${(seconds + 5) / 10 * 10} seconds" }
+    if seconds < 5400 { return "${(seconds + 30) / 60} minutes" }
+    let h = (seconds + 900) / 1800
+    if h % 2 == 0 { "${h / 2} hours" } else { "${h / 2}½ hours" }
+}
+
+/// What the card says below the name.
+pub fn Card.line(c: Card) -> str {
+    let far = if c.of > 1 { "${c.done} of ${c.of}" } else { "" }
+    if c.state == "working" && c.is_shared() && c.of > 1 {
+        let names = std.text.join(c.with, " and ")
+        if c.held { return if names.is_empty() { "$far, waits for you" } else { "$far, $names goes on" } }
+        let left = if c.left is .Some(s) { ", ${time_said(s)} left" } else { "" }
+        return "$far${if names.is_empty() { "" } else { " with $names" }}$left${if c.trouble.is_empty() { "" } else { ". ${c.trouble}" }}"
+    }
+    if c.state == "working" && c.is_away() {
+        if !c.note.is_empty() { return if far.is_empty() { c.note.clone() } else { "$far, ${c.note}" } }
+        far = if far.is_empty() { "Working on ${c.on}" } else { "$far on ${c.on}" }
+    }
+    if c.state == "waiting" { return if c.done > 0 { "Waiting, $far" } else { "Waiting" } }
+    if c.state == "stopped" && !c.why.is_empty() { return c.why.clone() }
+    if c.state == "stopped" { return if c.done > 0 && c.of > 1 { "Stopped at $far" } else { "Stopped" } }
+    if c.state == "failed" { return if c.why.is_empty() { "It didn't work" } else { c.why.clone() } }
+    if c.state == "done" { return "Done" }
+    if c.held { return if far.is_empty() { "Waits for you" } else { "$far, waits for you" } }
+    if far.is_empty() { return if c.kind == "film" { "Getting ready" } else { "Working" } }
+    if c.left is .Some(s) { "$far, ${time_said(s)} left" } else { far }
+}
+
+/// Whether the window has a reason to show it: it is at work, or was while the window was open, or belongs to this scene.
+priv fn Home.shows(d: Home, c: Card) -> bool { c.kind != "agent" && (c.is_active() || c.scene == d.path || position_of(d.office.met, c.id) is .Some(_)) }
+
+/// Shows the films and pictures as they are now, the last asked for first, and as many as there is room for.
+pub fn Home.show_jobs(mut d: Home) needs { Window } {
+    let rows: Vec<str> = []
+    let working = ""
+    let k = d.office.known.cards.len()
+    while k > 0 {
+        k -= 1
+        let c = d.office.known.cards[k].clone()
+        if c.is_active() && working != "Kiln" { working = if c.kind != "agent" { "Kiln" } else { c.name.clone() } }
+        if !d.shows(c) || rows.len() >= 4 { continue }
+        let far = if c.of > 0 { c.done.to_f64() / c.of.to_f64() } else { 0.0 }
+        rows.push("{\"id\": ${quote(c.id)}, \"kind\": ${quote(c.kind)}, \"name\": ${quote(c.name)}, \"line\": ${quote(c.line())}, \"state\": ${quote(c.state)}, \"done\": ${number(far)}, \"held\": ${c.held}, \"out\": ${quote(c.out)}}")
+    }
+    let all = "{\"working\": ${quote(working)}, \"jobs\": [${std.text.join(rows, ", ")}]}"
+    if all == d.office.shown { return }
+    d.office.shown = all.clone()
+    Window.jobs(std.bytes.of_str(all))
+}
+
+/// Whether it draws something right now, which it shouldn't while someone moves things here.
+pub fn Office.draws(o: Office) -> bool {
+    for c in o.known.cards { if c.draws() && c.state == "working" { return true } }
+    false
+}
+
+/// How many milliseconds one may look away: less while an answer may come any moment, or a file is on its way.
+pub fn Office.patience(o: Office) -> u32 {
+    if o.line is .Some(l) {
+        if !l.quiet() { return 2 }
+        return if !o.greeted || o.asks.len() > 0 || !o.known.is_idle() { 30 } else { 250 }
+    }
+    if o.eager { 30 } else { 250 }
+}
+
+pub fn Known.is_idle(k: Known) -> bool {
+    for c in k.cards { if c.is_active() { return false } }
+    true
+}
+
+/// Asks for something as soon as that is possible.
+pub fn Office.ask(mut o: Office, what: str) {
+    o.asks.push(what.clone())
+    o.eager = true
+    o.due = 0
+}
+
+/// Wants to hear what this job says from line `from_` on, and no other.
+pub fn Office.listen(mut o: Office, job: str, from_: u64) {
+    o.known.heard = if job.is_empty() { [] } else { [(job.clone(), from_)] }
+    // Lines come along with what is new about a job, so all of it has to be new once more.
+    o.known.now = 0
+    if o.greeted { o.ask(o.known.watch(true)) }
+}
+
+/// Says that someone needs the graphics card here, now and for a moment.
+pub fn Office.need_card(mut o: Office, now: u64) needs { std.sys.Net } {
+    if now < o.first + FIRST_NANOS || !o.greeted || !o.draws() { return }
+    if o.line.take() is .Some(l) {
+        let l = move l
+        l.say("{\"first\": $FIRST_MS}")
+        l.flush()
+        o.first = now
+        o.line = .Some(move l)
+    }
+}
+
+/// Chooses the computer for films and pictures, adds one and chooses it, or forgets one.
+pub fn Home.pick_computer(mut d: Home, how: u32, words: str) needs { Window, std.sys.Fs } fails { Usage, std.sys.IoError } {
+    let k = computers_in(d.memory)
+    if how == 2 { k.remove(words) } else if how == 1 {
+        let parts: Vec<str> = [w.clone() for w in words.lines()]
+        k.add(if parts.len() > 1 { parts[1] } else { "" }, if parts.len() > 0 { parts[0] } else { "" })?
+        k.chosen = k.computers[k.computers.len() - 1].name.clone()
+    } else {
+        if !words.is_empty() { k.check(words)? }
+        k.chosen = words.clone()
+    }
+    k.keep(d.memory)?
+    d.look = 0
+    d.list_computers(1)
+}
+
+/// Shows which computers there are. The command line may add one at any time.
+pub fn Home.list_computers(mut d: Home, now: u64) needs { Window, std.sys.Fs } {
+    if now < d.look { return }
+    d.look = now + GLANCE_NANOS
+    d.computers = computers_in(d.memory)
+    let all = "{\"chosen\": ${quote(d.computers.chosen)}, \"computers\": [${std.text.join([quote(c.name) for c in d.computers.computers], ", ")}]}"
+    if all == d.listed { return }
+    d.listed = all.clone()
+    Window.computers(std.bytes.of_str(all))
+}
+
+/// Finds the background Kiln, or starts it if there is a reason to.
+priv fn Home.reach_out(mut d: Home, now: u64) needs { Window, std.os.Libc, std.sys.Net, std.sys.Fs } {
+    if now < d.office.due { return }
+    d.office.due = now + (if d.office.eager { 30_000_000 } else { GLANCE_NANOS })
+    if std.sys.Fs.exists(socket_of(d.memory)) ?? false {
+        if dial(d.memory) is .Some(l) {
+            let l = move l
+            l.say("{\"hello\": $WIRE}")
+            l.flush()
+            d.office.line = .Some(move l)
+            d.office.greeted = false
+            return
+        }
+    }
+    if d.office.eager && (d.office.roused == 0 || now > d.office.roused + 3_000_000_000) {
+        d.office.roused = now
+        Window.rouse(std.bytes.of_str(d.me), std.bytes.of_str(d.memory))
+    }
+}
+
+/// Takes in one thing that the background Kiln said.
+priv fn Home.heed(mut d: Home, mut s: Showing, a: Args, mut l: Line, w: Word, now: u64) needs { Window, std.sys.Fs } {
+    if w.head.get_view("hello") is .Some(_) {
+        if child(w.head, "understood").as_bool() != .Some(true) {
+            Window.note(std.bytes.of_str("Another version of Kiln is still at work in the background"))
+            l.open = false
+            d.office.due = now + 30_000_000_000
+        } else if child(w.head, "build").as_str() != .Some(build_of(d.me)) && child(w.head, "idle").as_bool() == .Some(true) { l.say("{\"retire\": true}") } else {
+            d.office.greeted = true
+            // First what is new here, so that the answer already knows of it.
+            for x in d.office.asks { l.say(x) }
+            d.office.asks.clear()
+            l.say(d.office.known.watch(true))
+        }
+        return
+    }
+    if child(w.head, "retire").as_bool() == .Some(true) {
+        l.open = false
+        return
+    }
+    if child(w.head, "picture").as_str() is .Some(id) {
+        Window.frame(std.bytes.of_str(id), w.body)
+        return
+    }
+    if child(w.head, "lack").len() > 0 {
+        l.send_files(w.head, d.office.files) catch { std.sys.IoError { path, .. } => Window.note(std.bytes.of_str("$path can't be read")) }
+        return
+    }
+    if child(w.head, "no").as_str() is .Some(why) {
+        // A job that was gone already is just what one wants when it is to be forgotten.
+        if !why.contains("no such job") { Window.note(std.bytes.of_str(why)) }
+        return
+    }
+    let was = d.office.known.cards.clone()
+    let .Some(lines) = d.office.known.learn(w.head) else { return }
+    for x in lines { if x.0 == d.talk.job { d.hear(mut s, x.1) } }
+    if lines.len() > 0 {
+        for h in d.office.known.heard { if h.0 == d.talk.job { d.talk.heard = h.1 } }
+        // Pieces come many times in a second, and are heard again if nobody wrote down that they were.
+        if d.show_heard(s) { d.keep_talk() }
+    }
+    for c in d.office.known.cards {
+        if c.is_active() && position_of(d.office.met, c.id) is .None { d.office.met.push(c.id.clone()) }
+        if c.is_active() || c.id == d.talk.job { continue }
+        for x in was { if x.id == c.id && x.is_active() {
+            if c.kind == "agent" { Window.note(std.bytes.of_str("${c.name} is done with ${scene_name(c.scene)}")) }
+        } }
+    }
+    if d.busy {
+        let c = d.office.known.card(d.talk.job)
+        if c is .Some(x) { if !x.is_active() { d.ended(mut s, a, x, now) } } else if child(w.head, "whole").as_bool() == .Some(true) {
+            // It isn't there, so nobody will ever hear of it again.
+            d.ended(mut s, a, Card { id: d.talk.job.clone(), kind: "agent", name: d.name(), state: "failed", why: "${d.name()} was cut off." }, now)
+        }
+    }
+    d.show_jobs()
+}
+
+/// Says and hears whatever there is to say and hear. Never waits.
+pub fn Home.attend_office(mut d: Home, mut s: Showing, a: Args, now: u64) needs { Gpu, Window, std.os.Libc, std.sys.Net, std.sys.Fs } {
+    let glance = now >= d.look
+    d.list_computers(now)
+    if glance && d.read_roster() { d.show_talk(s) }
+    if glance { d.look_for_denoiser(mut s, a) }
+    let .Some(line) = d.office.line.take() else {
+        d.reach_out(now)
+        return
+    }
+    let l = move line
+    if d.office.greeted {
+        for x in d.office.asks { l.say(x) }
+        d.office.asks.clear()
+    }
+    l.flush()
+    let _ = l.hear()
+    while l.next() is .Some(w) { d.heed(mut s, a, mut l, w, now) }
+    l.flush()
+    if l.open {
+        d.office.line = .Some(move l)
+        return
+    }
+    l.close()
+    d.office.greeted = false
+    // One that leaves has nothing left to do. If it had, or something is still to be asked, there has to be another.
+    d.office.eager = d.office.asks.len() > 0 || !d.office.known.is_idle()
+    d.office.due = std.num.max(d.office.due, now + 30_000_000)
+}
+
+/// What a sheet is to show: what is touched, or all there is. One that walks does so in every direction.
+priv fn Showing.sprite_options(s: Showing) -> Vec<str> {
+    let name: Option<str> = .None
+    if s.touch is .Some(t) { name = .Some(t.name.clone()) }
+    if name is .None { name = only_one(s.plain) }
+    let .Some(n) = name else { return [] }
+    for o in s.scene.objects {
+        if o.name != n { continue }
+        if o.shape is .Plane { return [] }
+        let out: Vec<str> = ["--only", n.clone()]
+        if o.shape is .File(f) && s.scene.files[f].model is .Some(m) && m < s.stage.library.models.len() && s.stage.library.models[m].clips.len() > 0 { for x in ["--directions", "8"] { out.push(x.clone()) } }
+        return out
+    }
+    []
+}
+
+/// How a quick film is made: without rays on this Mac. Other computers may not know that way.
+pub fn quickly(on: str) -> str { if std.os.target() is .MacOs && on.is_empty() { "--fast" } else { "--draft" } }
+
+/// Leaves a film, a picture or a sprite sheet of the scene, as it is now, to the background Kiln.
+pub fn Home.make(mut d: Home, s: Showing, which: u32, now: u64) needs { Window, std.sys.Fs } {
+    let film = which < 2
+    let kind = if film { "film" } else if which == 3 { "sprites" } else { "picture" }
+    if film && !s.job.script.moves {
+        Window.note(std.bytes.of_str("Nothing moves in ${scene_name(d.path)} yet"))
+        return
+    }
+    if film && s.own is .Some(_) { Window.note(std.bytes.of_str("The film shows what the scene’s camera sees. To film from here, choose View, Use This View as Camera.")) }
+    let options: Vec<str> = []
+    if which == 1 { options.push(quickly(d.computers.chosen)) }
+    if kind == "sprites" { options = s.sprite_options() } else if !film {
+        for x in ["--size", "${s.job.width * 2}x${s.job.height * 2}"] { options.push(x.clone()) }
+        if s.job.script.moves { for x in ["--time", number(s.time)] { options.push(x.clone()) } }
+        if s.own is .Some(_) {
+            if s.film is .Some(_) { Window.note("The picture shows what the shot’s camera sees. To take it from here, choose View, Use This View as Camera.") }
+            let v = s.view(now)
+            if s.film is .None { for x in ["--shot", "view ${v.as_shot()} orbit=[0,0] zoom=1 pan=[0,0] roll=0"] { options.push(x.clone()) } }
+        }
+    }
+    try {
+        // It takes its scenes along, as they are now.
+        let doc = if s.film is .Some(_) { gathered(s.plain, s.dir)? } else { s.plain.clone() }
+        let r = recipe_of(kind, d.path, options, doc, s.dir)?
+        if film || kind == "picture" && d.computers.chosen != ALL { r.on = d.computers.chosen.clone() }
+        let out = d.office.known.place_for(r)
+        std.sys.Fs.make_dir_all(folder_of(out))?
+        let recipe = r.text(out)
+        for f in r.files { d.office.files.push(f.clone()) }
+        let id = job_of(recipe)
+        if position_of(d.office.met, id) is .None { d.office.met.push(id.clone()) }
+        if d.office.known.card(id) is .Some(c) && c.state == "done" { Window.note(std.bytes.of_str("${c.name} is that already")) }
+        d.office.ask("{\"want\": $recipe}")
+    } catch { std.sys.IoError { path, .. } => Window.note(std.bytes.of_str("$path can't be used")), Issue { path, message, suggestion } => Window.note(std.bytes.of_str(Issue { path, message, suggestion }.text())) }
+}
+
+/// Stops a job, goes on with it, or forgets it. A picture has nothing to go on with.
+pub fn Home.steer(mut d: Home, how: u32, job: str) {
+    let how = if how == 0 && d.office.known.card(job) is .Some(c) && (c.kind == "picture" || c.kind == "sprites") { 2 } else { how }
+    if how < 3 { d.office.ask("{${quote((["stop", "go", "forget"])[how.to_u64()])}: ${quote(job)}}") }
+}
+
+/// The window is about to go. What is to be asked still has to get there, and with `stop` everything has to end.
+pub fn Home.leave_office(mut d: Home, stop: bool) needs { std.sys.Net, std.sys.Clock } {
+    if stop { for c in d.office.known.cards { if c.is_active() { d.office.asks.push("{\"stop\": ${quote(c.id)}}") } } }
+    if d.office.line.take() is .Some(line) {
+        let l = move line
+        if d.office.greeted { for x in d.office.asks { l.say(x) } }
+        l.push_out()
+        // Hanging up too soon could cut off the last word.
+        if d.office.asks.len() > 0 { let _ = l.wait(500_000_000) }
+        l.close()
+    }
+}

@@ -1,0 +1,192 @@
+/// What the agent does, said so that a person can follow it: each step in a few words, and behind it exactly what the
+/// agent wrote and what Kiln answered. Also the pictures that the two show each other.
+namespace kiln
+
+/// More than this of one value or answer nobody reads.
+const MOST_SHOWN: u64 = 900
+/// How many of the pictures that agents looked at are kept.
+const MOST_SEEN: u64 = 60
+
+priv fn cut(t: str, most: u64) -> str { if t.len() <= most { t.clone() } else { "${t[..std.text.floor_char_boundary(t, most)].trim()} …" } }
+
+/// The changes of a call, one below the other: where, and what is there now instead of what.
+pub fn changes_told(with: std.json.Value, scene: str) -> str {
+    let make = changes_asked(with, "") catch { Issue { .. } => return cut(with.encode(), MOST_SHOWN) }
+    let out: Vec<str> = []
+    for c in make {
+        let at = if c.path.is_empty() { "The whole scene" } else { std.text.join(c.path, " › ") }
+        let was = if c.path.is_empty() { "" } else { (written_at(scene, c.path) ?? "").trim() }
+        let line = if c.text is .Some(t) {
+            let now = t.trim()
+            // A whole thing reads better with one of its settings on each line.
+            let fields = fields_told(parse(now) catch { Issue { .. } => .Null })
+            if !fields.is_empty() { "$at:\n${cut(std.text.join(["  $l" for l in fields.split("\n")], "\n"), MOST_SHOWN)}" } else if !was.is_empty() && was != now && was.len() <= 60 && now.len() <= 60 && !was.contains("\n") { "$at: $was → $now" } else if now.contains("\n") || now.len() > 60 { "$at:\n${cut(now, MOST_SHOWN)}" } else { "$at: $now" }
+        } else { "$at: taken away" }
+        out.push(line)
+    }
+    std.text.join(out, "\n")
+}
+
+/// The fields of something, one below the other.
+priv fn fields_told(v: std.json.Value) -> str {
+    if !v.is_object() { return "" }
+    let out: Vec<str> = []
+    for k in keys_of(v) {
+        let x = child(v, k)
+        out.push("$k: ${cut(x.as_str() ?? laid_out(x, 0), MOST_SHOWN)}")
+    }
+    std.text.join(out, "\n")
+}
+
+/// What a call of a tool was given, as it was. `scene` is what it is about.
+pub fn given_told(tool: str, with: std.json.Value, scene: str) -> str { if tool == "change" { changes_told(with, scene) } else { fields_told(with) } }
+
+priv fn lines_in(all: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..all.len() { if all.at_view(i) is .Some(w) { out.push(w.as_str() ?? "") } }
+    move out
+}
+
+/// What is worth reading of an answer. A whole scene or the guide isn't.
+pub fn answer_told(tool: str, ok: bool, reply: str) -> str {
+    let t = reply.trim()
+    if !ok { return cut(t, MOST_SHOWN) }
+    if tool == "scene" || tool == "guide" || tool == "look" || tool == "compare" || tool == "ask" { return "" }
+    let v = parse(t) catch { Issue { .. } => return cut(t, MOST_SHOWN) }
+    if tool == "light" || tool == "listen" { return cut(std.text.join(lines_in(child(v, "said")), "\n"), MOST_SHOWN) }
+    if tool != "change" && tool != "check" { return cut(fields_told(v), MOST_SHOWN) }
+    let out = lines_in(child(v, "warnings"))
+    if out.is_empty() && tool == "check" { return "Nothing looks wrong." }
+    cut(std.text.join(out, "\n"), MOST_SHOWN)
+}
+
+/// What a step was, in a few words. `did` is what a change did.
+pub fn step_told(tool: str, with: std.json.Value, ok: bool, did: str) -> str {
+    let name = said(words_in(child(with, "name")))
+    if !ok { return if tool == "change" { "Couldn't change the scene" } else if tool == "look" { "Couldn't take a picture" } else if tool == "compare" { "Couldn't compare" } else if tool == "light" { "Couldn't follow the light" } else if tool == "check" { "Couldn't check the movement" } else if tool == "listen" { "Couldn't listen" } else if tool == "inspect" { "Couldn't check $name" } else if tool == "ask" { "Couldn't ask" } else if tool == "film" { "Couldn't make it" } else { "Couldn't use ${said(tool)}" } }
+    if tool == "change" { return did.clone() }
+    if tool == "scene" { return "Read the scene" }
+    if tool == "guide" { return "Read the guide: ${words_in(child(with, "about"))}" }
+    if tool == "inspect" { return "Checked $name" }
+    if tool == "film" { return if child(with, "sprites").is_object() { "Asked for a sprite sheet" } else if child(with, "picture").as_bool() == .Some(true) { "Asked for a picture" } else { "Asked for a film" } }
+    if tool == "check" { return "Checked the movement" }
+    if tool == "listen" { return "Listened to it" }
+    if tool == "light" {
+        let about = words_in(child(with, "object"))
+        return "Looked where the light${if !about.is_empty() { " on ${said(about)}" } else if child(with, "pixel").len() > 0 { " of one spot" } else { "" }} comes from"
+    }
+    if tool == "compare" { return if words_in(child(with, "since")) == "start" { "Compared with how it was at first" } else { "Compared with how it was before" } }
+    if tool == "look" {
+        let only = words_in(child(with, "only"))
+        let close = words_in(child(with, "crop"))
+        if !close.is_empty() { return "Looked closely at ${said(close)}${if child(with, "time").as_f64() is .Some(t) { ", ${number(t)} s in" } else { "" }}" }
+        let more = if child(with, "sheet").as_bool() == .Some(true) { " from four sides" } else if child(with, "strip").as_f64() is .Some(n) { " at ${n.to_u64()} moments" } else if !words_in(child(with, "from")).is_empty() { " from another side" } else { "" }
+        return "Looked${if only.is_empty() { "" } else { " at ${said(only)}" }}$more${if child(with, "time").as_f64() is .Some(t) { ", ${number(t)} s in" } else { "" }}"
+    }
+    said(tool)
+}
+
+// ---- What its program writes while it is still thinking or speaking.
+
+/// A piece of a sentence that isn't finished, as "thought" or "mate" and the piece, or "tool" and its name. Nothing if the
+/// line is something else, and "" if nobody needs it.
+pub fn piece_in(line: str) -> Option<(str, str)> {
+    if !line.contains("\"stream_event\"") && !line.contains("\"thinking_tokens\"") { return .None }
+    let v = parse(line) catch { Issue { .. } => return .None }
+    let kind = words_in(child(v, "type"))
+    if kind == "system" && words_in(child(v, "subtype")) == "thinking_tokens" { return .Some(("", "")) }
+    if kind != "stream_event" { return .None }
+    let e = child(v, "event")
+    if child(v, "parent_tool_use_id").is_null() {
+        let d = child(e, "delta")
+        let what = words_in(child(d, "type"))
+        if what == "thinking_delta" { return .Some(("thought", words_in(child(d, "thinking")))) }
+        if what == "text_delta" { return .Some(("mate", words_in(child(d, "text")))) }
+        let b = child(e, "content_block")
+        if words_in(child(b, "type")) == "tool_use" { return .Some(("tool", words_in(child(b, "name")).replace("mcp__kiln__", ""))) }
+    }
+    .Some(("", ""))
+}
+
+/// Puts a piece behind those that wait, together with the last one if that goes on.
+pub fn add_piece(mut all: Vec<(str, str)>, p: (str, str)) {
+    if p.0.is_empty() || p.1.is_empty() { return }
+    let n = all.len()
+    if n > 0 && all[n - 1].0 == p.0 && p.0 != "tool" { all[n - 1].1 = "${all[n - 1].1}${p.1}" } else { all.push((p.0.clone(), p.1.clone())) }
+}
+
+pub fn piece_line(p: (str, str)) -> str { "{\"type\": \"piece\", \"kind\": ${quote(p.0)}, \"text\": ${quote(p.1)}}" }
+
+// ---- Pictures.
+
+/// A line with the pictures in it put into files in `folder`, and only their places left. Without a folder they are gone.
+pub fn with_pictures_apart(line: str, folder: str) -> str needs { std.sys.Fs } {
+    if line.len() < 2_000 { return line.clone() }
+    let out = std.bytes.Bytes.new()
+    let mark = "\"data\":"
+    let rest: str = line.clone()
+    loop {
+        let from = rest.find(mark) catch { std.NotFound { .. } => break }
+        let at = from + mark.len()
+        if rest[at..].starts_with(" ") { at += 1 }
+        if !rest[at..].starts_with("\"") {
+            out.push_str(rest[..at])
+            rest = rest[at..].clone()
+            continue
+        }
+        out.push_str(rest[..at + 1])
+        rest = rest[at + 1..].clone()
+        let end = rest.find("\"") ?? rest.len()
+        if end < 1_000 { out.push_str(rest[..end]) } else if !folder.is_empty() { out.push_str(kept_picture(rest[..end], folder)) }
+        rest = rest[end..].clone()
+    }
+    out.push_str(rest)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Writes a picture down, and gives where. Old ones make room for it.
+priv fn kept_picture(data: str, folder: str) -> str needs { std.sys.Fs } {
+    try {
+        let b = std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard)?
+        let to = "$folder/${digest_of(b, 16)}.png"
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write_atomic(to, b)?
+        let all: Vec<(i64, str)> = []
+        for e in std.sys.Fs.list(folder)? { if e.name.ends_with(".png") { all.push((std.sys.Fs.stat("$folder/${e.name}")?.modified.ns, "$folder/${e.name}")) } }
+        all.sort_by() { x, y => x.0.cmp(y.0) }
+        if all.len() > MOST_SEEN { for x in all[..all.len() - MOST_SEEN] { std.sys.Fs.remove(x.1)? } }
+        to
+    } catch { _ => "" }
+}
+
+priv fn is_jpeg(b: [u8]) -> bool { b.len() > 2 && b[0] == 255 && b[1] == 216 }
+
+/// A picture as MCP has it, or nothing if it can't be read.
+pub fn picture_part(path: str) -> str needs { std.sys.Fs } {
+    let b = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return "" }
+    "{\"type\": \"image\", \"mimeType\": \"${if is_jpeg(b) { "image/jpeg" } else { "image/png" }}\", \"data\": \"${std.enc.base64_str(b, .Standard)}\"}"
+}
+
+/// Words with pictures, as Claude Code reads them from its standard input.
+pub fn input_with(words: str, pictures: [str]) -> str needs { std.sys.Fs } {
+    let parts: Vec<str> = []
+    for p in pictures {
+        let b = std.sys.Fs.read(p) catch { std.sys.IoError { .. } => continue }
+        parts.push("{\"type\": \"image\", \"source\": {\"type\": \"base64\", \"media_type\": \"${if is_jpeg(b) { "image/jpeg" } else { "image/png" }}\", \"data\": \"${std.enc.base64_str(b, .Standard)}\"}}")
+    }
+    parts.push("{\"type\": \"text\", \"text\": ${quote(words)}}")
+    "{\"type\": \"user\", \"message\": {\"role\": \"user\", \"content\": [${std.text.join(parts, ", ")}]}}\n"
+}
+
+/// How a picture stands in the words that wait for an agent at work.
+const PICTURE_MARK: str = "[picture] "
+
+/// Those words without the pictures, and the pictures.
+pub fn parted_mail(all: str) -> (str, Vec<str>) {
+    let words: Vec<str> = []
+    let pictures: Vec<str> = []
+    for l in all.split("\n") { if l.starts_with(PICTURE_MARK) { pictures.push(l[PICTURE_MARK.len()..].clone()) } else { words.push(l.clone()) } }
+    (std.text.join(words, "\n"), pictures)
+}
+
+pub fn mail_with(words: str, pictures: [str]) -> str { "$words${std.text.join(["\n$PICTURE_MARK$p" for p in pictures], "")}" }

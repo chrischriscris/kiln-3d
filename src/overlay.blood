@@ -1,0 +1,546 @@
+/// Titles and fades of a film in the window: how they show while someone works on it, and hands that write, move and trim
+/// titles, take them elsewhere in the picture, and have shots fade. What they are comes from `titles.blood`.
+namespace kiln
+
+/// What is wanted by `held` of a `TITLING`: number `x` picked, or none if that is below 0; moved by `y` seconds, or by its
+/// start if `dx` is 1 or its end if that is 2; a new one; the words said for the one in hand; its size `x`, and the place
+/// that the words name. It is for good once `dy` is 1.
+const PICK_TITLE: u32 = 0
+const MOVE_TITLE: u32 = 1
+const ADD_TITLE: u32 = 2
+const TITLE_WORDS: u32 = 3
+const TITLE_SIZE: u32 = 4
+const TITLE_PLACE: u32 = 5
+
+const LEAST_TITLE: f64 = 0.2
+/// A title in the picture stops at its middle when it is as near as this, as a share of the picture.
+const SNAP_TITLE: f64 = 0.012
+/// How far around a title a hand still has it, in points.
+const AROUND_TITLE: f32 = 8.0
+/// The shot that goes out is this wide while hands or the film are on the way.
+const BELOW_WIDE: u32 = 640
+/// As many rows of titles there are at most. More at the same time share the last.
+const TITLE_ROWS: u64 = 3
+/// How long the film takes to go black, if there is time.
+const LAST_FADE: f64 = 1.0
+
+/// The picture of the shot before, for as long as the next one fades in over it: of which moment of the film, or just the
+/// last one that showed.
+pub struct Under { cut: u64, time: Option<f64>, wide: u32, tall: u32, pixels: Vec<u8> }
+
+/// A title that a hand has: which, what the file said of its time, and where it stood in the picture.
+pub struct InHand { which: u64, at: f64 = 0.0, length: f64 = 0.0, x: f32 = 0.0, y: f32 = 0.0, across: f64 = 0.0, up: f64 = 0.0, mid_x: f64 = 0.0, mid_y: f64 = 0.0, align: str = "" }
+
+// ---- How it shows.
+
+/// What part of the window the film has: from the left, from the top, and how wide and tall. The rest is more of the scene.
+pub fn Showing.film_room(s: Showing) -> (f32, f32, f32, f32) {
+    let k = s.job.width.to_f32() / s.job.height.to_f32() / s.aspect()
+    if k <= 1.0 { ((1.0 - k) * 0.5, 0.0, k, 1.0) } else { (0.0, (1.0 - 1.0 / k) * 0.5, 1.0, 1.0 / k) }
+}
+
+/// Has the pictures ready that go over and below that of this moment. It takes the film on the graphics card, so there may
+/// be no still picture in the making.
+pub fn Showing.ready_over(mut s: Showing) needs { Gpu, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    let .Some(r) = s.film.take() else { return }
+    let r = move r
+    let resting = !s.due && s.playing is .None
+    let (w, h) = s.size(0.0)
+    let room = s.film_room()
+    let made = false
+    for i in 0..r.titles.len() {
+        if r.titles[i].strength(s.time, r.fps) is .None { continue }
+        // A scene that moves may take a while, so it is smaller until it rests.
+        let less: f32 = if !resting && r.titles[i].words.is_empty() && r.titles[i].job.script.moves { 0.4 } else { 1.0 }
+        let wide = std.num.max((room.2 * w.to_f32() * less + 0.5).to_u32(), 8)
+        let tall = std.num.max((room.3 * h.to_f32() * less + 0.5).to_u32(), 8)
+        if r.titles[i].kept is .Some(k) && r.titles[i].job.width == wide && r.titles[i].job.height == tall && k.0 == r.titles[i].moment_in(s.time) { continue }
+        let like = r.titles[i].job.twin()
+        like.width = wide
+        like.height = tall
+        like.crop = .None
+        like.quality = if s.light == VIEW_FILM { .Fast } else { .Draft }
+        r.titles[i].kept = .None
+        s.stage.stamp(mut r.titles[i], like, s.time)?
+        made = true
+    }
+    let k = s.shot
+    if k > 0 && r.faded_in(k, s.time) is .Some(_) && !r.cuts[k - 1].black {
+        let there = s.cutter.below is .Some(b) && b.cut + 1 == k
+        let exact = there && (if s.cutter.below is .Some(b) { b.time == .Some(s.time) } else { false })
+        if !there || resting && !exact {
+            let time = r.cuts[k - 1].from_ + s.time - r.cuts[k - 1].start
+            let less = if resting { 1.0f32 } else { std.f32.min(BELOW_WIDE.to_f32() / std.num.max(w, h).to_f32(), 1.0) }
+            let j = r.cuts[k - 1].job.twin()
+            let (_, _, v) = s.stage.moment(j, time)?
+            let shape = j.width.to_f32() / j.height.to_f32()
+            j.width = std.num.max((w.to_f32() * less).to_u32() / 8, 1) * 8
+            j.height = std.num.max((h.to_f32() * less).to_u32() / 8, 1) * 8
+            j.view = .Some(v.in_shape(shape, w.to_f32() / h.to_f32()))
+            j.quality = if s.light == VIEW_FILM { .Fast } else { .Draft }
+            j.frame = .None
+            let around = s.stage.around
+            let p = s.stage.take(j, time)?
+            s.stage.around = .None
+            s.stage.set_aside = around
+            s.cutter.below = .Some(Under { cut: k - 1, time: if resting { .Some(s.time) } else { .None }, wide: j.width, tall: j.height, pixels: move p.pixels })
+            made = true
+        }
+    }
+    s.film = .Some(move r)
+    if !made { return }
+    // Figures were posed for that, and the graphics card has another world now.
+    if s.posed {
+        let (scene, world, _) = s.stage.moment(s.job, s.scene_time())?
+        s.scene = move scene
+        s.world = move world
+    }
+    s.unsent = true
+    s.was = .None
+    s.still = .None
+}
+
+/// Makes the picture of a shot into that of the film.
+pub fn Showing.lay_over(mut s: Showing, mut px: Vec<u8>, w: u32, h: u32) needs { std.tasks.Tasks } {
+    let .Some(r) = s.film else { return }
+    let k = s.shot
+    if k >= r.cuts.len() || px.len() != w.to_u64() * h.to_u64() * 4 { return }
+    if r.faded_in(k, s.time) is .Some(much) {
+        if k == 0 || r.cuts[k - 1].black { fade_over(mut px, [], much) } else if s.cutter.below is .Some(b) && b.cut + 1 == k { if b.wide == w && b.tall == h { fade_over(mut px, b.pixels, much) } else { fade_over(mut px, in_size(b.pixels, b.wide, b.tall, w, h), much) } }
+    }
+    // The last picture of this shot stays below the next, which has no time to make its own while the film plays.
+    if s.playing is .Some(_) && k + 1 < r.cuts.len() && r.cuts[k + 1].fade > 0.0 && r.cuts[k + 1].start - s.time < 0.25 { s.cutter.below = .Some(Under { cut: k, time: .None, wide: w, tall: h, pixels: px.clone() }) }
+    let room = s.film_room()
+    for t in r.titles {
+        let much = t.strength(s.time, r.fps) ?? continue
+        if t.kept is .Some(q) { q.1.press_on(mut px, (w, h), (room.0 * w.to_f32(), room.1 * h.to_f32()), room.2 * w.to_f32() / t.job.width.to_f32(), much) }
+    }
+}
+
+/// A picture in another size.
+pub fn in_size(px: [u8], w: u32, h: u32, wide: u32, tall: u32) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out: Vec<u8> = Vec.filled(wide.to_u64() * tall.to_u64() * 4, 0)
+    if w == 0 || h == 0 || px.len() < w.to_u64() * h.to_u64() * 4 { return out }
+    let (kx, ky) = (w.to_f32() / wide.to_f32(), h.to_f32() / tall.to_f32())
+    std.tasks.par_for_chunks_mut(mut out, wide.to_u64() * 4) { y, row =>
+        let v = std.f32.clamp((y.to_f32() + 0.5) * ky - 0.5, 0.0, h.to_f32() - 1.0)
+        let y0 = v.to_u64()
+        let (a, b) = (y0 * w.to_u64(), std.num.min(y0 + 1, h.to_u64() - 1) * w.to_u64())
+        let fy = v - y0.to_f32()
+        for x in 0..wide.to_u64() {
+            let u = std.f32.clamp((x.to_f32() + 0.5) * kx - 0.5, 0.0, w.to_f32() - 1.0)
+            let x0 = u.to_u64()
+            let x1 = std.num.min(x0 + 1, w.to_u64() - 1)
+            let fx = u - x0.to_f32()
+            for i in 0u64..4 {
+                let top = px[(a + x0) * 4 + i].to_f32() * (1.0 - fx) + px[(a + x1) * 4 + i].to_f32() * fx
+                let low_ = px[(b + x0) * 4 + i].to_f32() * (1.0 - fx) + px[(b + x1) * 4 + i].to_f32() * fx
+                row[x * 4 + i] = (top * (1.0 - fy) + low_ * fy + 0.5).to_u8()
+            }
+        }
+    }
+    out
+}
+
+/// Puts a stamp on a picture where that shows more than the stamp was made for, or in another size: the corner of what it
+/// was made for is at `corner`, and one of its pixels is `k` of the picture's.
+pub fn Stamp.press_on(q: Stamp, mut px: Vec<u8>, size: (u32, u32), corner: (f32, f32), k: f32, much: f32) needs { std.tasks.Tasks } {
+    if q.wide == 0 || q.tall == 0 || !(k > 0.0) { return }
+    let (left, top) = (corner.0 + q.x.to_f32() * k, corner.1 + q.y.to_f32() * k)
+    // Where a pixel is a pixel it has to stay sharp.
+    let even = (k - 1.0).abs() < 0.004
+    if even {
+        left = std.f32.round(left)
+        top = std.f32.round(top)
+    }
+    let k = if even { 1.0 } else { k }
+    let (qw, qh) = (q.wide.to_i64(), q.tall.to_i64())
+    let first = std.f32.max(std.f32.floor(left), 0.0).to_u64()
+    let end = std.f32.clamp(std.f32.ceil(left + q.wide.to_f32() * k), 0.0, size.0.to_f32()).to_u64()
+    let m = std.f32.clamp(much, 0.0, 1.0) / 255.0
+    std.tasks.par_for_chunks_mut(mut px, size.0.to_u64() * 4) { y, out =>
+        let v = (y.to_f32() + 0.5 - top) / k - 0.5
+        if v > -1.0 && v < q.tall.to_f32() {
+            let y0 = std.f32.floor(v)
+            let fy = v - y0
+            for x in first..end {
+                let u = (x.to_f32() + 0.5 - left) / k - 0.5
+                let x0 = std.f32.floor(u)
+                let fx = u - x0
+                let sum: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+                for c in 0i64..4 {
+                    let (cx, cy) = (x0.to_i64() + c % 2, y0.to_i64() + c / 2)
+                    let share = (if c % 2 == 1 { fx } else { 1.0 - fx }) * (if c / 2 == 1 { fy } else { 1.0 - fy })
+                    if share <= 0.0 || cx < 0 || cy < 0 || cx >= qw || cy >= qh { continue }
+                    let at = ((cy * qw + cx) * 4).to_u64()
+                    let a = q.pixels[at + 3].to_f32() * share
+                    for i in 0u64..3 { sum[i] += q.pixels[at + i].to_f32() * a }
+                    sum[3] += a
+                }
+                let a = sum[3] * m
+                if a <= 0.0 { continue }
+                let p = x * 4
+                let below = out[p + 3].to_f32() / 255.0 * (1.0 - a)
+                for i in 0u64..3 { out[p + i] = std.f32.min((sum[i] / sum[3] * a + out[p + i].to_f32() * below) / (a + below) + 0.5, 255.0).to_u8() }
+                out[p + 3] = std.f32.min((a + below) * 255.0 + 0.5, 255.0).to_u8()
+            }
+        }
+    }
+}
+
+/// What is known of the pictures of a film goes on with the next one, as far as that is the same.
+pub fn Montage.go_on_from(mut r: Montage, move old: Montage) {
+    let old = move old
+    for i in 0..std.num.min(r.titles.len(), old.titles.len()) {
+        if old.titles[i].kept is .None || r.titles[i].job.script.doc.encode() != old.titles[i].job.script.doc.encode() { continue }
+        r.titles[i].job.width = old.titles[i].job.width
+        r.titles[i].job.height = old.titles[i].job.height
+        r.titles[i].kept = old.titles[i].kept.take()
+    }
+}
+
+// ---- What the window knows of them.
+
+/// What a title goes by in its file: its name, or its number if it has none there.
+priv fn title_key(doc: std.json.Value, i: u64) -> str {
+    let name = text(child_at(child(doc, "titles"), i), .Null, "name")
+    if name.is_empty() { "$i" } else { name }
+}
+pub fn title_index(doc: std.json.Value, key: str) -> Option<u64> { try { Option.Some(item_index(child(doc, "titles"), key)?) } catch { Issue { .. } => .None } }
+
+/// The title that is picked: one is in hand like any other part of the film.
+pub fn Showing.title_in_hand(s: Showing) -> Option<u64> {
+    if s.film is .None || s.subject.len() != 2 || s.subject[0] != "titles" { return .None }
+    title_index(s.plain, s.subject[1])
+}
+
+/// Which row each title has on the strip, so that none lies over another as long as there are enough of them.
+pub fn title_rows(all: [(f64, f64)]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..all.len() {
+        let row = 0u64
+        while row + 1 < TITLE_ROWS {
+            let free = true
+            for k in 0..i { if out[k] == row && all[k].0 < all[i].0 + all[i].1 - 1.0e-6 && all[i].0 < all[k].0 + all[k].1 - 1.0e-6 { free = false } }
+            if free { break }
+            row += 1
+        }
+        out.push(row)
+    }
+    out
+}
+
+/// The titles as the window wants to hear of them, with what goes with the picked one.
+pub fn Showing.titles_told(s: Showing) -> str {
+    let .Some(r) = s.film else { return "" }
+    let when: Vec<(f64, f64)> = [(t.at, t.length) for t in r.titles if !t.caption]
+    let rows = title_rows(when)
+    let all: Vec<str> = ["{\"words\": ${quote(if r.titles[i].words.is_empty() { said(r.titles[i].name) } else { r.titles[i].words.replace("\n", " ") })}, \"at\": ${number(r.titles[i].at)}, \"long\": ${number(r.titles[i].length)}, \"row\": ${rows[i]}, \"scene\": ${r.titles[i].words.is_empty()}}" for i in 0..r.titles.len() if !r.titles[i].caption]
+    let rest: str = ""
+    if s.title_in_hand() is .Some(k) && k < r.titles.len() {
+        let t = child_at(child(s.as_shown(), "titles"), k)
+        let (place, _, _) = place_named(child(t, "place"))
+        rest = ", \"title\": {\"which\": $k, \"words\": ${quote(text(t, .Null, "text"))}, \"size\": ${number(child(t, "size").as_f64() ?? 0.09)}, \"place\": ${quote(place ?? "")}, \"scene\": ${r.titles[k].words.is_empty()}, \"fresh\": ${s.cutter.fresh}}"
+    }
+    "\"titles\": [${std.text.join(all, ", ")}]$rest"
+}
+
+/// Where a title is in the window, from the left and the top to the right and the bottom.
+priv fn Showing.title_box(s: Showing, t: Title) -> Option<(f32, f32, f32, f32)> {
+    let room = s.film_room()
+    // Some letters hang below their line.
+    let b: Vec<f64> = if t.spot.len() == 4 { [t.spot[0], t.spot[1], t.spot[2], t.spot[3] + letter_size(t).to_f64() * 0.2] } else if t.kept is .Some(k) && k.1.wide > 0 {
+        let (w, h) = (t.job.width.to_f64(), t.job.height.to_f64())
+        [k.1.x.to_f64() / w, k.1.y.to_f64() / h, (k.1.x + k.1.wide).to_f64() / w, (k.1.y + k.1.tall).to_f64() / h]
+    } else { return .None }
+    .Some((room.0 + b[0].to_f32() * room.2, room.1 + b[1].to_f32() * room.3, room.0 + b[2].to_f32() * room.2, room.1 + b[3].to_f32() * room.3))
+}
+
+/// The topmost title at a place in the window.
+pub fn Showing.title_at(s: Showing, x: f32, y: f32) -> Option<u64> {
+    let .Some(r) = s.film else { return .None }
+    let (dx, dy) = (AROUND_TITLE * s.density / s.width.to_f32(), AROUND_TITLE * s.density / s.height.to_f32())
+    let room = s.film_room()
+    let n = r.titles.len()
+    for q in 0..n {
+        let i = n - 1 - q
+        if r.titles[i].caption || (r.titles[i].strength(s.time, r.fps) ?? 0.0) < 0.02 { continue }
+        let .Some(b) = s.title_box(r.titles[i]) else { continue }
+        if x < b.0 - dx || x > b.2 + dx || y < b.1 - dy || y > b.3 + dy { continue }
+        // One sees through a scene where nothing is, and a hand reaches through as well.
+        if r.titles[i].words.is_empty() && r.titles[i].kept is .Some(k) {
+            let at = (((x - room.0) / room.2 * r.titles[i].job.width.to_f32()).to_i64() - k.1.x.to_i64(), ((y - room.1) / room.3 * r.titles[i].job.height.to_f32()).to_i64() - k.1.y.to_i64())
+            if at.0 < 0 || at.1 < 0 || at.0 >= k.1.wide.to_i64() || at.1 >= k.1.tall.to_i64() || k.1.pixels[((at.1 * k.1.wide.to_i64() + at.0) * 4 + 3).to_u64()] < 40 { continue }
+        }
+        return .Some(i)
+    }
+    .None
+}
+
+/// Draws the line around the title in hand, or takes it away.
+pub fn Showing.mark_title(mut s: Showing, well: bool) needs { Window } {
+    s.marked = well
+    let box_: Option<(f32, f32, f32, f32)> = if s.playing is .None && s.title_in_hand() is .Some(k) && s.film is .Some(r) && k < r.titles.len() && r.titles[k].strength(s.time, r.fps) is .Some(_) { s.title_box(r.titles[k]) } else { .None }
+    let .Some(b) = box_ else {
+        if s.cutter.lined { s.unmark() }
+        s.marked = well
+        s.cutter.lined = false
+        return
+    }
+    let (dx, dy) = (AROUND_TITLE * s.density / s.width.to_f32(), AROUND_TITLE * s.density / s.height.to_f32())
+    let b = (b.0 - dx, b.1 - dy, b.2 + dx, b.3 + dy)
+    let .Some(g) = s.grid_for(b, well) else { return }
+    let in_: Vec<bool> = []
+    for y in 0..g.h {
+        let v = g.y0 + (y.to_f32() + 0.5) / g.h.to_f32() * (g.y1 - g.y0)
+        for x in 0..g.w {
+            let u = g.x0 + (x.to_f32() + 0.5) / g.w.to_f32() * (g.x1 - g.x0)
+            in_.push(u > b.0 && u < b.2 && v > b.1 && v < b.3)
+        }
+    }
+    s.draw_outline(in_, g, false)
+    s.cutter.lined = true
+}
+
+// ---- Hands on them.
+
+/// Takes a title in hand, and goes to where one can read it if it isn't there now.
+pub fn Showing.pick_title(mut s: Showing, k: u64, now: u64) needs { Window } {
+    let there: Option<(bool, f64)> = if s.film is .Some(r) && k < r.titles.len() {
+        let t = r.titles[k]
+        .Some(((t.strength(s.time, r.fps) ?? 0.0) > 0.6, std.f64.min(t.at + std.f64.min(std.f64.max(t.fade, t.arrives), t.length * 0.5), std.f64.max(r.duration - 1.0 / r.fps, 0.0))))
+    } else { .None }
+    let .Some((seen, time)) = there else { return }
+    if !s.sound_in_hand().is_empty() { let _ = s.drop_sound() }
+    s.cutter.picked = .None
+    s.cutter.fresh = false
+    s.subject = ["titles", title_key(s.plain, k)]
+    if !seen { s.go_to(time, now) }
+    s.marked = false
+    s.stir()
+}
+
+/// Lets go of a title. Gives whether there was one in hand.
+pub fn Showing.drop_title(mut s: Showing) -> bool {
+    s.cutter.carried = .None
+    if s.title_in_hand() is .None { return false }
+    s.subject = ["render"]
+    s.marked = false
+    s.stir()
+    true
+}
+
+/// What to call a title in the menu.
+priv fn Showing.title_name(s: Showing, k: u64) -> str {
+    let t = child_at(child(s.plain, "titles"), k)
+    let words = text(t, .Null, "text")
+    let name = if words.is_empty() { said(title_key(s.plain, k)) } else { first_words(words) }
+    if name.is_empty() { "Title" } else { "“$name”" }
+}
+
+/// Does what hands want of the titles.
+pub fn Showing.attend_titles(mut s: Showing, e: Deed, words: str, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let trying = e.held == MOVE_TITLE || e.held == TITLE_WORDS || e.held == TITLE_SIZE
+    let sure = e.dy > 0.5 || !trying
+    if !trying { s.settle_trial(a, now, true) }
+    let n = child(s.plain, "titles").len()
+    if e.held == ADD_TITLE {
+        s.put_title(a, now)
+        return
+    }
+    if e.held == PICK_TITLE {
+        if e.x < 0.0 { let _ = s.drop_title() } else if e.x.to_u64() < n { s.pick_title(e.x.to_u64(), now) }
+        return
+    }
+    if e.held == MOVE_TITLE {
+        if e.x >= 0.0 && e.x.to_u64() < n { s.shift_title(e.x.to_u64(), e.y.to_f64(), e.dx.to_u32(), sure, a, now) }
+        return
+    }
+    let .Some(k) = s.title_in_hand() else { return }
+    let key = title_key(s.plain, k)
+    let name = s.title_name(k)
+    let make: Vec<Change> = []
+    if e.held == TITLE_WORDS {
+        // Nothing at all is no title, so the last words stay until there are others.
+        if !words.trim().is_empty() && (!sure || words != text(child_at(child(s.plain, "titles"), k), .Null, "text")) { make.push(change(["titles", key.clone(), "text"], quote(words))) }
+        if sure { s.cutter.fresh = false }
+    } else if e.held == TITLE_SIZE { make.push(change(["titles", key.clone(), "size"], number(tidy(std.f64.clamp(e.x.to_f64(), 0.01, 1.0), 3)))) } else if e.held == TITLE_PLACE && position_of(TITLE_PLACES, words) is .Some(_) {
+        make.push(change(["titles", key.clone(), "place"], quote(words)))
+        // The side that it was set for belongs to the place that it had.
+        if !child(child_at(child(s.plain, "titles"), k), "align").is_null() { make.push(Change { path: ["titles", key.clone(), "align"], text: .None }) }
+    }
+    s.do_title(if e.held == TITLE_WORDS { "Write Title" } else if e.held == TITLE_SIZE { "Resize $name" } else { "Move $name" }, move make, sure, a, now)
+}
+
+/// Tries a change of a title out, or makes it for good.
+priv fn Showing.do_title(mut s: Showing, name: str, move make: Vec<Change>, sure: bool, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    s.marked = false
+    if !sure {
+        if !make.is_empty() { s.try_out(name, "", move make, now) }
+        return
+    }
+    s.trial = .None
+    if make.is_empty() { s.redraft([], now) } else { let _ = s.make(name, "", make, a, now) }
+    s.stir()
+}
+
+/// Puts words over the film at the moment that shows, to be written right away.
+priv fn Showing.put_title(mut s: Showing, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let list = child(s.plain, "titles")
+    let taken: Vec<str> = [text(child_at(list, i), .Null, "name") for i in 0..list.len()]
+    let name = free_name(taken, "title")
+    let long = if s.film is .Some(r) { r.duration } else { return }
+    let at = tidy(std.f64.max(std.f64.min(s.time, long - 1.0), 0.0), 2)
+    let entry = "{\"name\": ${quote(name)}, \"text\": \"Title\", \"at\": ${number(at)}, \"length\": ${number(tidy(std.f64.clamp(long - at, LEAST_TITLE, WORDS_STAY), 2))}}"
+    if !s.make("Add Title", "", [if list.is_array() { change(["titles", name.clone()], entry) } else { change(["titles"], "[\n    $entry\n  ]") }], a, now) { return }
+    if title_index(s.plain, name) is .Some(k) {
+        s.pick_title(k, now)
+        s.cutter.fresh = true
+    }
+}
+
+/// Moves a title by so many seconds, or only its start (`part` 1) or its end (2).
+priv fn Showing.shift_title(mut s: Showing, k: u64, by: f64, part: u32, sure: bool, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    // Until a hand lets go, all is from where the title was when it came.
+    let held = s.cutter.carried is .Some(c) && c.which == k && c.length > 0.0
+    if !held {
+        s.settle_trial(a, now, true)
+        if s.film is .Some(r) && k < r.titles.len() { s.cutter.carried = .Some(InHand { which: k, at: r.titles[k].at, length: r.titles[k].length }) }
+        s.pick_title(k, now)
+    }
+    let (at, length) = if s.cutter.carried is .Some(c) { (c.at, c.length) } else { return }
+    let long = if s.film is .Some(r) { r.duration } else { return }
+    let (new_at, new_long) = (at, length)
+    if part == 0 { new_at = std.f64.clamp(at + by, 0.0, std.f64.max(long - LEAST_TITLE, 0.0)) } else if part == 1 {
+        new_at = std.f64.clamp(at + by, 0.0, std.f64.max(at + length - LEAST_TITLE, 0.0))
+        new_long = at + length - new_at
+    } else { new_long = std.f64.clamp(length + by, LEAST_TITLE, std.f64.max(long - at, LEAST_TITLE)) }
+    let key = title_key(s.plain, k)
+    let own = child_at(child(s.plain, "titles"), k)
+    let make: Vec<Change> = []
+    if tidy(new_at, 2) != tidy(at, 2) { make.push(change(["titles", key.clone(), "at"], moved_time(child(own, "at"), at, new_at))) }
+    // What lasts until a word ends there wherever it begins.
+    if word_in(child(own, "length")) is .Some(_) {
+        let (was, new) = (at + length, new_at + new_long)
+        if part != 0 && tidy(new, 2) != tidy(was, 2) { make.push(change(["titles", key.clone(), "length"], moved_time(child(own, "length"), was, new))) }
+    } else if tidy(new_long, 2) != tidy(length, 2) { make.push(change(["titles", key.clone(), "length"], number(tidy(new_long, 2)))) }
+    s.do_title("${if part == 0 { "Move" } else { "Trim" }} ${s.title_name(k)}", move make, sure, a, now)
+    if sure { s.cutter.carried = .None }
+}
+
+/// What hands do right on the picture. Gives whether that was about a title.
+pub fn Showing.touch_title(mut s: Showing, e: Deed, a: Args, now: u64) -> bool needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    if e.kind == TAP {
+        let .Some(k) = s.title_at(e.x, e.y) else { return false }
+        s.press = .None
+        s.settle_trial(a, now, true)
+        s.playing = .None
+        s.pick_title(k, now)
+        return true
+    }
+    let mine = s.cutter.carried is .Some(c) && c.length == 0.0
+    if e.kind == RELEASE {
+        if !mine { return false }
+        s.cutter.carried = .None
+        s.press = .None
+        s.settle_trial(a, now, true)
+        s.marked = false
+        return true
+    }
+    if e.kind != DRAG || s.pull is .Some(_) { return false }
+    if !mine {
+        let p = s.press ?? return false
+        let .Some(k) = s.title_at(p.x, p.y) else { return false }
+        let own = child_at(child(s.plain, "titles"), k)
+        // A scene is as large as the picture, and has no other place.
+        if text(own, .Null, "text").is_empty() { return false }
+        s.settle_trial(a, now, true)
+        s.playing = .None
+        s.pick_title(k, now)
+        let align = align_of(own)
+        let b: Vec<f64> = if s.film is .Some(r) { r.titles[k].spot.clone() } else { return false }
+        let (mx, my) = ((b[0] + b[2]) * 0.5, 1.0 - (b[1] + b[3]) * 0.5)
+        s.cutter.carried = .Some(InHand { which: k, x: p.x, y: p.y, across: if align == "left" { b[0] } else if align == "right" { b[2] } else { mx }, up: my, mid_x: mx, mid_y: my, align })
+    }
+    let room = s.film_room()
+    let make: Vec<Change> = []
+    let which = 0u64
+    if s.cutter.carried is .Some(c) {
+        which = c.which
+        let (dx, dy) = (((e.x - c.x) / room.2).to_f64(), ((c.y - e.y) / room.3).to_f64())
+        if (c.mid_x + dx - 0.5).abs() < SNAP_TITLE { dx = 0.5 - c.mid_x }
+        if (c.mid_y + dy - 0.5).abs() < SNAP_TITLE { dy = 0.5 - c.mid_y }
+        // Some of it stays in the picture.
+        dx = std.f64.clamp(c.mid_x + dx, 0.0, 1.0) - c.mid_x
+        dy = std.f64.clamp(c.mid_y + dy, 0.0, 1.0) - c.mid_y
+        let key = title_key(s.plain, which)
+        make.push(change(["titles", key.clone(), "place"], "[${number(tidy(c.across + dx, 4))}, ${number(tidy(c.up + dy, 4))}]"))
+        if c.align != "center" && text(child_at(child(s.plain, "titles"), which), .Null, "align").is_empty() { make.push(change(["titles", key.clone(), "align"], quote(c.align))) }
+    }
+    s.do_title("Move ${s.title_name(which)}", move make, false, a, now)
+    true
+}
+
+pub fn Showing.delete_title(mut s: Showing, a: Args, now: u64) -> bool needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let .Some(k) = s.title_in_hand() else { return false }
+    let make: Vec<Change> = [Change { path: ["titles", title_key(s.plain, k)], text: .None }]
+    if child(s.plain, "titles").len() == 1 { make = [Change { path: ["titles"], text: .None }] }
+    if s.make("Delete ${s.title_name(k)}", "", make, a, now) { let _ = s.drop_title() }
+    s.subject = ["render"]
+    true
+}
+
+/// Another one like it, right after it if there is time left.
+pub fn Showing.double_title(mut s: Showing, a: Args, now: u64) -> bool needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let .Some(k) = s.title_in_hand() else { return false }
+    let list = child(s.plain, "titles")
+    let taken: Vec<str> = [text(child_at(list, i), .Null, "name") for i in 0..list.len()]
+    let own = taken[k].clone()
+    let name = free_name(taken, if own.is_empty() { "title" } else { own })
+    let (end, long) = if s.film is .Some(r) { (r.titles[k].at + r.titles[k].length, r.duration) } else { return false }
+    let at = if end < long - LEAST_TITLE { end } else { time_at(s.plain, child_at(list, k), "at", "titles[$k].at") ?? 0.0 }
+    let entry = with_fields(child_at(list, k), [("name", quote(name)), ("at", number(tidy(at, 2)))])
+    if s.make("Duplicate ${s.title_name(k)}", "", [change(["titles", name.clone()], entry)], a, now) { if title_index(s.plain, name) is .Some(q) { s.pick_title(q, now) } }
+    true
+}
+
+// ---- Fades.
+
+/// Has shot `k` take so long to appear over the one before it.
+pub fn Showing.fade_shot(mut s: Showing, k: u64, long: f64, sure: bool, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let shot = child_at(child(s.plain, "shots"), k)
+    let (most, name) = if s.film is .Some(r) && k < r.cuts.len() { (r.cuts[k].length, said(r.cuts[k].name)) } else { return }
+    let fade = tidy(std.f64.clamp(long, 0.0, most), 2)
+    if fade < 0.04 { fade = 0.0 }
+    let was = moment_of(shot, "fade") ?? 0.0
+    let key = shot_key(s.plain, k)
+    s.cutter.picked = .Some(k)
+    s.subject = ["shots", key.clone()]
+    let make: Vec<Change> = if fade == tidy(was, 2) { [] } else { [Change { path: ["shots", key, "fade"], text: if fade == 0.0 { .None } else { .Some(number(fade)) } }] }
+    s.do_title(if fade == 0.0 { "Cut to $name" } else { "Fade to $name" }, move make, sure, a, now)
+    s.follow_film()
+    // Its middle says most about how it looks.
+    let start = if s.film is .Some(r) && k < r.cuts.len() { r.cuts[k].start } else { 0.0 }
+    s.go_to(start + fade * 0.5, now)
+    s.tell_time()
+}
+
+/// Has the film go black at its end, without getting longer or shorter, or no more if it does already.
+pub fn Showing.fade_out(mut s: Showing, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let all = shots_in(s.written)
+    let n = all.len()
+    let (last, before) = if s.film is .Some(r) && r.cuts.len() == n && n > 0 { ((r.cuts[n - 1].black, r.cuts[n - 1].fade, r.cuts[n - 1].length), if n > 1 { r.cuts[n - 2].length } else { 0.0 }) } else { return }
+    if last.0 && n > 1 && last.1 > 0.0 {
+        let left: Vec<str> = [all[i].clone() for i in 0..n - 1]
+        left[n - 2] = shot_with(left[n - 2], [("length", number(tidy(before + last.2, 2)))])
+        s.keep_shots("End Without a Fade", left, n - 2, a, now)
+        return
+    }
+    if last.0 { return }
+    let long = tidy(std.f64.min(LAST_FADE, last.2 * 0.5), 2)
+    let put: Vec<str> = [t.clone() for t in all]
+    put[n - 1] = shot_with(put[n - 1], [("length", number(tidy(last.2 - long, 2)))])
+    s.keep_shots("Fade Out", with_shot(put, n, "{\"name\": ${quote(free_name(s.shot_names(), "fade out"))}, \"length\": ${number(long)}, \"fade\": ${number(long)}}"), n, a, now)
+    let mid = if s.film is .Some(r) { r.duration - long * 0.5 } else { return }
+    s.go_to(mid, now)
+}

@@ -1,0 +1,282 @@
+/// `kiln skill`: what an agent with a shell should know to work with Kiln, as an agent skill (agentskills.io). It says how to go
+/// about things and where to read more. What each field means is in the schema, and not repeated here.
+namespace kiln
+
+/// Codex shows its agents only the names of skills, so this has to say what it is for.
+pub const SKILL_NAME: str = "kiln-3d-animation"
+
+/// `@kiln@` becomes where Kiln is on this computer.
+const SKILL: str = r##"---
+name: kiln-3d-animation
+description: Makes 3D and 2D pictures, films, sprite sheets and .glb models from the command line with Kiln, a path tracer whose scenes are JSON. Use it to render a 3D scene or model, animate something, build a model from parts, make a product shot, title, logo or explainer animation, simulate falling things, turn a .glb into pictures or game sprites, or find out why a render is too dark or something can't be seen, and whenever there is a Kiln scene file. Not for Blender files or for editing photos.
+---
+
+# Kiln
+
+A scene is one JSON file. `kiln` checks it, renders it and answers in JSON. Nothing needs a screen.
+
+Where this says `kiln`, run `@kiln@`, which is where it is on this computer. If it isn't there any more, look for `kiln` on the PATH or in Kiln.app/Contents/MacOS.
+
+## How to work
+
+1. **Start from something that works.** `kiln example > scene.json`, or the example closest to the task, from the table below.
+2. **Check.** `kiln check scene.json` finds mistakes in well under a second, says where they are, and often what was meant.
+3. **Place things.** `kiln render scene.json --solid --sheet -o look.png` shows shapes from the camera, front, right and top, without light. Look at it.
+4. **Light it.** `kiln render scene.json --draft -o look.png` has real light, in about a second.
+5. **Finish** without `--draft`: `-o out.png`, or `-o out.mp4` for all of the animation.
+
+Look at a picture before you say something is done, and read the answer that comes with it: `objects` says what is hidden, cut off or outside of the picture, and `warnings` what sinks into a floor or a table. A film has `events` instead: what comes into the picture or leaves it, and when. Numbers can't tell you if it looks right, and one small picture can't tell you if things touch.
+
+Keep drafts out of the person's folder, and give them the finished file by its path.
+
+## A scene
+
+```json
+{
+  "render": {"width": 960, "height": 540, "samples": 128},
+  "environment": {"color": "#cfd8e3", "top_color": "#7fa3d1", "strength": 0.3},
+  "camera": {"from": [0.5, -1.6, 1], "fov": 30, "frame": ["cup", "ball"]},
+  "materials": {
+    "table": {"like": "oak"},
+    "clay": {"color": "#c4512d", "roughness": 0.5},
+    "glass": {"transmission": 1, "roughness": 0}
+  },
+  "meshes": {"cup": {"parts": [
+    {"name": "body", "shape": "cylinder", "size": [0.08, 0.08, 0.1], "round": 0.008},
+    {"name": "inside", "shape": "cylinder", "op": "cut", "size": [0.07, 0.07, 0.1], "position": [0, 0, 0.006]}
+  ]}},
+  "objects": [
+    {"name": "table", "shape": "plane", "material": "table", "scale": 3},
+    {"name": "cup", "shape": "cup", "material": "clay", "anchor": "bottom", "position": [0, 0, 0]},
+    {"name": "ball", "shape": "sphere", "material": "glass", "anchor": "bottom", "position": [0.11, -0.03, 0], "scale": 0.05}
+  ],
+  "lights": [{"name": "window", "type": "area", "position": [-0.9, 0.4, 0.7], "look_at": [0, 0, 0.05], "size": [0.6, 0.6], "power": 30}]
+}
+```
+
+- Metres and degrees. x goes right, y away from the viewer, z up. The front of things is -y.
+- Shapes are `plane`, `box`, `sphere`, `cylinder`, `cone`, `torus`, or the name of a mesh. The built-in ones are 1 m large before `scale`.
+- `"anchor": "bottom"` stands a thing on its `position`. Without it `position` is the middle, and half of it is in the floor.
+- Leave `camera.position` out. `frame` and `from` (`"left"`, `"top"` or a direction) fit things in by themselves, and `orbit`, `zoom` and `pan` adjust that. Only a camera that must stay put needs a `position`.
+- Lights are in watts and get weaker with distance: about 10 W light something from 1 m, 40 W from 2 m, 160 W from 4 m. A `sun` has about 3. Lights can't be seen. For a lamp that can, give an object a material with `emission` and `emission_strength`.
+- `"beam": 60` makes a spotlight of an `area` light. Metal shows what is around it: give it small bright lamps in the dark, not large ones that wash it out.
+- `emission_strength` 1 is about as bright as white paper. A glowing thing keeps its colour up to 2, and turns white from 5 on. A small bulb that lights a room needs hundreds.
+- With `"environment": {"sky": {"sun_height": 20}}` there is a real sky with its own sun. Set `"exposure": "auto"` in `render` then.
+- Edges of boxes catch the light, and `repeat` gives copies slightly different colours. `"edges": 0` is for boxes that should look like one piece.
+- Use real sizes. Light, ready-made materials, physics and blur all go by metres.
+- Unknown fields are mistakes, never ignored. Don't guess names: look them up.
+
+## Where to read more
+
+`kiln schema PART` prints one part of the format with every field, default and limit. All of it is long, so take only what you need.
+
+| To make | Start from | Read |
+|---|---|---|
+| Something that moves, or a camera move | `kiln example animation` | `kiln schema animate` |
+| A model built from parts | `kiln example model` | `kiln schema meshes.parts` |
+| A figure with bones, walking, carrying | `kiln example character` | `kiln schema meshes.bones`, `kiln schema objects.bones` |
+| A face that talks and blinks, or squash and stretch | `kiln example face` | `kiln schema meshes.morphs` |
+| A 2D figure or scene of flat shapes | `kiln example cutout` | `kiln schema meshes.drawing` |
+| Words, titles, logos, counting numbers | `kiln example title` | `kiln schema meshes.drawing` |
+| Things that fall, roll, swing or break down | `kiln example physics` | `kiln schema objects.physics` |
+| Sound for a film: effects, music, what things sound like as they hit | `kiln example sound` | `kiln schema sounds` |
+| A film from several scenes, or several views of one, with cuts, fades and titles | `kiln example cuts` | `kiln schema shots` |
+| A film with someone speaking: cuts, movement and captions that go by the words | `kiln schema voice` | `kiln schema captions` |
+| Wood, brick, stone, metal, cloth | `kiln example surfaces` | `kiln schema materials`, `kiln inspect oak` |
+| A cartoon, comic, ink or pixel look | `--set look.style=cel` | `kiln schema look` |
+| Something with a .glb in it | `kiln example hero.glb` | `kiln inspect hero.glb` lists its bones, clips and pieces |
+| A sprite sheet for a game | `kiln sprites scene.json -o hero.png --only hero --directions 8`, with `look.style=pixel` or `cel` | `kiln schema look` |
+| A .glb for Blender, the web or a game | `kiln export scene.json -o out.glb`, or `kiln export scene.json hero -o hero.glb` for one mesh with its clips | `kiln schema meshes.detail`: larger is lighter |
+
+`kiln help` lists all commands and options.
+
+## Finding out what is wrong
+
+| Question | Ask |
+|---|---|
+| Too dark, too bright, flat? | `kiln light scene.json cup` says how much each light brings, what is in its way, and if the material itself is dark. Ask before changing a light |
+| Is something small, or in a corner? | `--only cup --sheet`, or a crop. A sheet of the whole scene hides it |
+| Do things touch, is a detail right? | `kiln render scene.json --draft --crop cup --closer max -o near.png` |
+| Did the model come out as meant? | `kiln inspect scene.json cup`: size, loose pieces, parts that do nothing |
+| Does the movement work? | `kiln check scene.json` finds what jumps, shakes, sinks in or leaves the picture, and what hits what. Then `--strip 9 --draft` shows nine moments |
+| Does it sound right? | `kiln listen scene.json` says what is heard when, how loud, what drowns and what is cut off. `-o sound.png` shows it |
+| Did a change do only what it should? | `kiln compare old.json scene.json -o changed.png` |
+| Is its shape that of the real thing? | `kiln compare photo.jpg scene.json --only cup -o off.png`. Correct it, and repeat with the `shot` it gave |
+| Which of these is best? | All in one picture: `--sheet --shot "a" --shot "b objects.cup.scale=1.2" --shot "c materials.clay.roughness=0.1"` |
+
+`--set PATH=VALUE` changes anything for one run, not in the file. `--time 1.5` is one moment, `--time 1.5,3,@word` several side by side. `--time rest`: when all that falls lies still. With `--sheet` and `--strip`, the size is for all pictures together, so add `--size 1600x900`. A `--shot` takes such paths too, but not those under `render`. Things in lists go by name: `objects.cup.position`. **Quote anything with brackets**, or the shell trips over it: `--set 'objects.cup.position=[0,0,1]'`.
+
+## Movement
+
+```json
+{
+  "render": {"width": 640, "height": 360, "fps": 24, "duration": 2},
+  "materials": {"m": {"color": "#c4512d"}, "floor": {"color": "#b8b2a7"}},
+  "objects": [
+    {"name": "floor", "shape": "plane", "material": "floor", "scale": 20},
+    {"name": "ball", "shape": "sphere", "material": "m", "anchor": "bottom"}
+  ],
+  "lights": [{"type": "sun", "power": 3}],
+  "animate": {
+    "objects.ball.position": {"0s": [-1, 0, 2], "0.7s": {"value": [0, 0, 0], "ease": "in"}, "1.2s": {"value": [0.6, 0, 0.8], "ease": "out"}},
+    "camera.orbit": {"0s": [-10, 0], "2s": [10, 0]}
+  }
+}
+```
+
+- `ease` is how a value arrives at its key: `in` speeds up like falling, `out` slows down, `hold` jumps. Without it, it glides.
+- For things that fall or bounce, `"physics": {}` on an object is easier and more real than keys.
+- What one thing carries is `"on": "hero.right_hand"`, not a second set of keys.
+- To pan or tilt after something, give the camera a `position` and move `look_at`: a point, or the name of an object to follow. `orbit` and `pan` move the camera itself.
+- To have something appear, key its `scale` from 0 to its size with `"ease": "hold"`. What has no size isn't there.
+- A film is silent until the scene has `sounds`. `{"name": "knocks", "hits": "all"}` is enough for things that fall. For the rest there are sounds that Kiln makes, and files of the person's. Few and quiet is better than many: something soft under it all at -25 dB, and a sound only where something happens. You can't hear them, so say that the person should.
+- A film of more than one shot is a file of its own: `{"shots": [{"scene": "room.json", "length": 3}, {"scene": "room.json", "from": 3, "length": 2, "camera": {"look_at": "cup", "fov": 15}}]}`. `render`, `check` and `listen` take it like a scene, and `--sheet --draft` shows each shot. The order is the film, so there are no times to keep in step. Put a cut where something happens, go clearly closer or to another side with it, and give music in the film's own `sounds`, which go on across cuts. Shots of 2 to 5 s are usual.
+- Between shots a plain cut is the rule. `"fade": 1` on a shot lets it appear over the one before, for time that passes or another place; a last shot without a scene and with a `fade` is a fade to black. Words over a film go in its `titles`: `{"text": "Part one", "at": 2, "length": 3, "place": "bottom left"}`. Leave each there long enough to read twice, and look at one with `--time`.
+- If someone speaks in a film, give it `"voice": {"file": "voice.wav", "words": "words.json"}`, with the time of each word from Whisper or the like, and `"captions": true`. Then write words instead of times: a key `"@gearbox"` in a scene, `"length": "@the gearbox"` for a shot that lasts until that is said, `"at": "@click-0.1"` for a sound. Never copy the numbers out of the file with the words: a new recording would break them all. `kiln check` lists what is said when. Let things move a little before the word that names them, about 0.1 to 0.2 s.
+- Films blur what moves, as cameras do. `render.shutter` says how much, and 0 turns it off.
+- Try a film as `--strip 9 --draft` and then with `--quick`, which takes about a tenth of a second for each frame, before you make the full one. For many films that is good enough to keep; it has no motion blur or blur from the lens, and reflections in chrome are a bit rough. `--set render.samples=32` is mostly enough for films.
+
+## Acting
+
+Whatever moves by itself, a person or a lamp, decides something first: it notices, resists, gives up. Pick one such verb for a shot.
+
+- Key three poses before anything between them: what it is like before, the one where it commits itself, and how it ends up. Look at them with `--time 0.5,1.2,2`. If they can't be told apart as `--solid`, push them further.
+- Things go one after the other: eyes, then the head some 0.1 s later, then the chest and the arms. What hangs from something arrives last and swings past.
+- A movement starts with a small one the other way, 0.1 to 0.2 s, and is faster in its middle. Hold the pose that matters for at least half a second.
+- Eyes jump in 0.05 s, stay, and jump again. Blink every 2 to 5 s, down in 0.07 s and up in 0.15 s, best as the head turns or as a sentence ends.
+- Weight has to be carried: hips over the feet that stand, a lean before a push, knees that give on landing. A hand that holds something touches it, so look at it with `--crop NAME --closer max`.
+- For speech, lips meet at every m, b and p, for one frame at least, and the teeth are on the lip for f and v. The mouth is there 0.05 s before the sound. Open it less than seems right, and move head and brows on the words that count.
+- Nobody stands still: let the chest breathe and the head drift by a degree or two.
+
+## What makes it look good
+
+- One large, soft light from the side does most of the work, with a weak environment for the shadows. Large lights make soft shadows, small ones hard.
+- Real edges aren't sharp. Give parts a little `round`, about a tenth of their thickness.
+- Give materials some roughness between 0.2 and 0.6 rather than 0 or 1, and use ready-made ones for wood, stone and cloth. Wool, felt and velvet want `"sheen"` of 0.5 to 1.
+- Fill the picture with what it is about: a `fov` of 25 to 35, a camera slightly above, `frame` only on what matters.
+- Reflecting things need something to reflect: a light with a size, or a sky.
+- Think of what is behind. Put up a wall, or choose what shows with `environment.background`. If the camera moves, look at where it ends up.
+- Night isn't a dark picture. Keep the `environment` dark blue and weak, light what matters with one warm lamp, and let `kiln light` say that it is no more than 2 stops below middle grey.
+- For depth, let far things fade: `"environment": {"fog": {"distance": 30}}`, or with `"height": 1` to have it lie on the ground. With a `sky` it needs a `color`. For lamps, screens and neon that shine, give them an `emission_strength` of 3 to 10 and `render` a `"glow": 0.3`.
+- For flat colours that have to be exact, as in titles, logos and sprites, set `"tonemap": "standard"` in `render`. The usual one makes bright colours paler, as film does. For a punchier picture take `"tonemap": "aces"` with `"contrast": 1.14`, `"saturation": 1.1` and `"vignette": 0.4`.
+- A title in a 3D scene is an object in it: a mesh with a `text` drawing, which faces the front. Seen from `[x, y, z]`, `"rotation": [-e, 0, t]` turns it to the camera, where e is how high that stands in degrees, atan(z / √(x² + y²)), and t is atan2(x, -y). Give it a material with white `emission` of 3, so that shadows don't touch it.
+
+## Good manners
+
+- The person may have the same file open in Kiln's window and change it by hand, and sees each of your changes at once. So read the file again before you edit it, change only what is needed, and keep their names, order and formatting.
+- Don't run `kiln app` or `kiln window` unless they ask: those open on their screen.
+- `kiln denoiser` says which denoiser is at work. If it is Kiln's own and pictures stay grainy or blotchy, or films flicker, tell the person that `kiln denoiser add` would help. It downloads 50 to 70 MB, so ask before you run it.
+- A final film can take minutes. `seconds_per_frame` of a short or small one says how many. With `--later` it goes on in the background: `kiln jobs` says how far it is, `kiln jobs wait` waits.
+- Kiln exits with 2 when the scene or the command is wrong, and 1 when the machine failed.
+- It can't do hair, cloth, water, smoke, or things that shatter, and doesn't read .blend, .fbx or .gltf. Say so rather than faking it.
+"##
+
+/// The skill with the way to Kiln in it, as the shell takes it.
+pub fn skill_text(me: str) -> str { SKILL.replace("@kiln@", if me.contains(" ") { "'$me'" } else { me }) }
+
+/// A step into a part of the schema: what is under a name, wherever lists and names come in between.
+priv fn within_schema(v: std.json.Value, name: str) -> Option<std.json.Value> {
+    let at = v.clone()
+    for _ in 0u64..4 {
+        if child(child(at, "properties"), name).is_object() { return .Some(child(child(at, "properties"), name)) }
+        let next = child(at, "additionalProperties")
+        if !next.is_object() { next = child(at, "items") }
+        if !next.is_object() { return .None }
+        at = next
+    }
+    .None
+}
+priv fn fields_in(v: std.json.Value) -> Vec<str> {
+    let at = v.clone()
+    for _ in 0u64..4 {
+        if child(at, "properties").is_object() { return keys_of(child(at, "properties")) }
+        let next = child(at, "additionalProperties")
+        at = if next.is_object() { next } else { child(at, "items") }
+    }
+    []
+}
+
+/// Adds what `text` refers to by name, and what that refers to.
+priv fn add_defs(all: std.json.Value, text: str, mut out: Vec<str>) {
+    let left: str = text.clone()
+    while true {
+        let i = left.find("#/$$defs/") catch { _ => return }
+        left = left[i + 8..].clone()
+        let name: str = left[..left.find("\"") ?? left.len()].clone()
+        if position_of(out, name) is .Some(_) { continue }
+        out.push(name.clone())
+        add_defs(all, child(all, name).encode(), mut out)
+    }
+}
+
+/// One part of the scene format, such as `objects.physics`, with the kinds of values that it needs.
+pub fn schema_part(path: str) -> str fails { Usage, Issue } {
+    let all = parse(SCHEMA)?
+    let defs = child(all, "$$defs")
+    let at = all.clone()
+    let been = ""
+    for name in path.split(".") {
+        // A film that is cut from scenes is a file of its own.
+        let film: Option<std.json.Value> = if !been.is_empty() { Option.None } else if name == "film" { Option.Some(child(defs, "film")) } else { within_schema(child(defs, "film"), name) }
+        let .Some(next) = if within_schema(at, name) is .Some(x) { Option.Some(x) } else { film } else {
+            let has = fields_in(at)
+            let like = suggest(name, has)
+            fail Usage { message: "there is no ${quote(name)} in ${if been.is_empty() { "a scene" } else { been }}${if !like.is_empty() { "; did you mean $like?" } else if has.is_empty() { "" } else { "; it has ${std.text.join(has, ", ")}" }}" }
+        }
+        at = next
+        been = if been.is_empty() { name.clone() } else { "$been.$name" }
+    }
+    let names: Vec<str> = []
+    add_defs(defs, at.encode(), mut names)
+    "{${quote(been)}: ${laid_out(at, 0)}${std.text.join([",\n${quote(n)}: ${child(defs, n).encode()}" for n in names], "")}}\n"
+}
+
+/// The folders where the agents on this computer look for skills.
+priv fn skill_folders() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let out: Vec<str> = []
+    if home.is_empty() { return out }
+    let claude = std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? std.path.join(home, ".claude")
+    if std.sys.Fs.exists(claude) ?? false { out.push(std.path.join(claude, "skills")) }
+    // Codex looks where others may as well.
+    if (std.sys.Fs.exists(std.path.join(home, ".codex")) ?? false) || (std.sys.Fs.exists(std.path.join(home, ".agents")) ?? false) { out.push(std.path.join(home, ".agents/skills")) }
+    out
+}
+
+/// Whether a file is this skill, in whatever version.
+priv fn is_ours(path: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.read_text(path) ?? "").contains("\nname: $SKILL_NAME\n") }
+
+/// Puts the skill into each folder, or takes it out. Gives the files that are different now.
+pub fn place_skill(folders: [str], text: str, gone: bool) -> Vec<str> needs { std.sys.Fs } fails { Usage, std.sys.IoError } {
+    let out: Vec<str> = []
+    for f in folders {
+        let own = std.path.join(f, SKILL_NAME)
+        let file = std.path.join(own, "SKILL.md")
+        let there = std.sys.Fs.exists(file)?
+        if there && !is_ours(file) { fail Usage { message: "$file is something else, so it stays as it is" } }
+        if gone {
+            if !there { continue }
+            // Whatever someone put beside it stays.
+            std.sys.Fs.remove(file)?
+            if (std.sys.Fs.list(own)?).is_empty() { std.sys.Fs.remove_tree(own)? }
+        } else {
+            std.sys.Fs.make_dir_all(own)?
+            std.sys.Fs.write(file, std.bytes.of_str(text))?
+        }
+        out.push(file)
+    }
+    move out
+}
+
+priv fn cmd_skill(a: Args, person: bool) needs { std.sys.Host } fails { Usage, std.sys.IoError } {
+    let text = skill_text(std.sys.Process.self_path()?)
+    if a.words.len() == 1 { return say(text)? }
+    let gone = a.words[1] == "remove"
+    if a.words.len() > 3 || !gone && a.words[1] != "add" { fail Usage { message: "skill takes nothing, or add or remove and the folder with skills if it isn't the usual one: kiln skill add" } }
+    let folders: Vec<str> = if a.words.len() == 3 { [a.words[2].clone()] } else { skill_folders() }
+    if folders.is_empty() { fail Usage { message: "there is no Claude Code or Codex here; name the folder where your agent looks for skills: kiln skill add FOLDER" } }
+    let files = place_skill(folders, text, gone)?
+    if !person { return say("{\"ok\": true, \"files\": [${std.text.join([quote(f) for f in files], ", ")}]}\n")? }
+    if files.is_empty() { return say("there was none\n")? }
+    for f in files { say("${if gone { "removed" } else { "wrote" }} $f\n")? }
+}

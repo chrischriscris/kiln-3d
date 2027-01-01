@@ -1,0 +1,737 @@
+/// Takes pictures: runs the GPU until an image is good enough.
+namespace kiln
+
+@derive(Copy, Eq)
+pub enum Quality { Final, Quick, Fast, Draft, Solid }
+
+/// Long dispatches freeze the desktop, and macOS stops ones that take seconds.
+const BATCH_NANOS: u64 = 120_000_000
+const DRAFT_SAMPLES: u32 = 8
+/// Looks at the light for one frame of a quick film, each with a sample for every pixel of the small picture of it, and
+/// for the first one after a cut, which has no frames before it to go on with.
+const QUICK_BOUNCES: u32 = 2
+const QUICK_CLAMP: f32 = 1.5
+const QUICK_LOOKS: u32 = 1
+const QUICK_START: u32 = 16
+const QUICK_CUT: u32 = 8
+/// How many looks the light remembers.
+const QUICK_MEMORY: u32 = 24
+/// Motion blur is this many still moments at most.
+const MOST_STEPS: u32 = 48
+
+/// One picture, or one frame of a film.
+pub struct Picture {
+    pixels: Vec<u8>
+    /// See `film.blood`.
+    film: Vec<f32>
+    /// As in `MovieReport`.
+    denoiser: str
+    /// Samples per pixel, on average.
+    samples: u32
+    noise: f32
+    rays: u64
+    nanos: u64
+    stops: f32
+    view: View
+    /// What each pixel of a possibly smaller picture shows, and the camera that goes with it.
+    first: Vec<First>
+    small: Params
+    world: World
+    scene: Scene
+    /// If its pixels are still to `arrive`: their number, and the camera.
+    coming: Option<(u32, Params)> = .None
+}
+
+priv fn message(err: [u8]) -> str {
+    let n: u64 = 0
+    while n < err.len() && err[n] != 0 { n += 1 }
+    std.text.from_utf8_lossy(err[..n])
+}
+
+/// Hands a moment to the GPU. Meshes only go once.
+pub fn Stage.send(mut st: Stage, w: World) needs { Gpu, std.tasks.Tasks } fails { GpuError } {
+    st.send_for(w, w.sky)?
+}
+
+/// The solid view lights itself. A sky would take longer to work out than the picture.
+priv fn Stage.send_for(mut st: Stage, w: World, sky: Option<Dome>) needs { Gpu, std.tasks.Tasks } fails { GpuError } {
+    let bad: i32 = 0
+    let g = st.geometry
+    // What was there before is still with the GPU, however much came after it.
+    let (tri, node, paint) = (st.sent.tris, st.sent.nodes, st.sent.paints)
+    if tri == 0 || tri > g.tris.len() || node > g.nodes.len() || paint > g.paints.len() {
+        st.stale.clear()
+        tri = 0
+        node = 0
+        paint = 0
+    }
+    if tri != g.tris.len() || tri == 0 {
+        st.flat = .None
+        bad += Gpu.upload_nodes(node, g.nodes[node..]) + Gpu.upload_tris(tri, g.tris[tri..]) + Gpu.upload_normals(tri, g.normals[tri..]) + Gpu.upload_paints(paint, g.paints[paint..])
+    }
+    for d in st.stale {
+        st.flat = .None
+        bad += Gpu.upload_nodes(d.node, g.nodes[d.node..d.node + d.nodes]) + Gpu.upload_tris(d.tri, g.tris[d.tri..d.tri + d.tris]) + Gpu.upload_normals(d.tri, g.normals[d.tri..d.tri + d.tris])
+        if d.paints > 0 { bad += Gpu.upload_paints(d.paint, g.paints[d.paint..d.paint + d.paints]) }
+    }
+    st.sent = Sent { tris: g.tris.len(), nodes: g.nodes.len(), paints: g.paints.len() }
+    st.stale.clear()
+    if st.texels.len() > 0 || st.texels_sent == 0 {
+        bad += Gpu.upload_texels(st.texels_sent, st.texels) + Gpu.upload_sheets(st.sheets)
+        st.texels_sent += st.texels.len() / 4
+        st.texels = []
+    } else if st.rehung { bad += Gpu.upload_sheets(st.sheets) }
+    st.rehung = false
+    for w in st.wet { bad += Gpu.upload_texels(w.0, w.1) }
+    st.wet.clear()
+    st.play()?
+    bad += Gpu.upload_nodes(st.geometry.nodes.len(), w.top) + Gpu.upload_instances(w.instances) + Gpu.upload_materials(w.materials) + Gpu.upload_lights(w.lights)
+    let runs: Vec<u32> = []
+    for r in w.runs {
+        runs.push(r.0)
+        runs.push(r.1)
+    }
+    let spans: Vec<f32> = []
+    for b in w.spans { for v in [b.min, b.max] { for x in [v.x, v.y, v.z] { spans.push(x) } } }
+    bad += Gpu.upload_runs(runs) + Gpu.upload_spans(spans)
+    bad += Gpu.upload_layers(w.layers)
+    if sky is .Some(d) {
+        if st.paint_sky(d) is .Some(new) {
+            bad += Gpu.upload_sky(new.0)
+            if new.1.len() > 0 { bad += Gpu.upload_texels(st.sheets[d.sheet.to_u64()].first.to_u64(), new.1) }
+        }
+    } else {
+        bad += Gpu.upload_sky([])
+        st.painted = .None
+    }
+    let needs: u32 = if w.sky is .Some(_) { WITH_LAYERS } else { 0 }
+    for i in w.instances {
+        if i.flags & (PAINTED | SHEER) != 0 { needs |= WITH_PAINT }
+        if w.materials[i.material.to_u64()].layers != 0 { needs |= WITH_LAYERS }
+    }
+    bad += Gpu.needs(needs)
+    if bad != 0 { fail GpuError { message: "the scene doesn't fit in GPU memory" } }
+}
+
+pub fn look(p: Params) -> Vec<First> needs { Gpu } fails { GpuError } {
+    let err: [u8; 512] = [0; 512]
+    let out: Vec<First> = Vec.filled(p.width.to_u64() * p.height.to_u64(), First {})
+    if Gpu.first_hit(p, mut out, mut err) != 0 { fail GpuError { message: message(err) } }
+    move out
+}
+
+const FRAMING_LOOKS: u64 = 32
+
+/// Its pixels, once they are there.
+pub fn Picture.landed(move p: Picture, j: Job) -> Vec<u8> needs { Gpu, std.tasks.Tasks } fails { GpuError } {
+    let p = move p
+    p.arrive(j)?
+    move p.pixels
+}
+
+/// The framing for drawings seen straight from the front by a camera that knows what it looks at and how much of it, as most in 2D are.
+/// It only has to stand in front of them, and nobody needs to know what they do over time.
+pub fn Script.lies_flat(s: Script) -> Option<Framing> {
+    if !s.moves || s.fall is .Some(_) { return .None }
+    let first = s.at(0.0)
+    let c = first.camera
+    let (.Some(at), .Some(tall)) = (c.look_at, c.tall) else { return .None }
+    if !c.flat || c.position is .Some(_) || c.target is .Some(_) || c.side().sub(v3(0.0, -1.0, 0.0)).length() > 0.0001 { return .None }
+    let deep: f32 = 0.0
+    for o in first.objects {
+        let .File(f) = o.shape else { return .None }
+        if first.files[f].drawing is .None || o.on is .Some(_) || o.rotation != math.Quat.IDENTITY { return .None }
+        deep = std.f32.max(deep, (o.position.y - at.y).abs())
+    }
+    for t in s.tracks {
+        if t.path[0] == "camera" && t.path[1] != "pan" && t.path[1] != "zoom" { return .None }
+        if t.path[0] != "objects" { continue }
+        if t.path[2] == "scale" || t.path[2] == "material" { continue }
+        if t.path[2] != "position" { return .None }
+        for k in t.keys {
+            if k.numbers.len() != 3 { return .None }
+            deep = std.f32.max(deep, (k.numbers[1].to_f32() - at.y).abs())
+        }
+    }
+    .Some(Framing { center: at, distance: deep + tall * 2.5, tall })
+}
+
+/// Works out the framing for a script, so that its subject stays in view the whole time.
+pub fn Stage.framing(mut st: Stage, s: Script, aspect: f32) -> Option<Framing> needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    if !s.moves || s.is_aimed() { return .None }
+    let boxes: Vec<Box3> = []
+    let cameras: Vec<CameraOptions> = []
+    let room = Box3 {}
+    for i in 0..FRAMING_LOOKS + 1 {
+        let scene = s.at(s.duration * i.to_f64() / FRAMING_LOOKS.to_f64())
+        boxes.push(st.pose(scene)?.subject(scene.camera.frame))
+        cameras.push(scene.camera.clone())
+    }
+    if s.fall is .Some(_) {
+        // One ball that rolls away shouldn't make everything else tiny. What falls has some room around where all of it
+        // would be without falling, and may leave the picture after that.
+        let still = s.twin()
+        let near = Box3 {}
+        for i in 0u64..5 {
+            let scene = still.at(s.duration * i.to_f64() / 4.0)
+            near = near.join(st.pose(scene)?.subject(scene.camera.frame))
+        }
+        let size = near.size()
+        let far = math.Vec3.splat(std.f32.max(size.x, std.f32.max(size.y, size.z)) * 0.4)
+        for i in 0..boxes.len() { boxes[i] = boxes[i].within_box(Box3 { min: near.min.sub(far), max: near.max.add(far) }) }
+    }
+    for b in boxes { room = room.join(b) }
+    let f = Framing { center: room.center(), distance: 0.0, tall: 0.0 }
+    for i in 0..boxes.len() {
+        let c = cameras[i]
+        if c.flat {
+            let (far, tall) = flat_fit(boxes[i], f.center, c.side(), c.up, aspect)
+            f.distance = std.f32.max(f.distance, far)
+            f.tall = std.f32.max(f.tall, tall)
+        } else { f.distance = std.f32.max(f.distance, distance_to_fit(boxes[i], f.center, c.side(), c.up, c.fov, aspect)) }
+    }
+    .Some(f)
+}
+
+/// The part of a box that is inside another, or the nearest side of that.
+priv fn Box3.within_box(a: Box3, b: Box3) -> Box3 { Box3 { min: a.min.max(b.min).min(b.max), max: a.max.min(b.max).max(b.min) } }
+
+/// The furthest anything travels across the picture between two moments, in pixels.
+priv fn travel(a: World, pa: Params, b: World, pb: Params) -> f32 {
+    let most: f32 = 0.0
+    for i in 0..std.num.min(a.things.len(), b.things.len()) {
+        for c in 0..std.num.min(a.things[i].marks.len(), b.things[i].marks.len()) {
+            let from_ = project(pa, a.things[i].marks[c])
+            let to = project(pb, b.things[i].marks[c])
+            if from_ is .Some(p) && to is .Some(q) { most = std.f32.max(most, std.f32.max((p.0 - q.0).abs(), (p.1 - q.1).abs())) }
+        }
+    }
+    most
+}
+
+/// What to take, apart from the moment.
+pub struct Job {
+    script: Script
+    framing: Option<Framing>
+    width: u32
+    height: u32
+    quality: Quality
+    /// Fixed exposure, or none to follow the scene.
+    stops: Option<f32> = .None
+    /// The visibility report looks at one pixel in this many, each way.
+    coarse: u32 = 1
+    /// Whether `Picture.film` and `noise` are wanted, which takes a while to fetch.
+    raw: bool = true
+    /// Which frame of a film this is, or none for a picture by itself.
+    frame: Option<u64> = .None
+    /// The colours for all of a film, in OKLab. None finds some for each picture that needs them.
+    colors: Option<Vec<math.Vec3>> = .None
+    /// Whether it has to fill the whole picture, as in an .mp4.
+    solid: bool = false
+    /// Where it is seen from, if not by the scene's camera.
+    view: Option<View> = .None
+    /// Which drawing this is, for lines that aren't twice the same.
+    drawing: u32 = 0
+    /// The part of it that is wanted. `width` and `height` are those of the whole picture.
+    crop: Option<Crop> = .None
+    /// Whether a picture without rays may be given before it is done. It has to `arrive` then.
+    soon: bool = false
+    /// Whether nobody will ask what is where in it.
+    blind: bool = false
+    /// Moments of the script that were read ahead.
+    read: Vec<(f64, Scene)> = []
+}
+
+/// Reads as many moments of the script as there are times, side by side, unless they are known. Those before the first are forgotten. Tells whether there was any to read.
+pub fn Job.read_ahead(mut j: Job, times: [f64]) -> bool needs { std.tasks.Tasks } {
+    if times.len() == 0 { return false }
+    let first = held(times[0], j.script.drawings).0
+    for r in j.read { if r.0 == first { return false } }
+    let want: Vec<f64> = []
+    for t in times {
+        let then = held(t, j.script.drawings).0
+        if want.len() == 0 || want[want.len() - 1] != then { want.push(then) }
+    }
+    let script = j.script
+    let scenes = std.tasks.par_map_dynamic(want, 1) { t => (t, script.at(t)) }
+    j.read = move scenes
+    true
+}
+
+/// The same again.
+pub fn Job.twin(j: Job) -> Job {
+    let script = j.script.twin()
+    if j.script.fall is .Some(f) { script.fall = .Some(f.twin()) }
+    Job { script: move script, framing: j.framing, width: j.width, height: j.height, quality: j.quality, stops: j.stops, coarse: j.coarse, raw: j.raw, frame: j.frame, colors: if j.colors is .Some(c) { .Some(c.clone()) } else { .None }, solid: j.solid, view: j.view, drawing: j.drawing, crop: j.crop }
+}
+
+pub fn Stage.moment(mut st: Stage, j: Job, time: f64) -> (Scene, World, View) needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let then = held(time, j.script.drawings).0
+    let known: Option<u64> = .None
+    for i in 0..j.read.len() { if j.read[i].0 == then { known = .Some(i) } }
+    let s = if known is .Some(i) { j.read[i].1.clone() } else { j.script.at(then) }
+    // Only the picture of what is around sends rays to all that glows, see `Stage.fast`.
+    st.unlit = st.hasty && j.quality == .Fast
+    defer st.unlit = false
+    let w = st.pose(s)?
+    let v = j.view ?? w.view(s.camera, j.width.to_f32() / j.height.to_f32(), j.framing)
+    (move s, move w, v)
+}
+
+priv fn Picture.fetch(mut out: Picture, p: Params) needs { Gpu } {
+    if out.film.len() == 0 { out.film = Vec.filled(p.width.to_u64() * p.height.to_u64() * 4, 0.0) }
+    Gpu.film(mut out.film)
+}
+
+/// Smooths what is on the film so far. The film itself stays as it is. `how` is `OWN_WAY` and so on.
+priv fn Picture.smooth(mut out: Picture, how: u32) needs { Gpu, std.sys.Clock } fails { GpuError } {
+    let err: [u8; 512] = [0; 512]
+    let t = std.sys.Clock.now()
+    let by = Gpu.denoise(how, mut err)
+    if by < 0 { fail GpuError { message: message(err) } }
+    out.denoiser = if by == 1 { "oidn" } else { "own" }
+    out.nanos += std.sys.Clock.now() - t
+}
+
+/// What is on the film as pixels. `how` is `WITH_AGX` and so on.
+pub fn developed(p: Params, gain: f32, how: u32) -> Vec<u8> needs { Gpu } fails { GpuError } {
+    let err: [u8; 512] = [0; 512]
+    let out: Vec<u8> = Vec.filled(p.width.to_u64() * p.height.to_u64() * 4, 255)
+    if Gpu.develop(gain, how, p.glow, mut out, mut err) != 0 { fail GpuError { message: message(err) } }
+    move out
+}
+
+/// In hundredths. One hundred is no change at all, and so is 0, but black and white is close to it.
+priv fn hundredths(x: f32) -> u32 { if x == 1.0 { 0 } else { std.num.max((x * 100.0 + 0.5).to_u32(), 1) } }
+
+/// What `developed` has to do for a scene.
+pub fn Scene.finish(s: Scene, p: Params) -> u32 {
+    let r = s.render
+    let made = hundredths(r.contrast) << FINISH | hundredths(r.saturation) << (FINISH + 8) | (r.vignette * 100.0 + 0.5).to_u32() << (FINISH + 16)
+    made | (if s.render.aces && !s.look.is_drawn() { WITH_ACES } else { 0 }) | (if s.render.agx && !s.look.is_drawn() { WITH_AGX } else { 0 }) | (if p.clear != 0 { WITH_HOLES } else { 0 }) | (if s.look.has_lines() { WITH_LINES } else { 0 }) | (if s.look.pixel > 0 { WITH_HARD_EDGES } else { 0 })
+}
+
+/// Draws the scene that was sent, or only its lines if the light is real.
+pub fn Scene.draw(s: Scene, p: Params, drawing: u32, cells: u32) needs { Gpu } fails { GpuError } {
+    let err: [u8; 512] = [0; 512]
+    let q = p
+    // Colours are as they were picked. How much light they give is for real light.
+    if s.look.is_drawn() && s.env_strength > 0.0 {
+        q.env_top = p.env_top.scale(1.0 / s.env_strength)
+        q.env_bottom = p.env_bottom.scale(1.0 / s.env_strength)
+    }
+    if Gpu.draw(q, s.drawing(p, drawing, cells), if s.look.pixel > 0 { 1 } else { 0 }, mut err) != 0 { fail GpuError { message: message(err) } }
+}
+
+/// The last steps of a picture that was made in the size for its look: fewer colours, and larger pixels.
+pub fn Job.finish(j: Job, l: Look, p: Params, move px: Vec<u8>) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out = move px
+    match l.palette {
+        .All => {}
+        .These => recolor(mut out, p.width, l.list, l.dither)
+        .Best { many } => if j.colors is .Some(c) { recolor(mut out, p.width, c, l.dither) } else {
+            let own = [out.clone()]
+            recolor(mut out, p.width, best_colors(own, many.to_u64()), l.dither)
+        }
+    }
+    let (w, h) = j.whole()
+    if p.width == w && p.height == h || j.parted(l) { out } else { enlarged(out, p.width, p.height, w, h) }
+}
+
+/// Whether the film cuts to another camera here. Within a frame, none turns by 15 degrees or goes a third of the way to
+/// what it looks at.
+priv fn is_cut(a: Params, b: Params) -> bool {
+    a.cam_fwd.dot(b.cam_fwd) < 0.966 || b.cam_pos.sub(a.cam_pos).length() > std.f32.min(a.focus, b.focus) / 3.0
+}
+
+/// Where every instance stands, by its seat.
+pub fn World.places_now(w: World) -> Vec<Option<math.Transform>> {
+    let now: Vec<Option<math.Transform>> = Vec.filled(w.places.to_u64(), .None)
+    for i in 0..w.seats.len() { now[w.seats[i].to_u64()] = .Some(w.instances[i].to_world) }
+    move now
+}
+
+/// Where each instance stood when `places_now` gave `was`, or where it is if that isn't known.
+pub fn World.places_then(w: World, was: [Option<math.Transform>]) -> Vec<math.Transform> {
+    let placed: Vec<math.Transform> = [n.to_world for n in w.instances]
+    if was.len() == w.places.to_u64() { for i in 0..placed.len() { placed[i] = was[w.seats[i].to_u64()] ?? placed[i] } }
+    move placed
+}
+
+/// Tells the GPU how things moved since the last frame, if it can use that.
+priv fn Stage.follow(mut st: Stage, w: World, p: Params) -> bool needs { Gpu } fails { GpuError } {
+    let err: [u8; 512] = [0; 512]
+    let now = w.places_now()
+    let was: Vec<Params> = []
+    let placed: Vec<math.Transform> = []
+    if st.before is .Some(b) && b.1.len() == now.len() && !is_cut(b.0, p) {
+        was.push(b.0)
+        placed = w.places_then(b.1)
+    } else { placed = w.places_then([]) }
+    let answer = Gpu.follow(p, was, placed, mut err)
+    if answer < 0 { fail GpuError { message: message(err) } }
+    st.before = .Some((p, move now))
+    answer == 0
+}
+
+/// Has samples go through a single tree. The other one is still needed, and has to go somewhere that they don't use.
+priv fn Params.take_tree(mut p: Params, root: u32) {
+    p.memory = p.root
+    p.root = root
+}
+
+/// Nothing of the pictures before is of any use for the next one.
+pub fn Stage.forget(mut st: Stage) {
+    st.before = .None
+    st.glimpsed = .None
+    st.around = .None
+    st.set_aside = .None
+}
+
+/// Lets go of all shapes once a film is done with a shot, if hardly any of them come back in the scripts after it. Else those of every shot
+/// pile up, and the GPU has several copies of all that. Fewer triangles than `much` may stay. Whoever wants one again makes it again.
+pub fn Stage.clear_away(mut st: Stage, later: [Cut], much: u64) -> bool needs { Gpu } {
+    if st.geometry.tris.len() < much { return false }
+    let again: u64 = 0
+    for f in st.figures {
+        let there = false
+        for c in later { for m in c.job.script.models { if m == .Some(f.model) { there = true } } }
+        if there { for l in f.limbs { again += l.placed.count } }
+    }
+    if again * 4 > st.geometry.tris.len() { return false }
+    st.figures.clear()
+    st.struck.clear()
+    st.stale.clear()
+    st.unfit.clear()
+    st.flat = .None
+    st.rooms.clear()
+    st.built = Map.new()
+    st.ready.clear()
+    st.fitted.clear()
+    st.geometry = Geometry {}
+    st.sent = Sent {}
+    st.before = .None
+    st.glimpsed = .None
+    Gpu.start_over()
+    true
+}
+/// A picture as the window has it while things move: light from few pixels that goes on with that of the frames before,
+/// on shapes and colours in full size.
+priv fn Stage.quick(mut st: Stage, w: World, p: Params, frame: Option<u64>) -> u32 needs { Gpu, std.sys.Clock } fails { GpuError } {
+    let now = w.places_now()
+    let corners = st.geometry.tris.len()
+    let was: Vec<Params> = []
+    let placed: Vec<math.Transform> = []
+    if frame is .Some(_) && st.glimpsed is .Some(b) && b.places.len() == now.len() && b.corners == corners && !is_cut(b.eye, p) {
+        was.push(b.eye)
+        placed = w.places_then(b.places)
+    }
+    let looks = if !was.is_empty() { QUICK_LOOKS } else if frame is .Some(_) { QUICK_CUT } else { QUICK_START }
+    let first = (frame ?? 0).to_u32() * (QUICK_START + 1)
+    let q = p
+    let near = p
+    near.max_bounces = std.num.min(p.max_bounces, QUICK_BOUNCES)
+    // Few looks can't even out rare bright ones.
+    if near.clamp_indirect <= 0.0 || near.clamp_indirect > QUICK_CLAMP { near.clamp_indirect = QUICK_CLAMP }
+    for k in 0..looks {
+        q = light_for(near, (p.width, p.height), was, placed, QUICK_MEMORY, first + k)?
+        was = [q]
+        placed = []
+    }
+    st.glimpsed = .Some(Glimpsed { eye: q, places: move now, corners })
+    sharpened(p)?
+    looks
+}
+
+/// How many samples each spot of the picture of what is around gets.
+const AROUND_SAMPLES: u32 = 16
+
+/// Whether the light around that was made for `a` will do for `p`.
+priv fn still_near(a: (Params, Params), p: Params) -> bool {
+    !is_cut(a.1, p) && a.0.cam_pos.sub(p.cam_pos).length() < std.f32.max(a.0.focus, p.focus)
+}
+
+/// How many triangles the graphics card draws, a little less than `most_drawable`. With more, rays look for what the camera sees.
+const DRAWABLE: u64 = 3_000_000
+
+/// Whether the last picture of what is around will do for this camera, see `Stage.fast`.
+priv fn Stage.sees_around(st: Stage, p: Params) -> bool { if st.around is .Some(a) { still_near(a, p) } else { false } }
+
+/// A picture as games make them, without any rays: shadows from pictures that lamps have of the scene, and all other light from one
+/// of what is around, which is the only part that takes a while, so there is one for each shot.
+pub fn Stage.fast(mut st: Stage, w: World, s: Scene, p: Params, gain: f32) -> u32 needs { Gpu, std.sys.Clock, std.tasks.Tasks } fails { GpuError } {
+    let err: [u8; 512] = [0; 512]
+    // It is the same whichever way the camera looks, and a new one shows as a jump in the light. So one that glides keeps it for as
+    // long as it isn't further away than the furthest it has looked since.
+    let known = st.sees_around(p)
+    if !known {
+        let q = p
+        let from_ = p
+        // After a title it is made again from the same place, or the light would jump.
+        if st.set_aside is .Some(a) && still_near(a, p) {
+            from_ = a.0
+            q.cam_pos = from_.cam_pos
+            q.cam_right = from_.cam_right
+            q.cam_up = from_.cam_up
+            q.cam_fwd = from_.cam_fwd
+            q.focus = from_.focus
+        }
+        st.set_aside = .None
+        q.width = 256
+        q.height = 128
+        q.flat = 2
+        q.tent = 0
+        q.lens_radius = 0.0
+        q.guides = 1
+        q.has_backdrop = 0
+        q.mist_amount = 0.0
+        q.clear = 0
+        q.drawn = 0
+        // Those are lamps, and would shine twice.
+        q.key_who = if w.glows.len() <= GLOWING { 1 } else { 0 }
+        if q.clamp_indirect <= 0.0 { q.clamp_indirect = 20.0 }
+        let e = effort(q.width, q.height)
+        q.across = e.across.to_u32()
+        if Gpu.begin(q.width, q.height) != 0 { fail GpuError { message: "out of GPU memory" } }
+        e.even(AROUND_SAMPLES)
+        let units = e.units(0, 1)
+        let rays: Vec<u32> = Vec.filled(units.len() * 2, 0)
+        if Gpu.samples(q, units, mut rays, mut err) != 0 { fail GpuError { message: message(err) } }
+        for i in 0..units.len() { e.took(units[i], rays[i * 2], rays[i * 2 + 1]) }
+        e.settle()
+        if Gpu.count(e.done) != 0 { fail GpuError { message: "out of GPU memory" } }
+        if Gpu.denoise(OWN_WAY, mut err) < 0 { fail GpuError { message: message(err) } }
+        if Gpu.surround(mut err) != 0 { fail GpuError { message: message(err) } }
+        st.around = .Some((from_, p))
+    }
+    if st.around is .Some(a) {
+        let from_ = a.0
+        from_.focus = std.f32.max(from_.focus, p.focus)
+        st.around = .Some((from_, p))
+    }
+    let q = p
+    q.clamp_indirect = gain
+    // It has seen what lines need, and with 2 the colour of what they are on.
+    q.guides = if !s.look.has_lines() { 0 } else if s.look.own_ink { 2 } else { 1 }
+    let bulbs = s.bulbs(w, st.geometry, p.cam_pos.add(p.cam_fwd.scale(p.focus)), p.focus, p.focus * std.f32.sqrt(p.cam_right.dot(p.cam_right) + p.cam_up.dot(p.cam_up)))
+    if Gpu.light(q, bulbs, mut err) != 0 { fail GpuError { message: message(err) } }
+    1
+}
+
+/// How many samples it takes, and where, depends only on the picture, never on speed, so the same scene gives
+/// the same file on every run.
+pub fn Stage.take(mut st: Stage, j: Job, time: f64) -> Picture needs { Gpu, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    let p = st.take_all(j, time)?
+    if p.coming is .None { j.trim(mut p) }
+    move p
+}
+
+/// Waits for the pixels of a picture that was given before it was done.
+pub fn Picture.arrive(mut out: Picture, j: Job) needs { Gpu, std.tasks.Tasks } fails { GpuError } {
+    let (number, p) = out.coming ?? return
+    let err: [u8; 512] = [0; 512]
+    let px: Vec<u8> = Vec.filled(p.width.to_u64() * p.height.to_u64() * 4, 255)
+    out.first = Vec.filled(out.small.width.to_u64() * out.small.height.to_u64(), First {})
+    if Gpu.collect(number, mut px, mut out.first, mut err) != 0 { fail GpuError { message: message(err) } }
+    out.pixels = j.finish(out.scene.look, p, move px)
+    out.coming = .None
+}
+
+/// Waits for the same, but leaves its pixels where they are and gives their number. Nothing if they aren't of this size or have more to go through first.
+pub fn Picture.meet(mut out: Picture, wide: u32, tall: u32) -> Option<u32> needs { Gpu } fails { GpuError } {
+    let (number, p) = out.coming ?? return .None
+    if !(out.scene.look.palette is .All) || p.width != wide || p.height != tall { return .None }
+    let err: [u8; 512] = [0; 512]
+    out.first = Vec.filled(out.small.width.to_u64() * out.small.height.to_u64(), First {})
+    if Gpu.meet(number, mut out.first, mut err) != 0 { fail GpuError { message: message(err) } }
+    out.coming = .None
+    .Some(number)
+}
+
+/// The camera for what is made of a picture, `wide` by `tall` if that is all of it.
+pub fn Job.params(j: Job, w: World, s: Scene, v: View, wide: u32, tall: u32) -> Params {
+    let p = w.params(s, v, wide, tall)
+    if j.parted(s.look) && j.crop is .Some(c) { c.seen(p, j.width, j.height, HALO) } else { p }
+}
+
+priv fn Stage.take_all(mut st: Stage, j: Job, time: f64) -> Picture needs { Gpu, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    let err: [u8; 512] = [0; 512]
+    let (s, w, view) = st.moment(j, time)?
+    let r = s.render
+    let look_here = j.quality != .Solid
+    let whole = j.whole()
+    let (wide, tall) = if look_here { s.look.art_size(r, whole.0, whole.1) } else { whole }
+    let p = j.params(w, s, view, wide, tall)
+    if j.solid || !look_here { p.clear = 0 }
+    let drawing = j.drawing + held(time, s.look.drawings).1
+    let quick = (j.quality == .Quick || j.quality == .Fast) && !s.look.is_drawn()
+    // A quick one makes its own, and clearing one of this size takes a while.
+    let paint = look_here && s.look.is_plain_paint()
+    if !quick && !paint && Gpu.begin(p.width, p.height) != 0 { fail GpuError { message: "a ${p.width}x${p.height} image doesn't fit in GPU memory" } }
+    let draft = j.quality == .Draft
+    let smooth = look_here && !quick && !s.look.is_drawn() && (r.denoise || draft)
+    let how = if !smooth { OWN_WAY } else if draft { QUICK_LOOK } else if j.frame is .Some(_) { FILM_FRAME } else { BEST }
+    // A still can start getting its denoiser ready even while the sky is being painted.
+    let samples = if draft { std.num.min(r.samples, DRAFT_SAMPLES) } else { r.samples }
+    if j.frame is .None { Gpu.warm(how, samples) }
+    defer Gpu.cool()
+    // Without rays nobody looks into the trees of what bends, so those can wait until someone does.
+    if st.hasty && j.quality == .Fast && !(quick && st.sees_around(p)) {
+        w.light_up(st.geometry)
+        p = j.params(w, s, view, wide, tall)
+        if j.solid { p.clear = 0 }
+    }
+    let blind = j.quality == .Fast && quick && !s.look.has_lines() && st.sees_around(p) && w.triangles < DRAWABLE && !w.has_glass()
+    if !blind { st.refit() }
+    st.send_for(w, if look_here { w.sky } else { .None })?
+    let small = p
+    small.width = std.num.max(j.width / j.coarse, 1)
+    small.height = std.num.max(j.height / j.coarse, 1)
+    if j.crop is .Some(c) { small = c.seen(w.params(s, view, whole.0, whole.1), j.width, j.height, 0) }
+    // A quick picture doesn't wait for this. `vulkan.c` can't do that yet.
+    let soon = std.os.target() is .MacOs && j.soon && !j.raw && (j.crop is .None || j.blind) && (paint || (quick && j.quality == .Fast && (j.stops is .Some(_) || !r.auto_exposure)))
+    if quick && !soon { Gpu.ask(small) }
+    let first = if quick || soon || j.blind { [] } else { look(small)? }
+    let steady = smooth && j.frame is .Some(_) && st.follow(w, p)?
+    let out = Picture {
+        pixels: [], film: [], denoiser: "none", samples: 0, noise: 1.0, rays: 0, nanos: 1, stops: 0.0, view
+        first: move first, small, world: move w, scene: move s
+    }
+    if j.quality == .Solid {
+        let t = std.sys.Clock.now()
+        if Gpu.solid(p, mut err) != 0 { fail GpuError { message: message(err) } }
+        out.nanos += std.sys.Clock.now() - t
+        out.samples = 1
+        out.noise = 0.0
+        if j.raw { out.fetch(p) }
+        out.pixels = developed(p, 1.0, 0)?
+        return move out
+    }
+    if out.scene.look.is_drawn() {
+        let t = std.sys.Clock.now()
+        out.scene.draw(p, drawing, if paint && j.quality == .Fast { 2 } else { CELLS })?
+        out.nanos += std.sys.Clock.now() - t
+        out.samples = 1
+        out.noise = 0.0
+        if j.raw { out.fetch(p) }
+        if soon {
+            let number = Gpu.develop_soon(1.0, out.scene.finish(p), small, mut err)
+            if number < 0 { fail GpuError { message: message(err) } }
+            out.coming = .Some((number.to_u32(), p))
+            return move out
+        }
+        out.pixels = j.finish(out.scene.look, p, developed(p, 1.0, out.scene.finish(p))?)
+        return move out
+    }
+
+    if quick {
+        let t = std.sys.Clock.now()
+        if !st.sees_around(p) { st.lit_at = time }
+        st.lit_last = time
+        out.samples = if j.quality == .Fast { st.fast(out.world, out.scene, p, std.f32.exp2(j.stops ?? r.exposure))? } else { st.quick(out.world, p, j.frame)? }
+        out.nanos += std.sys.Clock.now() - t
+        out.denoiser = "own"
+        if j.raw || (j.stops is .None && r.auto_exposure) { out.fetch(p) }
+        out.stops = j.stops ?? (if r.auto_exposure { auto_exposure(out.film) } else { r.exposure })
+        if out.scene.look.has_lines() { out.scene.draw(p, drawing, 1)? }
+        if soon {
+            let number = Gpu.develop_soon(std.f32.exp2(out.stops), out.scene.finish(p), small, mut err)
+            if number < 0 { fail GpuError { message: message(err) } }
+            out.coming = .Some((number.to_u32(), p))
+            return move out
+        }
+        out.pixels = j.finish(out.scene.look, p, developed(p, std.f32.exp2(out.stops), out.scene.finish(p))?)
+        out.first = look(small)?
+        return move out
+    }
+    if j.frame is .Some(_) && !steady { Gpu.warm(how, samples) }
+    let target = if draft { 0.0 } else { r.noise_target }
+    let open_for = r.shutter.to_f64() / r.fps.to_f64()
+    let steps: u32 = 1
+    if j.script.moves && open_for > 0.0 && j.script.drawings == 0.0 && out.scene.look.pixel == 0 {
+        let (s0, w0, v0) = st.moment(j, time - open_for * 0.5)?
+        let (s1, w1, v1) = st.moment(j, time + open_for * 0.5)?
+        let far = travel(w0, j.params(w0, s0, v0, wide, tall), w1, j.params(w1, s1, v1, wide, tall))
+        steps = std.num.clamp(std.f32.ceil(std.f32.min(far, 1000.0) / 1.5).to_u32(), 1, std.num.min(samples, MOST_STEPS))
+    }
+    p.guides = if smooth { 1 } else { 0 }
+    // Noise that stays the same from frame to frame wouldn't average out. Without `steady` it had better stay.
+    if steady && j.frame is .Some(n) { p.seed += (if j.script.drawings > 0.0 { held(time, j.script.drawings).1 } else { n.to_u32() }) * 7919 }
+    let e = effort(p.width, p.height)
+    let uneven = r.adaptive && !draft
+    let goal = std.num.min(samples, if target > 0.0 { FIRST_LOOK / 2 } else if uneven { FIRST_LOOK } else { samples })
+    e.even(goal)
+    let batch: u64 = 512
+    // How many samples each moment gets.
+    let each = if Gpu.takes_one_tree() != 0 { p.width.to_u64() * p.height.to_u64() * (samples / steps).to_u64() } else { 0 }
+    let flat: Option<u32> = if steps == 1 { st.flatten(out.world, each) } else { .None }
+    let rays: Vec<u32> = []
+    while true {
+        for k in 0..steps {
+            let units = e.units(k, steps)
+            rays = Vec.filled(units.len() * 2, 0)
+            if units.len() == 0 { continue }
+            let q = p
+            if flat is .Some(root) { q.take_tree(root) }
+            if steps > 1 {
+                let (sk, wk, vk) = st.moment(j, time + open_for * ((k.to_f64() + 0.5) / steps.to_f64() - 0.5))?
+                q = j.params(wk, sk, vk, wide, tall)
+                q.guides = p.guides
+                q.clear = p.clear
+                st.send(wk)?
+                if st.flatten(wk, each) is .Some(root) { q.take_tree(root) }
+            }
+            let at: u64 = 0
+            while at < units.len() {
+                let stop = std.num.min(at + batch, units.len())
+                let t = std.sys.Clock.now()
+                if Gpu.samples(q, units[at..stop], mut rays[at * 2..stop * 2], mut err) != 0 { fail GpuError { message: message(err) } }
+                let took = std.num.max(std.sys.Clock.now() - t, 1)
+                out.nanos += took
+                batch = std.num.clamp((stop - at) * BATCH_NANOS / took, 64, batch * 8)
+                at = stop
+            }
+            for i in 0..units.len() {
+                e.took(units[i], rays[i * 2], rays[i * 2 + 1])
+                out.rays += rays[i * 2].to_u64()
+            }
+        }
+        e.settle()
+        if Gpu.count(e.done) != 0 { fail GpuError { message: "out of GPU memory" } }
+        let last = goal >= samples
+        if last && !j.raw { break }
+        out.fetch(p)
+        e.average(mut out.film)
+        let dark = 0.1 * std.f32.exp2(-(j.stops ?? (if r.auto_exposure { auto_exposure(out.film) } else { r.exposure })))
+        out.noise = if goal < 2 { 1.0 } else { noise_of(out.film, dark) }
+        if last || out.noise <= target { break }
+        let sure = goal >= FIRST_LOOK
+        goal = std.num.min(samples, goal + std.num.max(8, if target > 0.0 { goal / 4 } else { goal * 2 }))
+        if !uneven || !sure {
+            e.even(goal)
+            continue
+        }
+        let errors = e.errors(out.film, dark, false)
+        if smooth && target <= 0.0 {
+            // Noise that will be smoothed away needs no samples, so go by what is left after that. A noise
+            // target, though, is about noise before smoothing.
+            out.smooth(OWN_WAY)?
+            out.fetch(p)
+            errors = e.left(out.film, dark, errors)
+        }
+        e.share(errors, goal)
+    }
+    out.samples = e.samples()
+    if steady {
+        if Gpu.steady(std.f32.exp2(j.stops ?? r.exposure), mut err) != 0 { fail GpuError { message: message(err) } }
+        out.denoiser = "metalfx"
+    } else if smooth { out.smooth(how)? }
+    if j.raw || (j.stops is .None && r.auto_exposure) {
+        out.fetch(p)
+        if !smooth { e.average(mut out.film) }
+    }
+    out.stops = j.stops ?? (if r.auto_exposure { auto_exposure(out.film) } else { r.exposure })
+    if out.scene.look.has_lines() { out.scene.draw(p, drawing, CELLS)? }
+    out.pixels = j.finish(out.scene.look, p, developed(p, std.f32.exp2(out.stops), out.scene.finish(p))?)
+    move out
+}

@@ -1,0 +1,18 @@
+namespace kiln
+
+test "only the denoiser that Kiln knows gets in" {
+    provide { std.sys.Host } {
+        let m = "/tmp/kiln-denoiser-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(m) catch { std.sys.IoError { .. } => {} } }
+        std.sys.Fs.make_dir_all("$m/Denoiser/$OIDN_VERSION/lib")?
+        std.sys.Fs.write("$m/Denoiser/$OIDN_VERSION/lib/${SIEVES[1].lib}", [1])?
+        std.sys.Fs.write("$m/other.tar.gz", [1, 2, 3])?
+        for s in SIEVES {
+            assert place_denoiser(s, "$m/other.tar.gz", m)?.contains("isn't the file that ${s.url()} should give")
+            assert s.sha256.len() == 64
+        }
+        // The one from before is still there.
+        assert denoiser_library(m) == "$m/Denoiser/$OIDN_VERSION/lib/${SIEVES[1].lib}"
+        assert denoiser_library("/elsewhere") == ""
+    }
+}

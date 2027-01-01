@@ -1,0 +1,199 @@
+/// Cuts something with hollows into solids without any, so that a ball can lie in a bowl.
+///
+/// It fills the shape with small cubes and cuts where that leaves the least air between the parts and the hulls around
+/// them. The parts themselves then come from the shape, not from the cubes, so they fit it closely.
+namespace kiln
+
+/// Cubes along the longest side.
+const CUBES: u64 = 44
+
+@derive(Copy)
+pub struct Hunk { lo: [u64; 3], hi: [u64; 3], air: f32 = 0.0, full: f32 = 0.0 }
+
+pub struct Cubes { n: [u64; 3], size: f32, from_: math.Vec3, full: Vec<bool>, skin: Vec<bool> }
+
+@inline(always)
+priv fn Cubes.at(c: Cubes, x: u64, y: u64, z: u64) -> u64 { (z * c.n[1] + y) * c.n[0] + x }
+
+pub fn cubes_of(verts: [math.Vec3], tris: [Corners]) -> Option<Cubes> {
+    let b = Box3 {}
+    for v in verts { b = b.add(v) }
+    let s = b.size()
+    let long = std.f32.max(s.x, std.f32.max(s.y, s.z))
+    if !(long > 0.0) || !std.f32.is_finite(long) { return .None }
+    let size = long / CUBES.to_f32()
+    let n: [u64; 3] = [(s.x / size).to_u64() + 3, (s.y / size).to_u64() + 3, (s.z / size).to_u64() + 3]
+    // One layer of air all around, and the shape in the middle of the rest.
+    let from_ = b.center().sub(v3(n[0].to_f32(), n[1].to_f32(), n[2].to_f32()).scale(size * 0.5))
+    let c = Cubes { n, size, from_, full: Vec.filled(n[0] * n[1] * n[2], true), skin: Vec.filled(n[0] * n[1] * n[2], false) }
+    for t in tris {
+        let a = verts[t.a.to_u64()]
+        let e = verts[t.b.to_u64()].sub(a)
+        let f = verts[t.c.to_u64()].sub(a)
+        let most = std.f32.max(e.length(), std.f32.max(f.length(), e.sub(f).length()))
+        let k = std.num.min((most / (size * 0.45)).to_u64() + 1, 400)
+        for i in 0..k + 1 { for j in 0..k + 1 - i {
+            let p = a.add(e.scale(i.to_f32() / k.to_f32())).add(f.scale(j.to_f32() / k.to_f32())).sub(from_).scale(1.0 / size)
+            let at = c.at(std.num.min(std.f32.max(p.x, 0.0).to_u64(), n[0] - 1), std.num.min(std.f32.max(p.y, 0.0).to_u64(), n[1] - 1), std.num.min(std.f32.max(p.z, 0.0).to_u64(), n[2] - 1))
+            c.skin[at] = true
+        } }
+    }
+    // What the air gets to from outside isn't inside.
+    let wait: Vec<u64> = [0]
+    c.full[0] = false
+    let step: [u64; 3] = [1, n[0], n[0] * n[1]]
+    while wait.len() > 0 {
+        let at = wait[wait.len() - 1]
+        wait.truncate(wait.len() - 1)
+        let p: [u64; 3] = [at % n[0], at / n[0] % n[1], at / n[0] / n[1]]
+        for k in 0u64..3 {
+            if p[k] > 0 && c.full[at - step[k]] && !c.skin[at - step[k]] {
+                c.full[at - step[k]] = false
+                wait.push(at - step[k])
+            }
+            if p[k] + 1 < n[k] && c.full[at + step[k]] && !c.skin[at + step[k]] {
+                c.full[at + step[k]] = false
+                wait.push(at + step[k])
+            }
+        }
+    }
+    .Some(move c)
+}
+
+/// How much air there is between a chunk and the hull around it, in cubes, and how many cubes are full.
+pub fn Cubes.air(c: Cubes, k: Hunk) -> (f32, f32) {
+    let points: Vec<math.Vec3> = []
+    let many: u64 = 0
+    for z in k.lo[2]..k.hi[2] { for y in k.lo[1]..k.hi[1] {
+        let first: Option<u64> = .None
+        let last: u64 = 0
+        let row = c.at(0, y, z)
+        for x in k.lo[0]..k.hi[0] { if c.full[row + x] {
+            if first is .None { first = .Some(x) }
+            last = x
+            many += 1
+        } }
+        let .Some(a) = first else { continue }
+        for q in [(y, z), (y + 1, z), (y, z + 1), (y + 1, z + 1)] {
+            points.push(v3(a.to_f32(), q.0.to_f32(), q.1.to_f32()))
+            points.push(v3((last + 1).to_f32(), q.0.to_f32(), q.1.to_f32()))
+        }
+    } }
+    if many == 0 { return (0.0, 0.0) }
+    let .Some(h) = hull_of(points, 60) else { return (0.0, many.to_f32()) }
+    (std.f32.max(h.heft().volume - many.to_f32(), 0.0), many.to_f32())
+}
+
+/// How much it needs to be cut. Round things made of cubes always have a little air.
+priv fn Hunk.wants(k: Hunk) -> f32 { if k.air < k.full * 0.07 { 0.0 } else { k.air } }
+
+/// The best place to cut a chunk in two.
+priv fn Cubes.cut(c: Cubes, k: Hunk) -> Option<(Hunk, Hunk)> needs { std.tasks.Tasks } {
+    let tries: Vec<(u64, u64)> = []
+    for axis in 0u64..3 {
+        let n = k.hi[axis] - k.lo[axis]
+        if n < 4 { continue }
+        let much: Vec<i64> = Vec.filled(n, 0)
+        for z in k.lo[2]..k.hi[2] { for y in k.lo[1]..k.hi[1] { for x in k.lo[0]..k.hi[0] { if c.full[c.at(x, y, z)] { much[(if axis == 0 { x } else if axis == 1 { y } else { z }) - k.lo[axis]] += 1 } } } }
+        // Where a slice differs the most from the one before it, and a few places in between.
+        let steps: Vec<(i64, u64)> = [((much[i] - much[i - 1]).abs(), i) for i in 1..n]
+        steps.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
+        let at: Vec<u64> = [s.1 for s in steps[..std.num.min(5u64, steps.len())]]
+        for i in 1u64..6 { at.push(n * i / 6) }
+        at.sort()
+        for i in 0..at.len() { if at[i] > 0 && at[i] < n && (i == 0 || at[i] != at[i - 1]) { tries.push((axis, k.lo[axis] + at[i])) } }
+    }
+    let found = std.tasks.par_map_dynamic(tries, 1) { t =>
+        let (a, b) = halves_at(k, t.0, t.1)
+        (c.air(a), c.air(b))
+    }
+    // Half a ring has as much air as before, so if nothing helps yet, halves are the way to get somewhere.
+    let best: Option<u64> = .None
+    let least = std.f32.INFINITY
+    for i in 0..tries.len() {
+        let (x, y) = found[i]
+        if x.1 == 0.0 || y.1 == 0.0 { continue }
+        let cost = x.0 + y.0 + 0.1 * k.air * (x.1 - y.1).abs() / (x.1 + y.1)
+        if cost < least {
+            least = cost
+            best = .Some(i)
+        }
+    }
+    let i = best?
+    let (a, b) = halves_at(k, tries[i].0, tries[i].1)
+    a.air = found[i].0.0
+    a.full = found[i].0.1
+    b.air = found[i].1.0
+    b.full = found[i].1.1
+    .Some((a, b))
+}
+
+priv fn halves_at(k: Hunk, axis: u64, at: u64) -> (Hunk, Hunk) {
+    let (a, b) = (k, k)
+    a.hi[axis] = at
+    b.lo[axis] = at
+    (a, b)
+}
+
+/// The corners of a triangle's part inside a box.
+priv fn cropped_to(poly: Vec<math.Vec3>, lo: math.Vec3, hi: math.Vec3, mut out: Vec<math.Vec3>) {
+    let poly = poly.clone()
+    for side in 0u64..6 {
+        let n = [math.Vec3.X, math.Vec3.Y, math.Vec3.Z, math.Vec3.NEG_X, math.Vec3.NEG_Y, math.Vec3.NEG_Z][side]
+        let d = if side < 3 { hi.dot(n) } else { lo.dot(n) }
+        let next: Vec<math.Vec3> = []
+        for i in 0..poly.len() {
+            let (p, q) = (poly[i], poly[(i + 1) % poly.len()])
+            let (x, y) = (p.dot(n) - d, q.dot(n) - d)
+            if x <= 0.0 { next.push(p) }
+            if (x < 0.0 && y > 0.0) || (x > 0.0 && y < 0.0) { next.push(p.add(q.sub(p).scale(x / (x - y)))) }
+        }
+        poly = move next
+        if poly.len() == 0 { return }
+    }
+    for p in poly { out.push(p) }
+}
+
+/// Convex solids that together make up a shape, `most` of them at most: one, if it has no hollows to speak of.
+pub fn carve(verts: [math.Vec3], tris: [Corners], most: u64) -> Vec<Vec<math.Vec3>> needs { std.tasks.Tasks } {
+    let whole: Vec<Vec<math.Vec3>> = [[v for v in verts]]
+    let .Some(c) = cubes_of(verts, tris) else { return whole }
+    let chunks: Vec<Hunk> = [Hunk { lo: [1, 1, 1], hi: [c.n[0] - 1, c.n[1] - 1, c.n[2] - 1] }]
+    let (air, full) = c.air(chunks[0])
+    chunks[0].air = air
+    chunks[0].full = full
+    if air < full * 0.1 { return whole }
+    let enough = std.f32.max((air + full) * 0.006, 12.0)
+    while chunks.len() < most {
+        let worst: u64 = 0
+        for i in 0..chunks.len() { if chunks[i].wants() > chunks[worst].wants() { worst = i } }
+        if chunks[worst].wants() < enough { break }
+        let .Some((a, b)) = c.cut(chunks[worst]) else {
+            chunks[worst].air = 0.0
+            continue
+        }
+        chunks[worst] = a
+        chunks.push(b)
+    }
+    let parts = std.tasks.par_map_dynamic(chunks, 1) { k =>
+        let lo = c.from_.add(v3(k.lo[0].to_f32(), k.lo[1].to_f32(), k.lo[2].to_f32()).scale(c.size))
+        let hi = c.from_.add(v3(k.hi[0].to_f32(), k.hi[1].to_f32(), k.hi[2].to_f32()).scale(c.size))
+        let out: Vec<math.Vec3> = []
+        for t in tris {
+            let (p, q, r) = (verts[t.a.to_u64()], verts[t.b.to_u64()], verts[t.c.to_u64()])
+            let b = Box3 {}.add(p).add(q).add(r)
+            if b.min.x > hi.x || b.min.y > hi.y || b.min.z > hi.z || b.max.x < lo.x || b.max.y < lo.y || b.max.z < lo.z { continue }
+            cropped_to([p, q, r], lo, hi, mut out)
+        }
+        // Where cuts meet in the middle of something solid, there is no triangle.
+        for i in 0u64..8 {
+            let x = if i & 1 == 0 { k.lo[0] } else { k.hi[0] - 1 }
+            let y = if i & 2 == 0 { k.lo[1] } else { k.hi[1] - 1 }
+            let z = if i & 4 == 0 { k.lo[2] } else { k.hi[2] - 1 }
+            let at = c.at(x, y, z)
+            if c.full[at] && !c.skin[at] { out.push(v3(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z })) }
+        }
+        out
+    }
+    [p.clone() for p in parts if p.len() > 3]
+}

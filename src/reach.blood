@@ -1,0 +1,259 @@
+/// Reaching: turns the joints of a limb until its hand or foot is where it should be.
+namespace kiln
+
+/// What to reach for: a place in the scene, or a point of an object, in its own directions and size.
+@derive(Copy)
+pub enum Aim {
+    Place { at: math.Vec3 }
+    Thing { object: u64, grip: math.Vec3 }
+}
+
+/// How far a bone stayed away from what it reached for.
+pub struct Miss { bone: str, by: f32 }
+
+/// The bones that turn when one of them reaches.
+pub struct Reacher {
+    /// The one that was asked, which is the last of the chain or hangs from it.
+    bone: u64
+    /// Parents first.
+    chain: Vec<u64>
+    /// What gets there, as the bone sees it.
+    point: math.Vec3
+    /// Where its middle goes when it points along `along`, in the model's own directions. Pointing elsewhere turns both.
+    along: math.Vec3
+    middle: math.Vec3
+    /// Feet stay as level as they were. Hands go along with the arm.
+    foot: bool
+}
+
+const ARMS: [str; 5] = ["arm", "hand", "elbow", "wrist", "shoulder"]
+const LEGS: [str; 10] = ["leg", "shin", "knee", "foot", "ankle", "calf", "thigh", "toe", "paw", "hoof"]
+/// These are at the end of a limb, however long they are themselves.
+const LAST_ONES: [str; 6] = ["hand", "foot", "wrist", "ankle", "paw", "hoof"]
+
+priv fn names_one(name: str, words: [str]) -> bool {
+    for w in words { if name.contains(w) { return true } }
+    false
+}
+
+/// 1 for the left of the model, -1 for its right, 0 for neither.
+priv fn hand_side(name: str) -> f32 { if name.starts_with("left_") { 1.0 } else if name.starts_with("right_") { -1.0 } else { 0.0 } }
+
+/// The part of `v` at a right angle to `way`, one long.
+priv fn across(way: math.Vec3, v: math.Vec3) -> math.Vec3 {
+    for x in [v, math.Vec3.Z, math.Vec3.X] {
+        let s = x.sub(way.scale(way.dot(x)))
+        if s.length() > 1.0e-4 * x.length() && x != math.Vec3.ZERO { return s.normalize_or_zero() }
+    }
+    math.Vec3.X
+}
+
+/// Turns `a` into `b`, and what is across it from `p` to `q`.
+priv fn aim(a: math.Vec3, p: math.Vec3, b: math.Vec3, q: math.Vec3) -> math.Quat {
+    let swing = math.Quat.from_rotation_arc(a, b)
+    let x = swing.mul_vec3(p)
+    math.Quat.from_axis_angle(b, std.f32.atan2(b.dot(x.cross(q)), x.dot(q))).mul(swing)
+}
+
+/// The point of a bone that counts, as the bone sees it: where it ends. For hands and feet it is the wrist or ankle.
+pub fn Model.end(m: Model, bone: u64) -> math.Vec3 { if names_one(m.bones[bone].name, LAST_ONES) { math.Vec3.ZERO } else { m.bones[bone].tip ?? math.Vec3.ZERO } }
+
+/// The limb that `bone` reaches with. Two joints, as in an arm or a leg, unless more are asked for. `None` when nothing above it can turn.
+pub fn Model.limb(m: Model, bone: u64, joints: u32) -> Option<Reacher> {
+    let b = m.bones[bone]
+    let point = m.end(bone)
+    let asked = if joints > 0 { joints } else { b.joints }
+    let chain: Vec<u64> = []
+    let up = if point == math.Vec3.ZERO { b.parent } else { bone.to_u32() }
+    while up != NOTHING && chain.len() < (if asked > 0 { asked.to_u64() } else { 2 }) {
+        let k = up.to_u64()
+        // The model itself stays where it was put, and so does whatever isn't part of the skeleton.
+        if if m.ours() { m.bones[k].parent == NOTHING } else { b.joint && !m.bones[k].joint } { break }
+        // An arm ends at the shoulder, and doesn't pull the chest along unless told to.
+        if asked == 0 && hand_side(b.name) != 0.0 && hand_side(m.bones[k].name) != hand_side(b.name) { break }
+        chain.push(k)
+        up = m.bones[k].parent
+    }
+    if chain.len() == 0 { return .None }
+    chain.reverse()
+    let back = m.own().conjugate()
+    let from_ = m.rest[chain[0]].translation
+    let span = back.mul_vec3(m.rest[bone].transform_point3(point).sub(from_))
+    let along = span.normalize_or_zero()
+    let bend = b.bend
+    let arm = names_one(b.name, ARMS)
+    let leg = names_one(b.name, LEGS)
+    for k in chain {
+        if bend is .None { bend = m.bones[k].bend }
+        if names_one(m.bones[k].name, ARMS) { arm = true }
+        if names_one(m.bones[k].name, LEGS) { leg = true }
+    }
+    let middle = v3(0.0, -1.0, 0.0)
+    if bend is .Some(w) { middle = w } else {
+        let off = math.Vec3.ZERO
+        if chain.len() == 2 {
+            let elbow = back.mul_vec3(m.rest[chain[1]].translation.sub(from_))
+            off = elbow.sub(along.scale(along.dot(elbow)))
+        }
+        if off.length() > span.length() * 0.1 { middle = off } else if arm && !leg {
+            // Out and down is the middle of where arms go, so that elbows turn smoothly everywhere else.
+            let side = hand_side(b.name)
+            if side == 0.0 { side = if back.mul_vec3(from_).x < 0.0 { -1.0 } else { 1.0 } }
+            along = v3(side, 0.0, -1.0).normalize_or_zero()
+            middle = math.Vec3.Y
+        } else if leg { along = math.Vec3.NEG_Z }
+    }
+    if along == math.Vec3.ZERO { along = math.Vec3.NEG_Z }
+    .Some(Reacher { bone, chain: move chain, point, along, middle: across(along, middle), foot: leg && point == math.Vec3.ZERO })
+}
+
+/// Bends a chain of any length towards `goal`, going back and forth along it. `p` holds its joints and its end.
+priv fn stretch(p: [math.Vec3], goal: math.Vec3, lean: math.Vec3) -> Vec<math.Vec3> {
+    let n = p.len() - 1
+    let long: Vec<f32> = [p[i + 1].sub(p[i]).length() for i in 0..n]
+    let total: f32 = 0.0
+    for l in long { total += l }
+    let q: Vec<math.Vec3> = [x for x in p]
+    let way = goal.sub(p[0])
+    if way.length() >= total {
+        for i in 0..n { q[i + 1] = q[i].add(way.normalize_or_zero().scale(long[i])) }
+        return move q
+    }
+    // Something straight wouldn't know where to bend.
+    for i in 1..n { q[i] = q[i].add(lean.scale(total)) }
+    for _ in 0u64..100 {
+        q[n] = goal
+        for k in 0..n {
+            let i = n - 1 - k
+            q[i] = q[i + 1].add(q[i].sub(q[i + 1]).normalize_or_zero().scale(long[i]))
+        }
+        q[0] = p[0]
+        for i in 0..n { q[i + 1] = q[i].add(q[i + 1].sub(q[i]).normalize_or_zero().scale(long[i])) }
+        if q[n].sub(goal).length() < total * 1.0e-5 { break }
+    }
+    move q
+}
+
+/// Turns the joints of a limb in `pose` so that it gets to `goal`, a point in the model, or as near as it can.
+/// `toward` is where its middle should point, in the model's own directions, and `much` how far to go there from the pose as it is.
+pub fn Model.reach(m: Model, mut pose: Vec<Joint>, l: Reacher, goal: math.Vec3, toward: Option<math.Vec3>, much: f32) {
+    if much <= 0.0 { return }
+    let n = l.chain.len()
+    let placed = m.chain(pose)
+    let turns = m.turns(pose)
+    let p: Vec<math.Vec3> = [placed[c].translation for c in l.chain]
+    p.push(placed[l.bone].transform_point3(l.point))
+    let up = m.bones[l.chain[0]].parent
+    let base = if up == NOTHING { m.stand() } else { turns[up.to_u64()] }
+    // Elbows and knees go along when the body leans.
+    let own = m.own()
+    let body = if up == NOTHING { own } else { base.mul(m.rest_turn[up.to_u64()].conjugate()).mul(own) }
+    let span = goal.sub(p[0])
+    let way = if span.length() > 1.0e-9 { span.normalize_or_zero() } else { p[n].sub(p[0]).normalize_or_zero() }
+    if way == math.Vec3.ZERO { way = body.mul_vec3(l.along) }
+    let middle = if toward is .Some(w) { across(way, body.mul_vec3(w)) } else { across(way, math.Quat.from_rotation_arc(body.mul_vec3(l.along), way).mul_vec3(body.mul_vec3(l.middle))) }
+    let q: Vec<math.Vec3> = if n == 2 {
+        let a = p[1].sub(p[0]).length()
+        let b = p[2].sub(p[1]).length()
+        let far = std.f32.clamp(span.length(), (a - b).abs(), a + b)
+        let c = if a * far > 0.0 { std.f32.clamp((a * a + far * far - b * b) / (2.0 * a * far), -1.0, 1.0) } else { 0.0 }
+        [p[0], p[0].add(way.scale(a * c)).add(middle.scale(a * std.f32.sqrt(1.0 - c * c))), p[0].add(way.scale(far))]
+    } else { stretch(p, goal, middle.scale(if toward is .Some(_) { 0.3 } else { 0.02 })) }
+    let parent = base
+    for i in 0..n {
+        let c = l.chain[i]
+        let seen = turns[c].conjugate().mul_vec3(p[i + 1].sub(p[i])).normalize_or_zero()
+        let to = q[i + 1].sub(q[i]).normalize_or_zero()
+        let g = parent.mul(pose[c].turn)
+        if seen != math.Vec3.ZERO && to != math.Vec3.ZERO {
+            if n == 2 {
+                // From the pose at rest, so that nothing twists more than the limb as a whole asks for.
+                let was = m.rest_turn[c].mul_vec3(seen)
+                let side = math.Quat.from_rotation_arc(own.mul_vec3(l.along), was).mul_vec3(own.mul_vec3(l.middle))
+                g = aim(was, across(was, side), to, way.cross(middle).cross(to)).mul(m.rest_turn[c])
+            } else { g = math.Quat.from_rotation_arc(g.mul_vec3(seen), to).mul(g) }
+        }
+        pose[c].turn = pose[c].turn.slerp(parent.conjugate().mul(g).normalize_or_identity(), least(much, 1.0)).normalize_or_identity()
+        parent = g
+    }
+    if l.foot && m.bones[l.bone].parent.to_u64() == l.chain[n - 1] {
+        pose[l.bone].turn = pose[l.bone].turn.slerp(parent.conjugate().mul(turns[l.bone]).normalize_or_identity(), least(much, 1.0)).normalize_or_identity()
+    }
+}
+
+/// How long the limb is when it is straight.
+priv fn Model.length(m: Model, l: Reacher) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..l.chain.len() {
+        let next = if i + 1 < l.chain.len() { m.rest[l.chain[i + 1]].translation } else { m.rest[l.bone].transform_point3(l.point) }
+        sum += next.sub(m.rest[l.chain[i]].translation).length()
+    }
+    sum
+}
+
+/// How far a limb is from `goal`, or 0 when that is too little to see. `scale` is the object's, or one for the model's own size.
+priv fn Model.short_of(m: Model, l: Reacher, placed: [math.Transform], goal: math.Vec3, scale: math.Vec3) -> f32 {
+    let by = placed[l.bone].transform_point3(l.point).sub(goal)
+    if by.length() > m.length(l) * 0.005 { by.mul(scale).length() } else { 0.0 }
+}
+
+/// Which bones of an object didn't get to where they reach, once they are in this pose, and by how many metres.
+pub fn Model.misses(m: Model, o: Object, goals: [Option<math.Vec3>], placed: [math.Transform]) -> Vec<Miss> {
+    let out: Vec<Miss> = []
+    for i in 0..goals.len() {
+        if o.bones[i].much < 0.99 { continue }
+        if goals[i] is .Some(g) && m.bone(o.bones[i].name) is .Some(k) && m.limb(k, o.bones[i].joints) is .Some(l) {
+            let by = m.short_of(l, placed, g, o.scale)
+            if by > 0.0 { out.push(Miss { bone: o.bones[i].name.clone(), by }) }
+        }
+    }
+    move out
+}
+
+/// Works the points that bones reach for in a clip into plain turns of its joints, which any program can play.
+pub fn Model.settle_reaches(m: Model, mut clip: Clip, who: [u64], tracks: [Track]) {
+    let limbs: Vec<(Reacher, u64)> = []
+    for i in 0..who.len() { if m.limb(who[i], 0) is .Some(l) { limbs.push((l, i)) } }
+    let turned: Vec<u64> = []
+    for l in limbs {
+        for c in l.0.chain { if !has_one(turned, c) { turned.push(c) } }
+        if l.0.foot && !has_one(turned, l.0.bone) { turned.push(l.0.bone) }
+    }
+    let seconds = clip.seconds.to_f64()
+    let steps = std.f64.ceil(seconds * 60.0).to_u64()
+    let times: Vec<f32> = []
+    let values: Vec<Vec<f32>> = [[] for _ in turned]
+    let worst: Vec<(f32, f32)> = [(0.0, 0.0) for _ in limbs]
+    for k in 0..steps + 1 {
+        let t = if steps == 0 { 0.0 } else { seconds * k.to_f64() / steps.to_f64() }
+        let pose = m.still()
+        clip.onto(mut pose, t.to_f32())
+        let goals: Vec<math.Vec3> = []
+        for l in limbs {
+            let v = tracks[l.1].values(t)
+            goals.push(v3(v[0].to_f32(), v[1].to_f32(), v[2].to_f32()))
+            m.reach(mut pose, l.0, goals[goals.len() - 1], .None, 1.0)
+        }
+        let placed = m.chain(pose)
+        for i in 0..limbs.len() {
+            let by = m.short_of(limbs[i].0, placed, goals[i], math.Vec3.ONE)
+            if by > worst[i].0 { worst[i] = (by, t.to_f32()) }
+        }
+        times.push(t.to_f32())
+        for i in 0..turned.len() {
+            let q = pose[turned[i]].turn
+            for x in [q.x, q.y, q.z, q.w] { values[i].push(x) }
+        }
+    }
+    for i in 0..limbs.len() {
+        if worst[i].0 > 0.0 { clip.notes.push("in the clip ${quote(clip.name)}, ${m.bones[limbs[i].0.bone].name} stays up to ${number(short(worst[i].0))} m away from where it reaches, the most at ${number(short(worst[i].1))}s; the limb is too short for that, so bring the point or the body nearer") }
+    }
+    let kept: Vec<Channel> = [Channel { bone: c.bone, what: c.what, how: c.how, times: c.times.clone(), values: c.values.clone() } for c in clip.channels if !(c.what == .Turn && has_one(turned, c.bone))]
+    for i in 0..turned.len() { kept.push(Channel { bone: turned[i], what: .Turn, how: .Straight, times: times.clone(), values: values[i].clone() }) }
+    clip.channels = move kept
+}
+
+priv fn has_one(list: [u64], x: u64) -> bool {
+    for y in list { if y == x { return true } }
+    false
+}

@@ -1,0 +1,231 @@
+/// Drawn looks, palettes, large pixels and sprite sheets. Some of these run on the real GPU.
+namespace kiln
+
+/// A box of one metre seen from the front, in a flat picture of two metres.
+const SQUARE: str = r##"{"render": {"width": 64, "height": 64, "transparent": true, "samples": 8, "noise_target": 0}, "look": {"style": "flat"}, "materials": {"m": {"color": "#cc3311"}},
+    "camera": {"flat": true, "tall": 2, "position": [0, -5, 0], "look_at": [0, 0, 0]}, "objects": [{"name": "b", "shape": "box", "material": "m", "position": [0.01, 0, 0.01]}],
+    "lights": [{"type": "sun", "power": 3, "direction": [0.3, 0.6, -1]}]}"##
+
+priv fn drawn(sets: [str]) -> Picture needs { Gpu, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, GpuError, std.sys.IoError } {
+    drawn_from(SQUARE, sets)?
+}
+priv fn drawn_from(text: str, sets: [str]) -> Picture needs { Gpu, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, GpuError, std.sys.IoError } {
+    let doc = parse(text)?
+    for s in sets { doc = assign(doc, s)? }
+    let st = Stage {}
+    let j = st.plan(doc, ".", [], Args {}, 1)?
+    open_gpu()?
+    st.take(j, 0.0)?
+}
+
+priv fn hues(px: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..px.len() / 4 {
+        if px[i * 4 + 3] == 0 { continue }
+        let c = px[i * 4].to_u32() << 16 | px[i * 4 + 1].to_u32() << 8 | px[i * 4 + 2].to_u32()
+        let known = false
+        for o in out { if o == c { known = true } }
+        if !known { out.push(c) }
+    }
+    out
+}
+
+priv fn covered(px: [u8]) -> f64 {
+    let sum: u64 = 0
+    for i in 0..px.len() / 4 { sum += px[i * 4 + 3].to_u64() }
+    sum.to_f64() / 255.0 / (px.len() / 4).to_f64()
+}
+
+test "looks: a flat camera measures true, and what is see-through covers just what it should" {
+    provide { std.sys.Host, Gpu, std.tasks.PoolTasks } {
+        // A quarter of the picture, whether it is drawn or in real light.
+        for style in ["flat", "real"] { assert (covered(drawn(["look.style=$style"])?.pixels) - 0.25).abs() < 0.004 }
+        // Going back doesn't make it smaller.
+        assert (covered(drawn(["camera.position=[0,-50,0]"])?.pixels) - 0.25).abs() < 0.004
+        // Where a point shows is where a ray finds it.
+        let p = drawn(["camera.position=[3,-4,2]"])?
+        let q = p.small
+        let hits: u64 = 0
+        for y in 0..q.height { for x in 0..q.width {
+            let f = p.first[(y * q.width + x).to_u64()]
+            if f.object == NOTHING { continue }
+            let .Some(at) = project(q, f.p) else { continue }
+            assert (at.0 - x.to_f32() - 0.5).abs() < 0.02 && (at.1 - y.to_f32() - 0.5).abs() < 0.02
+            hits += 1
+        } }
+        assert hits > 500
+    }
+}
+
+test "looks: lines go around, and take after what they are on" {
+    provide { std.sys.Host, Gpu, std.tasks.PoolTasks } {
+        let bare = drawn([])?.pixels
+        assert hues(bare).len() == 1
+        let lined = drawn(["look.line=60", "look.inner_line=0", "look.line_color=#0000ff"])?.pixels
+        let (mid, edge) = ((32u64 * 64 + 32) * 4, (32u64 * 64 + 16) * 4)
+        assert lined[mid] == bare[mid] && lined[mid + 3] == 255 && lined[edge] < 10 && lined[edge + 2] > 245
+        // Half of a line is outside, so there is more to see.
+        assert covered(lined) > covered(bare) + 0.02
+        let own = drawn(["look.line=60", "look.line_color=own"])?.pixels
+        assert own[edge] < own[mid] && own[edge] > own[edge + 2]
+        // Without lines it is laid down as triangles, so edges may differ by what one sample more or less makes.
+        let none = drawn(["look.line=60", "objects.b.lines=false"])?.pixels
+        for i in 0..bare.len() { assert (none[i].to_i64() - bare[i].to_i64()).abs() <= 32 }
+        assert none[mid] == bare[mid] && (covered(none) - covered(bare)).abs() < 0.004
+    }
+}
+
+test "looks: pixel art has hard edges, few colours and pixels of one size" {
+    provide { std.sys.Host, Gpu, std.tasks.PoolTasks } {
+        let p = drawn(["look.style=pixel", "look.pixel=4", "look.colors=[\"#000000\",\"#ff8800\",\"#ffffff\"]", "camera.position=[3,-4,2]"])?.pixels
+        let list = hues(p)
+        for c in list { assert c == 0 || c == 0xff8800 || c == 0xffffff }
+        assert list.len() > 1
+        for y in 0u64..64 { for x in 0u64..64 {
+            let (i, k) = ((y * 64 + x) * 4, (y / 4 * 4 * 64 + x / 4 * 4) * 4)
+            assert p[i + 3] == 0 || p[i + 3] == 255
+            for c in 0u64..4 { assert p[i + c] == p[k + c] }
+        } }
+    }
+}
+
+test "looks: the same picture every time, and never twice the same line by hand" {
+    provide { std.sys.Host, Gpu, std.tasks.PoolTasks } {
+        assert drawn(["look.style=ink"])?.pixels == drawn(["look.style=ink"])?.pixels
+        assert drawn(["look.style=ink", "render.seed=1"])?.pixels != drawn(["look.style=ink"])?.pixels
+    }
+}
+
+test "looks: the best colours keep a small thing in a colour of its own" {
+    provide { std.tasks.PoolTasks } {
+        let px: Vec<u8> = []
+        for i in 0u64..4096 { for b in (if i < 6 { [0u8, 255, 0, 255] } else { [180u8, (i % 40).to_u8(), 20, 255] }) { px.push(b) } }
+        let own = [px.clone()]
+        let list = best_colors(own, 4)
+        assert list.len() == 4
+        recolor(mut px, 64, list, false)
+        assert hues(px).len() == 4 && px[1] > 240 && px[0] < 20
+        // Nothing to choose from changes nothing.
+        let same = px.clone()
+        recolor(mut same, 64, [], false)
+        assert same == px && best_colors([], 4).len() == 0
+        // There and back is the same colour.
+        for h in ["#000000", "#ffffff", "#12ab9f", "#ff0044"] { assert hex_of(from_oklab(to_oklab(hex_color(h) ?? math.Vec3.ONE))) == h }
+    }
+}
+
+test "looks: how long a drawing stays, and how large its pixels are" {
+    assert held(0.3, 0.0).0 == 0.3
+    assert held(0.29, 10.0).1 == 2 && (held(0.29, 10.0).0 - 0.2).abs() < 1.0e-9
+    // The start of one belongs to it, whatever is lost in adding up.
+    assert held(3.0 / 24.0, 24.0).1 == 3
+    let a: Vec<u8> = [1, 1, 1, 255, 2, 2, 2, 255]
+    assert enlarged(a, 2, 1, 4, 2) == [1u8, 1, 1, 255, 1, 1, 1, 255, 2, 2, 2, 255, 2, 2, 2, 255, 1, 1, 1, 255, 1, 1, 1, 255, 2, 2, 2, 255, 2, 2, 2, 255].to_vec()
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = load(parse(SQUARE)?, ".")?.render
+        assert style_of("pixel").art_size(r, 64, 64) == (16, 16) && style_of("pixel").art_size(r, 32, 32) == (16, 16) && style_of("cel").art_size(r, 64, 64) == (64, 64)
+    }
+}
+
+test "looks: what someone sets goes over the style, and all of it can be told" {
+    let l = read_look(parse(r##"{"style": "cel", "line": 10, "shadow_pattern": "dots", "colors": 9}"##)?)
+    assert l.shading == STEPS && l.line == 10.0 && l.inner == 6.0 && l.pattern == DOTTED && l.palette is .Best { many: 9 }
+    for s in STYLES { assert read_look(parse(style_of(s).told())?).told() == style_of(s).told() }
+    assert read_look(.Null).is_plain() && !style_of("ink").is_plain()
+}
+
+test "looks: all of the six are good scenes, and the one that is there stays as it is" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let own = assign(parse(SQUARE)?, "look.line=2")?
+        let l = Library {}
+        let seen: Vec<str> = []
+        for turn in 0u64..3 {
+            let all = looks_of(own, turn)
+            assert all.len() == 6
+            for v in all {
+                let near = looks_near(own, v, turn)
+                assert near.len() == 6 && near[0].name == v.name
+                for x in near {
+                    let text = edited(own.encode(), x.make)?.0
+                    let _ = open_script(parse(text)?, ".", mut l)?
+                    if x.name == v.name { assert position_of(seen, text) is .None }
+                    seen.push(text)
+                }
+            }
+        }
+        for v in looks_of(own, 0) { assert (v.name == "Flat") == (v.make.len() == 0) }
+    }
+}
+
+const TROUPE: str = r##"{"materials": {"m": {"color": "#cc3311"}}, "camera": {"position": [0, -6, 2], "look_at": [0, 0, 0.5]},
+    "objects": [{"name": "ground", "shape": "plane", "material": "m"}, {"name": "cart", "shape": "box", "material": "m", "position": [2, 0, 0.5]},
+      {"name": "sack", "shape": "sphere", "material": "m", "on": "cart", "position": [0, 0, 1], "scale": 0.5}, {"name": "cat", "shape": "cone", "material": "m", "on": "sack", "position": [0, 0, 1]}, {"name": "tree", "shape": "cone", "material": "m"}],
+    "lights": [{"type": "sun", "power": 3, "direction": [-0.5, 0.6, -1]}], "look": {"style": "pixel"},
+    "animate": {"objects.sack.scale": {"0s": 0.5, "1s": 0.3}, "objects.tree.position": {"0s": [0, 0, 0], "3s": [1, 0, 0]}, "camera.orbit": {"0s": [0, 0], "3s": [90, 0]}}}"##
+
+test "sprites: a thing comes with what it carries, and with nothing else" {
+    let doc = parse(TROUPE)?
+    let (cast, kept) = cast_of(doc, .Some("cart"))?
+    assert kept == ["cart", "sack", "cat"]
+    assert names_of(cast) == kept && keys_of(child(cast, "animate")) == ["objects.sack.scale"]
+    assert cast_of(doc, .None)?.1 == ["cart", "sack", "cat", "tree"]
+    // Two that stand by themselves leave it open.
+    assert only_one(doc) is .None && only_one(cast) == .Some("cart")
+    assert read_headings("8")?.len() == 8 && read_headings("e, w")? == [4u64, 12].to_vec()
+}
+
+test "sprites: a sheet stands on one spot, and never takes the place of its scene" {
+    provide { std.sys.Host, Gpu, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-sprites-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(folder)?
+        defer std.sys.Fs.remove_tree(folder)?
+        std.sys.Fs.write("$folder/cart.json", std.bytes.of_str(TROUPE))?
+        let a = Args { only: "cart", headings: [0, 4], fps: 4.0, normals: true }
+        let d = Desk { stage: Stage {}, doc: parse(TROUPE)?, dir: folder.clone(), out: "$folder/cart.png", t0: std.sys.Clock.now() }
+        let r = sprites(mut d, a, false)?
+        assert std.sys.Fs.read_text("$folder/cart.json")? == TROUPE && r.data == "$folder/cart-frames.json"
+        // Shrinking doesn't come round, so its last moment has a frame as well.
+        assert r.frames == 10 && r.cell == [64u32, 64].to_vec() && r.animations.len() == 2 && !r.animations[0].loops && r.warnings.is_empty()
+        let pic = image.decode(std.sys.Fs.read(r.image)?, image.Caps { max_pixels: 1 << 28 })?
+        assert pic.w == r.width && pic.h == r.height
+        let bumps = image.decode(std.sys.Fs.read(r.normals)?, image.Caps { max_pixels: 1 << 28 })?
+        let v = parse(std.sys.Fs.read_text(r.data)?)?
+        let frames = child(v, "frames")
+        assert keys_of(frames).len() == 10 && child(child(v, "animations"), "cart-e").len() == 5
+        for i in 0u64..10 {
+            let f = child(child(frames, "$i"), "frame")
+            let (x, y) = ((child(f, "x").as_f64() ?? -1.0).to_u64(), (child(f, "y").as_f64() ?? -1.0).to_u64())
+            let seen: u64 = 0
+            for k in 0u64..64 { for q in 0u64..64 {
+                let at = ((y + k) * pic.w.to_u64() + x + q) * 4
+                assert pic.pixels[at + 3] == bumps.pixels[at + 3]
+                if pic.pixels[at + 3] > 0 {
+                    seen += 1
+                    assert k > 0 && q > 0 && k < 63 && q < 63
+                }
+            } }
+            assert seen > 300
+        }
+        // Once more goes to the same place.
+        d.t0 = std.sys.Clock.now()
+        assert sprites(mut d, a, false)?.data == r.data
+    }
+}
+
+test "looks: what isn't in focus goes pale, and what is on something in focus doesn't" {
+    let l = Look { focus: [("a", 0.5), ("b", 0.5)], fade: 0.8 }
+    // Halfway from one to the next, the rest is as pale as ever.
+    assert (l.pales(0.0) - 0.8).abs() < 1.0e-6 && (l.pales(0.5) - 0.4).abs() < 1.0e-6
+    assert Look {}.pales(0.0) == 0.0
+    provide { std.sys.Host, Gpu, std.tasks.PoolTasks } {
+        // Next to the box there is another, and a third that goes along with that.
+        let three = SQUARE.replace("\"position\": [0.01, 0, 0.01]}]", "\"position\": [-0.6, 0, 0], \"scale\": 0.5}, {\"name\": \"c\", \"shape\": \"box\", \"material\": \"m\", \"position\": [0.6, 0, 0], \"scale\": 0.5}, {\"name\": \"d\", \"shape\": \"box\", \"material\": \"m\", \"on\": \"c\", \"position\": [-0.6, 0, 0], \"scale\": 0.5}]")
+        for style in ["flat", "cel"] {
+            let bare = drawn_from(three, ["look.style=$style"])?.pixels
+            let p = drawn_from(three, ["look.style=$style", "look.focus={\"c\": 1}", "look.fade=1", "look.fade_color=#e0e0e0"])?.pixels
+            let (b, c, d) = ((32u64 * 64 + 13) * 4, (32u64 * 64 + 51) * 4, (32u64 * 64 + 32) * 4)
+            assert p[c] == bare[c] && p[c + 1] == bare[c + 1] && p[d] == bare[d] && p[d + 1] == bare[d + 1]
+            assert p[b] != bare[b] && (p[b].to_i64() - p[b + 1].to_i64()).abs() <= 24
+        }
+    }
+}

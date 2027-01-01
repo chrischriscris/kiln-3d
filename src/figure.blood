@@ -1,0 +1,363 @@
+/// Bones: names, clips and poses, and the meshes that bend with them.
+namespace kiln
+
+priv fn is_letter(c: u8) -> bool { (c | 32) >= 'a' && (c | 32) <= 'z' }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_capital(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+
+/// `mixamorig:LeftHandThumb1` is left, hand, thumb1. A lone l or r is a side, and sides come first.
+priv fn words_of(name: str) -> Vec<str> {
+    let start: u64 = 0
+    for i in 0..name.len() { if name.byte(i) == ':' || name.byte(i) == '|' { start = i + 1 } }
+    let out: Vec<str> = []
+    let word: str = ""
+    for i in start..name.len() {
+        let c = name.byte(i)
+        let before: u8 = if i > start { name.byte(i - 1) } else { ' ' }
+        let after: u8 = if i + 1 < name.len() { name.byte(i + 1) } else { ' ' }
+        // A capital starts a word after a small letter, and before one: "LArm" is l, arm.
+        let fresh = is_capital(c) && ((is_letter(before) && !is_capital(before)) || is_digit(before) || (is_capital(before) && is_letter(after) && !is_capital(after)))
+        if (fresh || !(is_letter(c) || is_digit(c))) && !word.is_empty() {
+            out.push(word.clone())
+            word = ""
+        }
+        if is_letter(c) || is_digit(c) { word.push(std.text.lower(name[i..i + 1])) }
+    }
+    if !word.is_empty() { out.push(word) }
+    for i in 0..out.len() {
+        let side: str = if out[i] == "l" || out[i] == "left" { "left" } else if out[i] == "r" || out[i] == "right" { "right" } else { continue }
+        let rest: Vec<str> = [side]
+        for k in 0..out.len() { if k != i { rest.push(out[k].clone()) } }
+        return move rest
+    }
+    move out
+}
+
+priv fn is_number(w: str) -> bool {
+    for i in 0..w.len() { if !is_digit(w.byte(i)) { return false } }
+    !w.is_empty()
+}
+
+/// The first word that isn't a side, when it isn't the only one.
+priv fn first(w: [str]) -> str {
+    if w.len() > 2 && (w[0] == "left" || w[0] == "right") { w[1].clone() } else if w.len() > 1 { w[0].clone() } else { "" }
+}
+
+/// Gives every bone a plain name, without what the exporter put on all of them.
+pub fn name_bones(mut bones: Vec<Bone>) {
+    let words: Vec<Vec<str>> = [words_of(b.label) for b in bones]
+    let some_joints = false
+    for b in bones { if b.joint { some_joints = true } }
+    let joints: Vec<u64> = [i for i in 0..bones.len() if bones[i].joint || !some_joints]
+    let most = joints.len() * 4 / 5
+    // "b" in b_LeftArm_03: the same first word nearly everywhere.
+    let common: str = ""
+    if joints.len() >= 4 {
+        for i in joints {
+            let f = first(words[i])
+            if f.is_empty() || f == common { continue }
+            let n: u64 = 0
+            for j in joints { if first(words[j]) == f { n += 1 } }
+            if n > most { common = f }
+        }
+    }
+    // "03" in b_LeftArm_03: numbers that only count the bones.
+    let counted: u64 = 0
+    let last: u64 = 0
+    for i in joints {
+        let w = words[i]
+        if w.len() < 2 || !is_number(w[w.len() - 1]) { continue }
+        let n = std.num.parse_u64(w[w.len() - 1]) ?? 0
+        if n > last || counted == 0 { counted += 1 }
+        last = std.num.max(last, n)
+    }
+    let numbered = joints.len() >= 4 && counted > most
+    for i in 0..bones.len() {
+        let w = words[i].clone()
+        if !common.is_empty() && first(w) == common {
+            let at: u64 = if w[0] == common { 0 } else { 1 }
+            w = [w[k].clone() for k in 0..w.len() if k != at]
+        }
+        if numbered && w.len() > 1 && is_number(w[w.len() - 1]) { w.truncate(w.len() - 1) }
+        bones[i].name = if w.len() == 0 { "part$i" } else { std.text.join(w, "_") }
+    }
+    // Real bones keep the plain name when something else has it too.
+    let used: Map<str, u64> = Map.new()
+    for joint in [true, false] {
+        for i in 0..bones.len() {
+            if bones[i].joint != joint { continue }
+            let plain = bones[i].name.clone()
+            let n: u64 = 1
+            while used.contains_str(bones[i].name) {
+                n += 1
+                bones[i].name = "${plain}_$n"
+            }
+            used.insert(bones[i].name.clone(), i)
+        }
+    }
+}
+
+/// The bone someone means: as in the file, or with any spelling of the plain name.
+pub fn Model.bone(m: Model, name: str) -> Option<u64> {
+    for i in 0..m.bones.len() { if m.bones[i].name == name { return .Some(i) } }
+    for i in 0..m.bones.len() { if m.bones[i].label == name { return .Some(i) } }
+    let asked = std.text.join(words_of(name), "")
+    for i in 0..m.bones.len() { if m.bones[i].name.replace("_", "") == asked { return .Some(i) } }
+    .None
+}
+
+pub fn Model.clip(m: Model, name: str) -> Option<u64> {
+    for i in 0..m.clips.len() { if m.clips[i].name == name { return .Some(i) } }
+    let asked = std.text.join(words_of(name), "")
+    for i in 0..m.clips.len() { if !asked.is_empty() && std.text.join(words_of(m.clips[i].name), "") == asked { return .Some(i) } }
+    .None
+}
+
+/// Whether any mesh follows bones, as opposed to a machine made of stiff parts.
+pub fn Model.has_joints(m: Model) -> bool {
+    for b in m.bones { if b.joint { return true } }
+    false
+}
+
+pub fn Model.triangles(m: Model) -> u64 {
+    let n: u64 = 0
+    for p in m.parts { n += m.pieces[p.piece].mesh.tris.len() }
+    n
+}
+
+/// A bone relative to its parent.
+@derive(Copy)
+pub struct Joint { at: math.Vec3, turn: math.Quat, size: math.Vec3 }
+
+/// Whether it is made of parts, built or not yet.
+pub fn Model.ours(m: Model) -> bool { m.path.is_empty() || m.built is .Some(_) || m.drawn is .Some(_) }
+
+/// Turns the file's directions into ours. What was made here already has them.
+pub fn Model.stand(m: Model) -> math.Quat { if m.ours() { math.Quat.IDENTITY } else { upright() } }
+
+pub fn Model.still(m: Model) -> Vec<Joint> { [Joint { at: b.at, turn: b.turn, size: b.size } for b in m.bones] }
+
+/// Turns poses relative to parents into poses in the model.
+pub fn Model.chain(m: Model, pose: [Joint]) -> Vec<math.Transform> {
+    let out: Vec<math.Transform> = Vec.filled(pose.len(), math.Transform.from_quat(m.stand()))
+    for i in m.order {
+        let j = pose[i]
+        let up = m.bones[i].parent
+        let base = if up == NOTHING { out[i] } else { out[up.to_u64()] }
+        out[i] = base.mul(math.Transform.from_scale_rotation_translation(j.size, j.turn, j.at))
+    }
+    move out
+}
+
+/// Which way every bone has turned in the model.
+pub fn Model.turns(m: Model, pose: [Joint]) -> Vec<math.Quat> {
+    let out: Vec<math.Quat> = Vec.filled(pose.len(), m.stand())
+    for i in m.order {
+        let up = m.bones[i].parent
+        let base = if up == NOTHING { m.stand() } else { out[up.to_u64()] }
+        out[i] = base.mul(pose[i].turn)
+    }
+    move out
+}
+
+/// Works out the pose at rest.
+pub fn Model.settle(mut m: Model) {
+    m.rest = m.chain(m.still())
+    m.rest_turn = m.turns(m.still())
+    // What was made here turns around the axes it was written in.
+    if m.ours() { return }
+    // Most files face the same way, but some don't. Which side the left bones are on tells.
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    for i in 0..m.bones.len() {
+        if !m.bones[i].name.starts_with("left_") { continue }
+        let other = m.bones[i].name.replace("left_", "right_")
+        for j in 0..m.bones.len() {
+            if m.bones[j].name != other { continue }
+            x += m.rest[i].translation.x - m.rest[j].translation.x
+            y += m.rest[i].translation.y - m.rest[j].translation.y
+        }
+    }
+    m.facing = if x == 0.0 && y == 0.0 || x >= y.abs() { 0 } else if y >= x.abs() { 1 } else if -x >= y.abs() { 2 } else { 3 }
+}
+
+/// Turns the model's own directions (left, back, up) into directions at rest.
+pub fn Model.own(m: Model) -> math.Quat { math.Quat.from_rotation_z(m.facing.to_f32() * std.f32.PI * 0.5) }
+
+priv fn Channel.raw(c: Channel, at: u64) -> math.Quat { if c.what == .Face { math.Quat { x: c.values[at], y: 0.0, z: 0.0, w: 0.0 } } else { math.Quat { x: c.values[at], y: c.values[at + 1], z: c.values[at + 2], w: if c.what == .Turn { c.values[at + 3] } else { 0.0 } } } }
+
+/// How many numbers a value has.
+pub fn Moves.wide(w: Moves) -> u64 { match w { .Turn => 4, .Face => 1, _ => 3 } }
+
+/// A channel's numbers at `t`.
+pub fn Channel.at(c: Channel, t: f32) -> math.Quat {
+    let wide = c.what.wide()
+    let n = c.times.len()
+    let each = if c.how == .Curve { wide * 3 } else { wide }
+    let middle = if c.how == .Curve { wide } else { 0 }
+    if t <= c.times[0] { return c.raw(middle) }
+    if t >= c.times[n - 1] { return c.raw((n - 1) * each + middle) }
+    let lo: u64 = 0
+    let hi = n - 1
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if c.times[mid] <= t { lo = mid } else { hi = mid }
+    }
+    let a = c.raw(lo * each + middle)
+    if c.how == .Steps { return a }
+    let b = c.raw(hi * each + middle)
+    let h = c.times[hi] - c.times[lo]
+    let u: f32 = if h > 0.0 { (t - c.times[lo]) / h } else { 0.0 }
+    if c.how == .Straight {
+        if wide == 4 { return a.slerp(b, u) }
+        return math.Quat { x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u, z: a.z + (b.z - a.z) * u, w: 0.0 }
+    }
+    let p = c.raw(lo * each + wide * 2)
+    let q = c.raw(hi * each)
+    let u2 = u * u
+    let u3 = u2 * u
+    let ka = 2.0 * u3 - 3.0 * u2 + 1.0
+    let kb = 3.0 * u2 - 2.0 * u3
+    let kp = (u3 - 2.0 * u2 + u) * h
+    let kq = (u3 - u2) * h
+    math.Quat {
+        x: a.x * ka + b.x * kb + p.x * kp + q.x * kq, y: a.y * ka + b.y * kb + p.y * kp + q.y * kq
+        z: a.z * ka + b.z * kb + p.z * kp + q.z * kq, w: a.w * ka + b.w * kb + p.w * kp + q.w * kq
+    }
+}
+
+/// Where a clip is at `time`, for an object that started it at `start`.
+pub fn clip_time(o: Object, seconds: f32, time: f64) -> f32 {
+    let t = (time - o.clip_start.to_f64()) * o.clip_speed.to_f64()
+    if !o.clip_loop { return std.f64.clamp(t, 0.0, seconds.to_f64()).to_f32() }
+    if t <= 0.0 && o.clip_start >= 0.0 || seconds <= 0.0 { return 0.0 }
+    (t - std.f64.floor(t / seconds.to_f64()) * seconds.to_f64()).to_f32()
+}
+
+/// Puts the bones that a clip moves where they are at `t`.
+pub fn Clip.onto(k: Clip, mut pose: Vec<Joint>, t: f32) {
+    for c in k.channels {
+        let v = c.at(t)
+        match c.what {
+            .At => { pose[c.bone].at = v3(v.x, v.y, v.z) }
+            .Turn => { pose[c.bone].turn = v.normalize_or_identity() }
+            .Size => { pose[c.bone].size = v3(v.x, v.y, v.z) }
+            .Face => {}
+        }
+    }
+}
+
+/// Whether it moves any bones.
+priv fn Clip.stirs(k: Clip) -> bool {
+    for c in k.channels { if c.what != .Face { return true } }
+    false
+}
+
+priv fn Model.play(m: Model, o: Object, clip: u64, time: f64) -> Vec<Joint> {
+    let pose = m.still()
+    m.clips[clip].onto(mut pose, clip_time(o, m.clips[clip].seconds, time))
+    move pose
+}
+
+/// Every bone relative to its parent as the clip has it, with what is blended over that.
+pub fn Model.danced(m: Model, o: Object, time: f64) -> Vec<Joint> {
+    let pose = if m.clip(o.clip) is .Some(k) { m.play(o, k, time) } else { m.still() }
+    for b in o.blend {
+        if b.1 <= 0.0 { continue }
+        let .Some(k) = m.clip(b.0) else { continue }
+        // One for the face alone goes on top of whatever the body does.
+        if !m.clips[k].stirs() { continue }
+        let other = m.play(o, k, time)
+        let w = std.f32.min(b.1, 1.0)
+        for i in 0..pose.len() {
+            let p = pose[i]
+            let q = other[i]
+            pose[i] = Joint { at: p.at.add(q.at.sub(p.at).scale(w)), turn: p.turn.slerp(q.turn, w), size: p.size.add(q.size.sub(p.size).scale(w)) }
+        }
+    }
+    move pose
+}
+
+/// The same with the moves asked for by hand, and then reaching. `goals` are the points that the object's bones reach
+/// for, in the model and in the same order.
+pub fn Model.joints(m: Model, o: Object, time: f64, goals: [Option<math.Vec3>]) -> Vec<Joint> {
+    let pose = m.danced(o, time)
+    let own = m.own()
+    for b in o.bones {
+        let .Some(i) = m.bone(b.name) else { continue }
+        // The model's own directions, as this bone sees them at rest. They then travel with its parents.
+        let seen = own.conjugate().mul(m.rest_turn[i])
+        pose[i].turn = pose[i].turn.mul(seen.conjugate().mul(b.rotation).mul(seen)).normalize_or_identity()
+        pose[i].size = pose[i].size.scale(b.scale)
+        if b.position != math.Vec3.ZERO {
+            let up = m.bones[i].parent
+            let base = if up == NOTHING { math.Transform.from_quat(m.stand()) } else { m.rest[up.to_u64()] }
+            if base.try_inverse() is .Some(back) { pose[i].at = pose[i].at.add(back.transform_vector3(own.mul_vec3(b.position))) }
+        }
+    }
+    for i in 0..goals.len() {
+        let b = o.bones[i]
+        if goals[i] is .Some(g) && m.bone(b.name) is .Some(k) && m.limb(k, b.joints) is .Some(l) { m.reach(mut pose, l, g, b.bend, b.much) }
+    }
+    move pose
+}
+
+/// Every bone's place in the model.
+pub fn Model.pose(m: Model, o: Object, time: f64, goals: [Option<math.Vec3>]) -> Vec<math.Transform> { m.chain(m.joints(o, time, goals)) }
+
+/// How far each joint of a skin has moved its vertices.
+pub fn Model.pull(m: Model, skin: u64, pose: [math.Transform]) -> Vec<math.Transform> {
+    let s = m.skins[skin]
+    [pose[s.joints[k].to_u64()].mul(s.inverse[k]) for k in 0..s.joints.len()]
+}
+
+/// Moves the vertices of a piece, or `shape` instead of them, with its bones, and optionally its normals.
+pub fn Piece.bent(p: Piece, shape: [math.Vec3], pull: [math.Transform], normals: [math.Vec3], mut verts: Vec<math.Vec3>, mut packed: Vec<u32>) {
+    verts.clear()
+    packed.clear()
+    for i in 0..p.mesh.verts.len() {
+        let (at, n) = p.bend(i, shape[i], if normals.len() > 0 { normals[i] } else { math.Vec3.ZERO }, pull)
+        verts.push(at)
+        if normals.len() > 0 { packed.push(pack_normal(n.normalize_or_zero())) }
+    }
+}
+
+/// Moves vertex `i`, which is at `v` with the normal `n`, with its bones.
+@inline(always)
+pub fn Piece.bend(p: Piece, i: u64, v: math.Vec3, n: math.Vec3, pull: [math.Transform]) -> (math.Vec3, math.Vec3) {
+    let j = p.joints[i]
+    let w = p.weights[i]
+    let (ax, ay, az): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    let (tx, ty, tz): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    for k in 0u64..4 {
+        let much = w[k]
+        if much == 0.0 { continue }
+        let t = pull[j[k].to_u64()]
+        ax += (t.x_axis.x * v.x + t.y_axis.x * v.y + t.z_axis.x * v.z + t.translation.x) * much
+        ay += (t.x_axis.y * v.x + t.y_axis.y * v.y + t.z_axis.y * v.z + t.translation.y) * much
+        az += (t.x_axis.z * v.x + t.y_axis.z * v.y + t.z_axis.z * v.z + t.translation.z) * much
+        tx += (t.x_axis.x * n.x + t.y_axis.x * n.y + t.z_axis.x * n.z) * much
+        ty += (t.x_axis.y * n.x + t.y_axis.y * n.y + t.z_axis.y * n.z) * much
+        tz += (t.x_axis.z * n.x + t.y_axis.z * n.y + t.z_axis.z * n.z) * much
+    }
+    (math.Vec3 { x: ax, y: ay, z: az }, math.Vec3 { x: tx, y: ty, z: tz })
+}
+
+/// The model's bounds at rest.
+pub fn Model.bounds(m: Model) -> Box3 {
+    let b = Box3 {}
+    let verts: Vec<math.Vec3> = []
+    let packed: Vec<u32> = []
+    let shape: Vec<math.Vec3> = []
+    let none: Vec<math.Vec3> = []
+    let slots = m.rest_slots()
+    for p in m.parts {
+        let piece = m.pieces[p.piece]
+        piece.morphed(slots, p.face, [], mut shape, mut none)
+        if p.skin is .Some(s) {
+            piece.bent(shape, m.pull(s, m.rest), [], mut verts, mut packed)
+            for v in verts { b = b.add(v) }
+        } else { for v in shape { b = b.add(m.rest[p.bone].transform_point3(v)) } }
+    }
+    if b.min.x > b.max.x { Box3 { min: math.Vec3.ZERO, max: math.Vec3.ZERO } } else { b }
+}

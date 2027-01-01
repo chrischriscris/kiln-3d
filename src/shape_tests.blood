@@ -1,0 +1,180 @@
+namespace kiln
+
+priv fn random_boxes(n: u64, seed: u64, spread: f32) -> Vec<Prim> {
+    let s = seed * 7919 + 1
+    let next: Vec<f32> = []
+    for i in 0..n * 4 {
+        s = (s * 48271) % 2147483647
+        next.push(s.to_f32() / 2147483647.0)
+    }
+    [Prim { b: Box3 {}.add(v3(next[i * 4], next[i * 4 + 1], next[i * 4 + 2]).scale(spread)).add(v3(next[i * 4] * spread + next[i * 4 + 3], next[i * 4 + 1] * spread, next[i * 4 + 2] * spread)), id: i.to_u32() } for i in 0u64..n]
+}
+
+/// Walks a tree and checks that boxes hold what is under them. Returns the depth.
+priv fn walk(t: Tree, prims: [Prim], r: u32, box: Box3, mut seen: Vec<u64>, depth: u64) -> u64 needs { std.test.Asserts } {
+    if r & LEAF != 0 {
+        let first = (r & 0x0fff_ffff).to_u64()
+        for i in first..first + ((r >> 28) & 7).to_u64() + 1 {
+            seen[prims[i].id.to_u64()] += 1
+            let j = box.join(prims[i].b)
+            assert j.min == box.min && j.max == box.max
+        }
+        return depth
+    }
+    let n = t.nodes[r.to_u64()]
+    let a = walk(t, prims, n.left, Box3 { min: n.lmin, max: n.lmax }, mut seen, depth + 1)
+    let b = walk(t, prims, n.right, Box3 { min: n.rmin, max: n.rmax }, mut seen, depth + 1)
+    if a > b { a } else { b }
+}
+
+priv fn check_tree(move prims: Vec<Prim>, one: bool) needs { std.test.Asserts } {
+    let t = tree(mut prims, 0, 0, one)
+    sound(t, prims)
+}
+
+priv fn sound(t: Tree, prims: [Prim]) needs { std.test.Asserts } {
+    let n = prims.len()
+    let seen: Vec<u64> = Vec.filled(n, 0)
+    let depth = walk(t, prims, t.root, t.bounds, mut seen, 0)
+    for c in seen { assert c == 1 }
+    // Two of these stack up during traversal, whose stack holds 64.
+    assert depth <= 60
+}
+
+test "every primitive is in exactly one leaf" (seed: u64) {
+    check_tree(random_boxes(1 + seed * 311, seed, 20.0), false)
+    check_tree(random_boxes(1 + seed * 97, seed, 20.0), true)
+}
+
+test "trees grown on all cores are as sound" {
+    provide { std.tasks.PoolTasks } {
+        for n in [100u64, 8192, 8193, 30_000] {
+            let prims = random_boxes(n, n, 20.0)
+            let t = wide_tree(mut prims, 0, 0)
+            sound(t, prims)
+        }
+        let same = random_boxes(20_000, 3, 0.0)
+        let t = wide_tree(mut same, 0, 0)
+        sound(t, same)
+    }
+}
+
+/// The box around every corner of a mesh, the slow way.
+priv fn measured(g: Geometry, p: Placed, t: math.Transform) -> Box3 {
+    let b = Box3 {}
+    for i in p.first..p.first + p.count {
+        let q = g.tris[i]
+        for v in [q.v0, q.v0.add(q.e1), q.v0.add(q.e2)] { b = b.add(t.transform_point3(v)) }
+    }
+    b
+}
+
+priv fn same_box(a: Box3, b: Box3) -> bool { a.min.sub(b.min).length() < 1.0e-5 && a.max.sub(b.max).length() < 1.0e-5 }
+
+test "a reshaped mesh has the right boxes, and its extent misses nothing" {
+    provide { std.tasks.PoolTasks } {
+        let g = Geometry {}
+        // Something before it, so that nothing counts from zero.
+        let first = cube()
+        let _ = g.add(mut first, .Flat)
+        let m = sphere(5)
+        let p = g.add(mut m, .Smooth)
+        let turned = math.Transform.from_scale_rotation_translation(v3(1.0, 2.0, 0.3), math.Quat.from_rotation_x(0.7).mul(math.Quat.from_rotation_z(1.1)), v3(3.0, -1.0, 0.5))
+        assert same_box(g.extent(p, turned), measured(g, p, turned))
+        let spots: Vec<Moved> = [Moved { at: v3(v.x + v.y * v.z * 3.0, v.y * 1.7, v.z - v.x * v.x), normal: 0 } for v in m.verts]
+        for i in 0..m.tris.len() {
+            let t = m.tris[i]
+            let a = spots[t.a.to_u64()].at
+            g.tris[p.first + i] = Tri { v0: a, e1: spots[t.b.to_u64()].at.sub(a), e2: spots[t.c.to_u64()].at.sub(a) }
+        }
+        g.refit(p)
+        p.bounds = measured(g, p, math.Transform.IDENTITY)
+        assert same_box(g.extent(p, turned), measured(g, p, turned))
+        assert same_box(g.extent_of(p.first, p.first + p.count, turned), measured(g, p, turned))
+        let base = p.first_node.to_u32()
+        let nodes: Vec<Node> = []
+        for i in p.first_node..p.first_node + p.nodes {
+            let n = g.nodes[i]
+            assert n.waits == 0
+            nodes.push(Node { lmin: n.lmin, left: local(n.left, base, p.first), lmax: n.lmax, right: local(n.right, base, p.first), rmin: n.rmin, rmax: n.rmax })
+        }
+        let prims: Vec<Prim> = []
+        for i in 0..p.count {
+            let q = g.tris[p.first + i]
+            prims.push(Prim { b: Box3 {}.add(q.v0).add(q.v0.add(q.e1)).add(q.v0.add(q.e2)), id: i.to_u32() })
+        }
+        sound(Tree { root: p.root - base, nodes: move nodes, bounds: p.bounds }, prims)
+    }
+}
+
+/// A child reference as it would be if the mesh were alone.
+priv fn local(child: u32, node: u32, tri: u64) -> u32 { if child & LEAF != 0 { child - tri.to_u32() } else { child - node } }
+
+test "trees survive primitives in the same place" {
+    check_tree(random_boxes(5000, 3, 0.0), false)
+    check_tree([Prim { b: Box3 {}.add(math.Vec3.ONE), id: i.to_u32() } for i in 0u64..3000], true)
+}
+
+test "trees stay shallow when sizes grow exponentially" {
+    let x: f32 = 1.0e-18
+    let p: Vec<Prim> = []
+    for i in 0u64..120 {
+        p.push(Prim { b: Box3 {}.add(v3(x, 0.0, 0.0)), id: i.to_u32() })
+        x = x * 2.0
+    }
+    check_tree(move p, true)
+}
+
+test "the sphere is closed, round and faces outwards" {
+    let m = sphere(3)
+    assert m.tris.len() == 1280
+    assert m.verts.len() == 642
+    for t in m.tris {
+        let a = m.verts[t.a.to_u64()]
+        let n = m.verts[t.b.to_u64()].sub(a).cross(m.verts[t.c.to_u64()].sub(a))
+        assert n.dot(a) > 0.0
+        assert (a.length() - 0.5).abs() < 1.0e-5
+    }
+}
+
+test "the box faces outwards" {
+    let m = cube()
+    for t in m.tris {
+        let a = m.verts[t.a.to_u64()]
+        let n = m.verts[t.b.to_u64()].sub(a).cross(m.verts[t.c.to_u64()].sub(a))
+        assert n.dot(a) > 0.0
+    }
+}
+
+priv fn obj(text: str) -> Mesh fails { BadMesh } { read_obj(std.bytes.of_str(text), "t.obj", false)? }
+
+test "obj: polygons, negative indices, comments and every index form" {
+    let m = obj("# c\nmtllib x.mtl\nv 0 0 0\r\nv 1 0 0\nv 1 1e0 0\nv 0 1 0 1.0\nvt 0 0\nvn 0 0 1\nf 1 2 3 4\nf -4 -3 -2\nf 1/1 2/1 3/1\n")?
+    assert m.verts.len() == 4
+    assert m.tris.len() == 4
+    assert m.tris[1] == Corners { a: 0, b: 2, c: 3 }
+    assert m.tris[2] == Corners { a: 0, b: 1, c: 2 }
+    assert m.normals.is_empty()
+    let n = obj("v 0 0 0\nv 1 0 0\nv 1 1 0\nvn 0 0 1\nf 1//1 2//1 3//1\n")?
+    assert n.normals.len() == 1
+}
+
+test "obj: y-up files are turned upright" {
+    let m = read_obj(std.bytes.of_str("v 1 2 3\nv 0 0 0\nv 1 0 0\nf 1 2 3\n"), "t.obj", true)?
+    assert m.verts[0] == v3(1.0, -3.0, 2.0)
+}
+
+priv fn refused(text: str) -> str {
+    try {
+        let _ = obj(text)?
+        "accepted"
+    } catch { BadMesh { message, .. } => message }
+}
+
+test "obj: broken files say what is wrong and where" {
+    assert refused("v 0 0 0\nv 1 0\nf 1 2 3\n").contains("line 2")
+    assert refused("v 0 0 0\nv 1 0 0\nv 1 1 0\nf 1 2 9\n") != "accepted"
+    assert refused("v 0 0 0\nv 1 0 0\nv nan 1 0\nf 1 2 3\n") != "accepted"
+    assert refused("v 0 0 0\nv 1 0 0\nv 1 1 0\n") != "accepted"
+    assert refused("") != "accepted"
+}

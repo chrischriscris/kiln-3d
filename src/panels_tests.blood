@@ -1,0 +1,103 @@
+/// The panels with every detail and the six versions, without a window: what comes from them, and what the file says then.
+namespace kiln
+
+priv fn put_in(mut s: Showing, a: Args, key: str, held: u32, x: f32, stays: f32, value: str, now: u64) needs { Gpu, Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    s.attend_panels(Deed { kind: FIELD, held, x, dy: stays }, "$key\n$value", a, now)?
+}
+
+test "panels: every detail of a thing can be typed, dragged, left out and taken back" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-panels-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(folder)?
+        defer std.sys.Fs.remove_tree(folder)?
+        let path = "$folder/s.json"
+        write_down(path, TABLE)?
+        let a = Args { words: ["window", path.clone()] }
+        let s = started(a)?
+        let _ = s.step(1)?
+
+        s.attend_panels(Deed { kind: DETAILS, x: 1.0 }, "", a, SECOND)?
+        let _ = s.step(SECOND)?
+        assert s.told_text.contains("\"key\": \"[\\\"render\\\"]\"") && s.told_text.contains("\"name\": \"Lid\"")
+        s.attend_panels(Deed { kind: SUBJECT }, "[\"objects\", \"cup\"]", a, 2 * SECOND)?
+        assert s.touched() == .Some(2)
+        let _ = s.step(2 * SECOND)?
+        assert s.told_text.contains("\"Roughness\"") && !s.card_out
+
+        // The lamp wears the same red, and keeps it.
+        put_in(mut s, a, "[\"materials\", \"red\", \"roughness\"]", TYPED, 0.0, 1.0, "0.7", 3 * SECOND)?
+        let now = parse(std.sys.Fs.read_text(path)?)?
+        let own = text(object_of(now, "cup"), .Null, "material")
+        assert own != "red" && child(child(child(now, "materials"), own), "roughness").as_f64() == .Some(0.7)
+        assert text(object_of(now, "lamp"), .Null, "material") == "red" && s.steps.len() == 1
+
+        // A drag is one step, however many moves it has.
+        for i in 1u64..4 { put_in(mut s, a, "[\"objects\", \"cup\", \"scale\"]", NUDGED, i.to_f32() * 10.0, 0.0, "", 4 * SECOND + i)? }
+        let _ = s.step(4 * SECOND + 9)?
+        assert s.trial is .Some(_) && s.steps.len() == 1 && s.scene.objects[2].scale.x > 0.4
+        put_in(mut s, a, "[\"objects\", \"cup\", \"scale\"]", NUDGED, 40.0, 1.0, "", 5 * SECOND)?
+        assert s.trial is .None && s.steps.len() == 2 && (child(object_of(s.plain, "cup"), "scale").as_f64() ?? 0.0) > 0.4
+
+        // What makes no sense changes nothing.
+        let before = std.sys.Fs.read_text(path)?
+        put_in(mut s, a, "[\"objects\", \"cup\", \"scale\"]", TYPED, 0.0, 1.0, "big", 6 * SECOND)?
+        assert std.sys.Fs.read_text(path)? == before && s.steps.len() == 2
+
+        put_in(mut s, a, "[\"objects\", \"cup\", \"anchor\"]", LEFT_OUT, 0.0, 1.0, "", 7 * SECOND)?
+        assert child(object_of(s.plain, "cup"), "anchor").is_null()
+
+        // Another name goes everywhere, and the hand stays on it.
+        put_in(mut s, a, "[\"objects\", \"cup\", \"name\"]", TYPED, 0.0, 1.0, "beaker", 8 * SECOND)?
+        assert text(object_of(s.plain, "lid"), .Null, "on") == "beaker" && s.touched() == .Some(2)
+
+        assert s.steps.len() == 4
+        for i in 0u64..4 { s.handle(Deed { kind: UNDO }, a, (9 + i) * SECOND)? }
+        assert std.sys.Fs.read_text(path)? == TABLE
+
+        // Another part of the scene lets go of the thing.
+        s.attend_panels(Deed { kind: SUBJECT }, "[\"camera\"]", a, 14 * SECOND)?
+        put_in(mut s, a, "[\"camera\", \"fov\"]", TYPED, 0.0, 1.0, "50", 15 * SECOND)?
+        assert s.touched() is .None && child(child(s.plain, "camera"), "fov").as_f64() == .Some(50.0)
+    }
+}
+
+test "panels: one of six takes the place of what was there, as one step" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-six-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(folder)?
+        defer std.sys.Fs.remove_tree(folder)?
+        let path = "$folder/s.json"
+        write_down(path, TABLE)?
+        let a = Args { words: ["window", path.clone()] }
+        let s = started(a)?
+        let _ = s.step(1)?
+        s.take("cup")
+        s.attend_panels(Deed { kind: SIX, held: SHOW_SIX, x: 120.0, y: 80.0 }, "", a, SECOND)?
+        assert s.painting()
+        if s.six is .Some(c) { assert !c.stature.carries && c.versions.len() == 6 }
+        let n = 0u64
+        while s.painting() && n < 2000 {
+            let _ = s.step((2 + n) * SECOND)?
+            n += 1
+        }
+        assert !s.painting() && s.six is .Some(_) && std.sys.Fs.read_text(path)? == TABLE
+
+        s.attend_panels(Deed { kind: SIX, held: SIX_NEAR, x: 2.0 }, "", a, 3000 * SECOND)?
+        assert s.painting()
+        s.attend_panels(Deed { kind: SIX, held: USE_ONE, x: 1.0 }, "", a, 3001 * SECOND)?
+        assert s.six is .None && s.steps.len() == 1 && std.sys.Fs.read_text(path)? != TABLE
+        s.handle(Deed { kind: UNDO }, a, 3002 * SECOND)?
+        assert std.sys.Fs.read_text(path)? == TABLE
+
+        // A cup on the table keeps that as it is.
+        assert !s.carries(1)
+        s.world.things[2].bounds = Box3 { min: v3(-1.6, -0.1, 1.0), max: v3(-1.4, 0.1, 1.2) }
+        assert s.carries(1)
+
+        // Going away changes nothing, and the picture goes on.
+        s.attend_panels(Deed { kind: SIX, held: SHOW_SIX, x: 120.0, y: 80.0 }, "", a, 3003 * SECOND)?
+        s.handle(Deed { kind: BACK }, a, 3004 * SECOND)?
+        assert s.six is .None && s.touched() is .Some(_) && s.step(3005 * SECOND)?
+        assert std.sys.Fs.read_text(path)? == TABLE
+    }
+}

@@ -1,0 +1,405 @@
+/// Sprite sheets: everything a thing does, from as many sides as a game needs, in one picture, and a file that says where
+/// in it each frame is. All frames have one size, and the point the thing stands on is at the same place in each.
+namespace kiln
+
+/// Where it is headed in the picture: down towards whoever looks is south.
+const HEADINGS: [str; 16] = ["s", "sse", "se", "ese", "e", "ene", "ne", "nne", "n", "nnw", "nw", "wnw", "w", "wsw", "sw", "ssw"]
+
+/// "4", "8" and "16" are that many all around, and "e,w" those two.
+pub fn read_headings(v: str) -> Vec<u64> fails { Usage } {
+    for n in [4u64, 8, 16] { if v == "$n" { return [i * 16 / n for i in 0..n] } }
+    let out: Vec<u64> = []
+    for x in v.split(",") { out.push(position_of(HEADINGS, std.text.lower(x.trim())) ?? fail Usage { message: "--directions takes 4, 8 or 16, or names: s is towards the camera, e to the right, and ne between that and away" }) }
+    move out
+}
+
+const MOST_FRAMES: u64 = 4096
+/// Graphics cards of phones take no larger pictures.
+const SAFE_SIDE: u32 = 4096
+const MOST_SIDE: u32 = 16384
+/// Pixels along a side of the quick look that finds out how much room it takes.
+const PROBE: u32 = 160
+
+/// Something it does: a clip, or all that the scene has it do.
+priv struct Act {
+    name: str, doc: std.json.Value, seconds: f64, frames: u64, loops: bool
+    /// How far it is turned.
+    turn: f32 = 0.0
+}
+
+@derive(std.Json)
+pub struct ActReport { name: str, from_: u64, to: u64, seconds: f64, loops: bool }
+
+@derive(std.Json)
+pub struct SpritesReport {
+    ok: bool = true, image: str, data: str
+    @std.Json(omit_empty: true)
+    normals: str = ""
+    width: u32, height: u32
+    /// Of one frame.
+    cell: Vec<u32>
+    /// Where in a frame it stands.
+    pivot: Vec<u32>
+    /// Give another sheet the same `camera.tall` to have both in one scale.
+    tall: f64
+    frames: u64
+    animations: Vec<ActReport>
+    @std.Json(omit_empty: true)
+    warnings: Vec<str>
+    seconds: f64
+}
+
+/// The object that another one is on, by name.
+priv fn owner_of(o: std.json.Value) -> str {
+    let on = text(o, .Null, "on")
+    on[..on.find(".") ?? on.len()].clone()
+}
+
+/// The scene with nothing but `name` and what it carries, or without one, everything but the floors. No camera, as that
+/// would look for what is gone.
+priv fn cast_of(doc: std.json.Value, name: Option<str>) -> (std.json.Value, Vec<str>) fails { Issue } {
+    let objects = child(doc, "objects")
+    let all: Vec<std.json.Value> = [if objects.at_view(i) is .Some(o) { o.to_owned() } else { .Null } for i in 0..objects.len()]
+    let kept: Vec<str> = []
+    if name is .Some(n) {
+        kept.push(n.clone())
+        // What is on something that it carries comes along too.
+        let more = true
+        while more {
+            more = false
+            for o in all {
+                let own = text(o, .Null, "name")
+                if position_of(kept, own) is .None && position_of(kept, owner_of(o)) is .Some(_) {
+                    kept.push(own)
+                    more = true
+                }
+            }
+        }
+    } else { for o in all { if text(o, .Null, "shape") != "plane" { kept.push(text(o, .Null, "name")) } } }
+    let out: Vec<str> = []
+    for o in all {
+        let own = text(o, .Null, "name")
+        if position_of(kept, own) is .None { continue }
+        if name is .Some(n) && (n == own || child(o, "on").is_null()) { out.push(by_itself(o)) } else if name is .Some(_) {
+            // It has it in hand all the time.
+            let fields: Vec<str> = ["${quote(k)}: ${child(o, k).encode()}" for k in keys_of(o) if k != "on_from" && k != "on_until"]
+            out.push("{${std.text.join(fields, ", ")}}")
+        } else { out.push(o.encode()) }
+    }
+    let d = assign(assign(doc, "objects=[${std.text.join(out, ", ")}]")?, "camera={}")?
+    let moves: Vec<str> = []
+    let animate = child(doc, "animate")
+    for k in keys_of(animate) {
+        let p = split_path(k)
+        if p[0] == "camera" || p[0] == "objects" && (p.len() < 2 || position_of(kept, p[1]) is .None) { continue }
+        moves.push("${quote(k)}: ${child(animate, k).encode()}")
+    }
+    (assign(d, "animate={${std.text.join(moves, ", ")}}")?, kept)
+}
+
+/// What a sheet is about when nobody said so: the only thing there, not counting what it carries.
+priv fn only_one(doc: std.json.Value) -> Option<str> {
+    let objects = child(doc, "objects")
+    let found: Option<str> = .None
+    for i in 0..objects.len() {
+        let .Some(o) = objects.at_view(i) else { continue }
+        if text(o, .Null, "shape") == "plane" || !owner_of(o).is_empty() { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(text(o, .Null, "name"))
+    }
+    found
+}
+
+/// Whether it is at the end where it was in the beginning, so that it can go on without a jump.
+priv fn Stage.comes_round(mut st: Stage, s: Script, seconds: f64) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let a = st.pose(s.at(0.0))?
+    let b = st.pose(s.at(std.f64.max(seconds - 0.0001, 0.0)))?
+    let size = a.subject([]).size().length()
+    for i in 0..std.num.min(a.things.len(), b.things.len()) {
+        for k in 0..std.num.min(a.things[i].marks.len(), b.things[i].marks.len()) { if a.things[i].marks[k].sub(b.things[i].marks[k]).length() > 0.01 * size { return false } }
+    }
+    true
+}
+
+priv fn times_of(a: Act, i: u64) -> f64 { if a.frames <= 1 { 0.0 } else if a.loops { a.seconds * i.to_f64() / a.frames.to_f64() } else { std.f64.min(a.seconds * i.to_f64() / (a.frames - 1).to_f64(), a.seconds - 0.0001) } }
+
+priv fn put_at(doc: std.json.Value, path: [str], text_of_it: str) -> std.json.Value fails { Issue } { patched(doc, [Patch { path: path.to_vec(), text: text_of_it.clone() }])? }
+
+/// Everything `name` does in this scene, headed wherever it is asked to be.
+priv fn Stage.acts(mut st: Stage, doc: std.json.Value, dir: str, name: Option<str>, a: Args, back: math.Vec3) -> Vec<Act> needs { std.sys.Fs, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, std.sys.IoError } {
+    let (cast, _) = cast_of(doc, name)?
+    let script = open_script(cast, dir, mut st.library)?
+    let s = script.at(0.0)
+    let look_ = s.look
+    let fps = if a.fps > 0.0 { a.fps } else if look_.drawings > 0.0 { look_.drawings.to_f64() } else { 12.0 }
+    // Movement goes by the frames of the sheet, and those are sharp.
+    for x in ["render.transparent=true", "render.shutter=0", "look.drawings=0"] { cast = assign(cast, x)? }
+    if look_.pixel > 1 { cast = assign(cast, "look.pixel=1")? }
+    let clips: Vec<(str, f64)> = []
+    let facing: u64 = 0
+    let at: u64 = 0
+    let turn = math.Vec3.ZERO
+    if name is .Some(n) {
+        for i in 0..s.objects.len() { if s.objects[i].name == n { at = i } }
+        let list = child(cast, "objects")
+        if list.at_view(at) is .Some(o) { turn = vec(o, .Null, "rotation") ?? math.Vec3.ZERO }
+        if s.objects[at].shape is .File(f) && s.files[f].model is .Some(m) {
+            facing = st.library.models[m].facing
+            let speed = std.f64.max(s.objects[at].clip_speed.to_f64(), 0.001)
+            for c in st.library.models[m].clips { clips.push((c.name.clone(), c.seconds.to_f64() / speed)) }
+        }
+    }
+    if a.clips.len() > 0 {
+        let known: Vec<str> = [c.0.clone() for c in clips]
+        for c in a.clips { if position_of(known, c) is .None { fail Issue { path: "--clips", message: if known.len() == 0 { "there are no clips here to choose from" } else { "there is no clip called ${quote(c)}" }, suggestion: suggest(c, known) } } }
+        clips = [clips[position_of(known, c) ?? 0].clone() for c in a.clips]
+    }
+    let plain: Vec<Act> = []
+    for c in clips {
+        let own = "$at"
+        let d = assign(cast, "animate={}")?
+        d = put_at(d, ["objects", own.clone(), "clip"], quote(c.0))?
+        for x in [("clip_start", "0"), ("blend", "{}"), ("clip_loop", "true")] { d = put_at(d, ["objects", own.clone(), x.0.clone()], x.1)? }
+        plain.push(Act { name: c.0.clone(), doc: move d, seconds: c.1, frames: 1, loops: true })
+    }
+    if clips.len() == 0 { plain.push(Act { name: if name is .Some(n) { n.clone() } else { "all" }, doc: cast.clone(), seconds: if script.moves { script.duration } else { 0.0 }, frames: 1, loops: true }) }
+    for i in 0..plain.len() {
+        if plain[i].seconds <= 0.0 { continue }
+        let its = open_script(plain[i].doc, dir, mut st.library)?
+        plain[i].loops = st.comes_round(its, plain[i].seconds)?
+        plain[i].frames = std.num.max(std.f64.round(plain[i].seconds * fps).to_u64(), 1) + (if plain[i].loops { 0 } else { 1 })
+    }
+    if a.headings.len() == 0 { return plain }
+    // The camera and the light stay, and it turns: first towards the camera, then on to its left.
+    let first = std.f32.atan2(back.x, -back.y) * 180.0 / std.f32.PI + ([0.0f32, -90.0, 180.0, 90.0])[facing]
+    let out: Vec<Act> = []
+    for p in plain { for k in a.headings {
+        let angle = first + 22.5 * k.to_f32()
+        out.push(Act { name: "${p.name}-${HEADINGS[k]}", doc: put_at(p.doc, ["objects", "$at", "rotation"], "[${turn.x}, ${turn.y}, $angle]")?, seconds: p.seconds, frames: p.frames, loops: p.loops, turn: angle })
+    } }
+    out
+}
+
+/// The room that things take in the picture: to either side of the middle, and from bottom to top, in metres.
+@derive(Copy)
+priv struct Room { aside: f32 = 0.0, low: f32 = 1.0e9, high: f32 = -1.0e9 }
+
+priv fn sprites(mut d: Desk, a: Args, person: bool) -> SpritesReport needs { std.sys.Host, Gpu, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, GpuError, image.Error, std.sys.IoError } {
+    if !d.out.ends_with(".png") { fail Usage { message: "a sprite sheet is a .png, not ${d.out}" } }
+    if a.quality == .Solid { fail Usage { message: "--solid has no look and no see-through background; leave it out, or take --draft" } }
+    let warnings: Vec<str> = []
+    let name: Option<str> = if a.only.is_empty() { only_one(d.doc) } else { .Some(a.only.clone()) }
+    if name is .Some(n) {
+        let objects = child(d.doc, "objects")
+        let names: Vec<str> = [if objects.at_view(i) is .Some(o) { text(o, .Null, "name") } else { "" } for i in 0..objects.len()]
+        if position_of(names, n) is .None { fail Issue { path: "--only $n", message: "there is no object called ${quote(n)}", suggestion: suggest(n, names) } }
+    } else if a.headings.len() > 0 { fail Usage { message: "which of them is to turn? Say so with --only NAME; what it carries comes along" } }
+
+    // How the scene's own camera looks at it.
+    let whole_scene = open_script(d.doc, d.dir, mut d.stage.library)?
+    let s = whole_scene.at(0.0)
+    let own = d.stage.pose(s)?.view(s.camera, 1.0, .None)
+    let ax = axes(own)
+    let look_ = s.look
+    let art = look_.pixel > 0
+    let given_size = false
+    for o in a.options { if o == "--size" { given_size = true } }
+    let (w, h): (u32, u32) = if given_size { (s.render.width, s.render.height) } else if art { (64, 64) } else { (256, 256) }
+    if w < 8 || h < 8 || w > 2048 || h > 2048 { fail Usage { message: "--size is that of one frame, from 8x8 to 2048x2048" } }
+
+    let base = assign(assign(d.doc, "render.width=$w")?, "render.height=$h")?
+    let acts = d.stage.acts(base, d.dir, name, a, ax.fwd.neg())?
+    let total: u64 = 0
+    for x in acts { total += x.frames }
+    if total > MOST_FRAMES { fail Usage { message: "that would be $total frames, and $MOST_FRAMES are the most; take fewer --clips or --directions, or a lower --fps" } }
+
+    // Where it stands, and how far anything gets from there. Then a quick look at every frame says how much room it needs.
+    let scripts: Vec<Script> = []
+    for x in acts { scripts.push(open_script(x.doc, d.dir, mut d.stage.library)?) }
+    let start = scripts[0].at(0.0)
+    let pivot = math.Vec3.ZERO
+    let around = d.stage.pose(start)?.subject([])
+    if name is .Some(n) { for o in start.objects { if o.name == n { pivot = o.position } } } else { pivot = v3(around.center().x, around.center().y, around.min.z) }
+    let far: f32 = 0.001
+    for k in 0..acts.len() {
+        // Turned the other way it needs just as much.
+        if a.headings.len() > 1 && k % a.headings.len() != 0 { continue }
+        for i in 0..acts[k].frames {
+            let b = d.stage.pose(scripts[k].at(times_of(acts[k], i)))?.subject([])
+            for c in 0u64..8 { far = std.f32.max(far, b.corner(c).sub(pivot).length()) }
+        }
+    }
+    open_device(a.without)?
+    let v = View { position: pivot.sub(ax.fwd.scale(far * 4.0)), look_at: pivot, up: ax.up, fov: 35.0, focus: far * 4.0, tall: far * 2.1 }
+    let room = Room {}
+    let step = v.tall / PROBE.to_f32()
+    for k in 0..acts.len() {
+        for i in 0..acts[k].frames {
+            let scene = scripts[k].at(times_of(acts[k], i))
+            let world = d.stage.pose(scene)?
+            d.stage.send(world)?
+            let seen = look(world.params(scene, v, PROBE, PROBE))?
+            for q in 0..seen.len() {
+                if seen[q].object == NOTHING { continue }
+                let x = (q % PROBE.to_u64()).to_f32() * step - v.tall * 0.5
+                let y = v.tall * 0.5 - (q / PROBE.to_u64()).to_f32() * step
+                room.aside = std.f32.max(room.aside, std.f32.max(-x, x + step))
+                room.low = std.f32.min(room.low, y - step)
+                room.high = std.f32.max(room.high, y)
+            }
+        }
+    }
+    if room.high < room.low { fail Usage { message: "there is nothing to see${if name is .Some(n) { " of ${quote(n)}" } else { "" }}" } }
+    // The quick look sees the middle of its pixels, so a tip may reach half of one further.
+    room.aside += step * 0.5
+    room.low -= step * 0.5
+    room.high += step * 0.5
+    let line = if art { std.f32.max(look_.line, 0.0) } else if look_.line > 0.0 { std.f32.max(look_.line * h.to_f32() / 1080.0, 1.0) } else { 0.0 }
+    let edge = std.f32.ceil(line * 0.5) + 1.5
+    let (fw, fh) = (w.to_f32(), h.to_f32())
+    let tall = s.camera.tall ?? std.f32.max((room.high - room.low) * fh / (fh - 2.0 * edge), 2.0 * room.aside * fh / (fw - 2.0 * edge))
+    let pixel = tall / fh
+    // The point it stands on is on the edge of a pixel, or every sheet would be off by a part of one.
+    let foot = std.num.clamp(std.f32.round(fh - edge + room.low / pixel).to_i32(), 0, h.to_i32()).to_u32()
+    if s.camera.tall is .Some(_) { foot = std.num.min(foot, h) }
+    let middle = pivot.add(ax.up.scale((foot.to_f32() - fh * 0.5) * pixel))
+    v.look_at = middle
+    v.tall = tall
+    v.position = middle.sub(ax.fwd.scale(far * 4.0 + tall))
+    v.focus = far * 4.0 + tall
+
+    // One row for each, unless they are too long for that or have nothing but one frame.
+    let longest: u64 = 1
+    for x in acts { longest = std.num.max(longest, x.frames) }
+    let flowing = longest == 1
+    let columns = std.num.clamp(if flowing { std.num.max(a.headings.len(), std.f64.ceil(std.f64.sqrt(total.to_f64())).to_u64()) } else { longest }, 1, std.num.max(SAFE_SIDE / w, 1).to_u64())
+    let places: Vec<(u32, u32)> = []
+    let row: u64 = 0
+    for x in acts {
+        if flowing {
+            places.push(((places.len() % columns).to_u32() * w, (places.len() / columns).to_u32() * h))
+            continue
+        }
+        for i in 0..x.frames { places.push(((i % columns).to_u32() * w, (row + i / columns).to_u32() * h)) }
+        row += (x.frames + columns - 1) / columns
+    }
+    let (wide, high) = (columns.to_u32() * w, places[places.len() - 1].1 + h)
+    if high > MOST_SIDE { fail Usage { message: "the sheet would be $wide by $high pixels; take a smaller --size, or fewer --clips or --directions" } }
+    if high > SAFE_SIDE { warnings.push("the sheet is $wide by $high, and many phones take no more than $SAFE_SIDE; split it with --clips") }
+
+    let cells: Vec<Vec<u8>> = []
+    let bumps: Vec<Vec<u8>> = []
+    let stops: Option<f32> = .None
+    let cut = false
+    let t1 = std.sys.Clock.now()
+    for k in 0..acts.len() {
+        let j = Job { script: open_script(acts[k].doc, d.dir, mut d.stage.library)?, framing: .None, width: w, height: h, quality: a.quality, stops, raw: false, colors: .Some([]), view: .Some(v) }
+        for i in 0..acts[k].frames {
+            j.drawing = i.to_u32()
+            j.stops = stops
+            let p = d.stage.take(j, times_of(acts[k], i))?
+            // All of them in one light.
+            stops = .Some(p.stops)
+            for x in 0..w.to_u64() { if p.pixels[x * 4 + 3] > 0 || p.pixels[((h - 1).to_u64() * w.to_u64() + x) * 4 + 3] > 0 { cut = true } }
+            for y in 0..h.to_u64() { if p.pixels[y * w.to_u64() * 4 + 3] > 0 || p.pixels[(y + 1) * w.to_u64() * 4 - 1] > 0 { cut = true } }
+            if a.normals { bumps.push(facing_of(p.first, p.pixels, w, ax)) }
+            d.tell(p.pixels, w, h, cells.len() + 1, total)
+            cells.push(p.pixels.clone())
+            if person && std.sys.Clock.now() > t1 + 3_000_000_000 { std.sys.Stdio.eprintln("frame ${cells.len()} of $total") }
+        }
+    }
+    if cut { warnings.push(if s.camera.tall is .Some(_) { "it goes over the edge of its frame; take a larger --size or `camera.tall`" } else { "it touches the edge of its frame" }) }
+    let list: Vec<math.Vec3> = if look_.palette is .Best { many } { best_colors(cells, many.to_u64()) } else if look_.palette is .These { look_.list.clone() } else { [] }
+    for i in 0..cells.len() { recolor(mut cells[i], w, list, look_.dither) }
+
+    let stem: str = d.out[..d.out.len() - 4].clone()
+    let data = "$stem.json"
+    // Scenes are .json as well, and nobody wants to lose one to its own sprites.
+    if std.sys.Fs.exists(data) ?? false {
+        let there = std.text.from_utf8_lossy(std.sys.Fs.read(data)?)
+        let old = parse(there) catch { Issue { .. } => .Null }
+        if child(child(old, "meta"), "app").as_str() is .None { data = "$stem-frames.json" }
+    }
+    let normals = if a.normals { "${stem}_normals.png" } else { "" }
+    save(d.out, sheet_of(cells, places, w, h, wide, high), [], wide, high)?
+    if a.normals { save(normals, sheet_of(bumps, places, w, h, wide, high), [], wide, high)? }
+    let tags: Vec<ActReport> = []
+    let lasts: Vec<u64> = []
+    for x in acts {
+        let from_ = lasts.len()
+        // The last frame of one that doesn't go round stands for the end, so it isn't a part of the time before that.
+        let steps = if x.loops { x.frames } else { std.num.max(x.frames, 2) - 1 }
+        let each = if x.seconds > 0.0 { std.f64.round(x.seconds * 1000.0 / steps.to_f64()).to_u64() } else { 100 }
+        for _ in 0..x.frames { lasts.push(each) }
+        tags.push(ActReport { name: x.name.clone(), from_, to: lasts.len() - 1, seconds: short(x.seconds.to_f32()), loops: x.loops })
+    }
+    std.sys.Fs.write(data, std.bytes.of_str(atlas_text(std.path.file_name(d.out) ?? d.out, std.path.file_name(normals) ?? "", places, lasts, tags, w, h, wide, high, foot)))?
+    SpritesReport { image: d.out.clone(), data, normals, width: wide, height: high, cell: [w, h], pivot: [w / 2, foot], tall: short(tall), frames: total, animations: move tags, warnings: move warnings, seconds: seconds(d.t0, std.sys.Clock.now()) }
+}
+
+/// Puts frames of one size where they go.
+priv fn sheet_of(cells: [Vec<u8>], places: [(u32, u32)], w: u32, h: u32, wide: u32, high: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(wide.to_u64() * high.to_u64() * 4, 0)
+    let n = w.to_u64() * 4
+    for i in 0..cells.len() {
+        for y in 0..h.to_u64() {
+            let at = ((places[i].1.to_u64() + y) * wide.to_u64() + places[i].0.to_u64()) * 4
+            for b in 0..n { out[at + b] = cells[i][y * n + b] }
+        }
+    }
+    out
+}
+
+/// Which way each pixel of a frame faces, as a normal map with green upwards. Pixels on an edge take after a neighbour.
+priv fn facing_of(first: [First], px: [u8], w: u32, ax: Axes) -> Vec<u8> {
+    let wide = w.to_u64()
+    let out: Vec<u8> = Vec.filled(px.len(), 0)
+    for i in 0..first.len() {
+        if px[i * 4 + 3] == 0 { continue }
+        let n = ax.fwd.neg()
+        if first[i].object != NOTHING { n = first[i].n } else {
+            let sum = math.Vec3.ZERO
+            for (dx, dy) in [(1i64, 0i64), (-1i64, 0i64), (0i64, 1i64), (0i64, -1i64), (1i64, 1i64), (-1i64, 1i64), (1i64, -1i64), (-1i64, -1i64)] {
+                let (x, y) = ((i % wide).to_i64() + dx, (i / wide).to_i64() + dy)
+                if x < 0 || y < 0 || x >= wide.to_i64() || y >= (first.len() / wide).to_i64() { continue }
+                let f = first[y.to_u64() * wide + x.to_u64()]
+                if f.object != NOTHING { sum = sum.add(f.n) }
+            }
+            if sum.length() > 0.001 { n = sum.normalize_or_zero() }
+        }
+        let c = [n.dot(ax.right), n.dot(ax.up), -n.dot(ax.fwd)]
+        for k in 0u64..3 { out[i * 4 + k] = (std.f32.clamp(c[k] * 0.5 + 0.5, 0.0, 1.0) * 255.0 + 0.5).to_u8() }
+        out[i * 4 + 3] = px[i * 4 + 3]
+    }
+    out
+}
+
+/// The file beside the sheet. Phaser reads it as an atlas and, for the animations, as if it came from Aseprite; that is
+/// why frames go by number. PixiJS finds its animations in it too.
+pub fn atlas_text(image: str, normals: str, places: [(u32, u32)], lasts: [u64], tags: [ActReport], w: u32, h: u32, wide: u32, high: u32, foot: u32) -> str {
+    let spot = "{\"x\": 0.5, \"y\": ${short(foot.to_f32() / h.to_f32())}}"
+    let frames: Vec<str> = ["    \"$i\": {\"frame\": {\"x\": ${places[i].0}, \"y\": ${places[i].1}, \"w\": $w, \"h\": $h}, \"rotated\": false, \"trimmed\": false, \"spriteSourceSize\": {\"x\": 0, \"y\": 0, \"w\": $w, \"h\": $h}, \"sourceSize\": {\"w\": $w, \"h\": $h}, \"duration\": ${lasts[i]}, \"anchor\": $spot, \"pivot\": $spot}" for i in 0..places.len()]
+    let lists: Vec<str> = ["    ${quote(t.name)}: [${std.text.join([quote("$i") for i in t.from_..t.to + 1], ", ")}]" for t in tags]
+    let marks: Vec<str> = ["      {\"name\": ${quote(t.name)}, \"from\": ${t.from_}, \"to\": ${t.to}, \"direction\": \"forward\"${if t.loops { "" } else { ", \"repeat\": \"1\"" }}}" for t in tags]
+    let more = if normals.is_empty() { "" } else { ", \"normals\": ${quote(normals)}" }
+    "{\n  \"frames\": {\n${std.text.join(frames, ",\n")}\n  },\n  \"animations\": {\n${std.text.join(lists, ",\n")}\n  },\n  \"meta\": {\n    \"app\": \"kiln\", \"version\": \"1.0\", \"image\": ${quote(image)}$more, \"format\": \"RGBA8888\", \"size\": {\"w\": $wide, \"h\": $high}, \"scale\": \"1\",\n    \"frameTags\": [\n${std.text.join(marks, ",\n")}\n    ]\n  }\n}\n"
+}
+
+priv fn cmd_sprites(a: Args, t0: u64, person: bool) needs { std.sys.Host, Gpu, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, GpuError, image.Error, std.sys.IoError } {
+    if a.shots.len() > 0 || a.sheet || a.strip > 0 || a.time is .Some(_) { fail Usage { message: "a sprite sheet has every moment and side in it; drop --shot, --sheet, --strip and --time, and set the camera with --set camera.from=left" } }
+    if a.later || !a.on.is_empty() { fail Usage { message: "sprites are made right here; drop --later and --on" } }
+    let out = if a.out is .Some(o) { o.clone() } else { "sprites.png" }
+    let (written, dir) = read_text(a)?
+    let d = Desk { stage: Stage {}, doc: plain_doc_of(written, a)?, dir, out, t0 }
+    let r = sprites(mut d, a, person)?
+    if !person { return say("${std.json.encode(r).replace("\"from_\":", "\"from\":")}\n")? }
+    say("${r.image}: ${r.frames} frames of ${r.cell[0]}x${r.cell[1]}, ${r.width}x${r.height}, ${r.seconds} s\n${r.data} says where they are\n")?
+    for w in r.warnings { say("warning: $w\n")? }
+}
+
+/// The scene with everything from --set, and all of its objects.
+pub fn plain_doc_of(written: str, a: Args) -> std.json.Value fails { Issue } {
+    let doc = parse(written)?
+    for s in a.sets { doc = assign(doc, s)? }
+    move doc
+}

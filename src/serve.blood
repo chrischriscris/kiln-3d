@@ -1,0 +1,520 @@
+/// `kiln mcp`: one scene for an agent, over standard input and output, as the Model Context Protocol has it. The agent
+/// can read that scene, change it and look at it, and nothing else on the computer.
+namespace kiln
+
+/// What an agent can ask for. Told to it as it is here.
+const TOOLS: str = r##"[
+  {"name": "scene", "description": "The scene file as it is now. The person may have changed it since you last looked, so read it before you build on a place or size.", "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": true}},
+  {"name": "change", "description": "Changes the scene. All changes of one call are made together, or none if there is a mistake, and then it says which. The person sees it at once. Answers with warnings, where the objects that you changed are now, and if it changes how things fall, what hits what, when, and where they come to rest.", "inputSchema": {"type": "object", "required": ["changes"], "properties": {"changes": {"type": "array", "minItems": 1, "items": {"type": "object", "required": ["path"], "properties": {
+    "path": {"type": "array", "items": {"type": "string"}, "description": "Where in the scene. Items of lists go by name: [\"objects\", \"cup\", \"position\"], [\"meshes\", \"mug\", \"parts\", \"handle\", \"radius\"]. A name that isn't there yet adds one: [\"objects\", \"cup 2\"]. [] is the whole scene."},
+    "value": {"description": "What goes there, as JSON. null takes away what is there."}}}},
+    "asked": {"type": "boolean", "description": "Say true only when the person asked for just this change to something that they had set by hand. Without it such a change is refused."}}}, "annotations": {"readOnlyHint": false, "destructiveHint": false}},
+  {"name": "look", "description": "A picture of the scene, with real light, and which objects are in it and where. Look before you say that something is done, and from more than one side when shape or place matters.", "inputSchema": {"type": "object", "properties": {
+    "from": {"type": "string", "description": "Another view than the camera's, as camera fields: \"from=left\", \"look_at=cup zoom=3\", \"orbit=[30,10]\", \"position=[4,-6,3] look_at=[0,0,1]\"."},
+    "only": {"type": "string", "description": "One object by itself."},
+    "sheet": {"type": "boolean", "description": "Four views in one picture: camera, front, right and top."},
+    "time": {"type": ["number", "string"], "description": "A moment of the animation, in seconds. \"rest\" is when all that falls lies still."},
+    "strip": {"type": "integer", "minimum": 2, "maximum": 12, "description": "This many moments of the animation, side by side."},
+    "crop": {"description": "Only the part around one object, by its name, from up close: for details, and where things touch. Or [left, top, right, bottom], in pixels as `screen` has it when you look without a crop."},
+    "quick": {"type": "boolean", "description": "Shapes and colours only, without light."}}}, "annotations": {"readOnlyHint": true}},
+  {"name": "compare", "description": "What your work did to the picture: as it was, as it is, and only what differs, with where that is, how much, and in which objects. So you can tell that a change did what it should and nothing else.", "inputSchema": {"type": "object", "properties": {
+    "since": {"enum": ["change", "start"], "description": "\"change\", unless you say otherwise: from before your last change. \"start\": from before the first one since you were asked."},
+    "from": {"type": "string", "description": "Another view than the camera's, as in `look`."},
+    "crop": {"description": "As in `look`."},
+    "time": {"type": ["number", "string"], "description": "A moment of the animation, in seconds. \"rest\" is when all that falls lies still."},
+    "quick": {"type": "boolean", "description": "Shapes and colours only, without light."}}}, "annotations": {"readOnlyHint": true}},
+  {"name": "light", "description": "Why something is as dark or as bright as it is: how much each light brings to it, straight or off other things, what keeps how much of the rest away, what turns its back, how much the thing itself sends back, and how far that is from middle grey. Ask this before you change lights or exposure, instead of trying.", "inputSchema": {"type": "object", "properties": {
+    "object": {"type": "string", "description": "What it is about, by its name. Without this or `pixel` it is about the whole picture."},
+    "pixel": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2, "description": "Only this spot, [from the left, from the top], as `screen` has it when you look without a crop."},
+    "from": {"type": "string", "description": "Another view than the camera's, as in `look`."},
+    "time": {"type": ["number", "string"], "description": "A moment of the animation, in seconds. \"rest\" is when all that falls lies still."}}}, "annotations": {"readOnlyHint": true}},
+  {"name": "check", "description": "Goes through the whole animation without pictures: what moves when and how fast, when it is out of the picture, where the camera cuts, and what looks like a mistake, such as things that jump, shake, sink into the floor or are there for only a frame. Also what hits what, and where things come to rest. Use it after you made something move.", "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": true}},
+  {"name": "listen", "description": "What the film sounds like, in words, since you can't hear it: what is heard when, how loud each sound and all of it is, what drowns in what, what is cut off, and which things hit which. Use it after you changed `sounds`, or the movement that they go with.", "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": true}},
+  {"name": "film", "description": "Makes a film of the whole animation, a finished picture or a sprite sheet, at full quality, as a file beside the scene. Only when the person asks for one. It takes a while and goes on by itself, so this comes back at once. Ask again to hear how far it is.", "inputSchema": {"type": "object", "properties": {
+    "picture": {"type": "boolean", "description": "A picture through the scene's camera instead of a film."},
+    "sprites": {"type": "object", "description": "A sprite sheet for games instead of a film, with a .json that says where each frame is. In the look of the scene, or one that `set` gives.", "properties": {
+      "only": {"type": "string", "description": "The object it is about. What it carries comes along."},
+      "directions": {"type": "string", "description": "\"4\", \"8\" or \"16\" to turn it all around, or some of them: \"e,w\". s is towards the camera. Leave it out to show it just as the camera does."},
+      "clips": {"type": "string", "description": "Such as \"walk,run\". Leave it out for all."},
+      "size": {"type": "string", "description": "Of one frame, such as \"64x64\"."},
+      "fps": {"type": "number"},
+      "normals": {"type": "boolean", "description": "A second sheet with the way each pixel faces, to light it in a game."},
+      "set": {"type": "object", "description": "Scene fields that are different for this, by path: {\"look.style\": \"pixel\", \"camera.from\": \"front\"}."}}},
+    "on": {"type": "string", "description": "The name of another computer that is to do it, if the person wants that, or \"all\" to make a film on this one and all others together. Leave it out to do it where they usually do."},
+    "quick": {"type": "boolean", "description": "Many times as fast: a film without rays, or a picture of few samples, smoothed."}}}, "annotations": {"readOnlyHint": false, "destructiveHint": false}},
+  {"name": "inspect", "description": "How a mesh that is built from parts came out (size, volume, loose pieces, bones), what a drawing or an .svg has in it, or what a ready-made material such as oak is made of.", "inputSchema": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}}}, "annotations": {"readOnlyHint": true}},
+  {"name": "guide", "description": "How scenes are written. \"format\" is everything there is, as JSON Schema; read it before you write something that you haven't seen yet. The others are whole scenes to learn from.", "inputSchema": {"type": "object", "required": ["about"], "properties": {"about": {"enum": ["format", "basics", "animation", "model", "character", "face", "cutout", "title", "physics", "sound", "cuts", "surfaces"], "description": "\"model\" builds a shape from parts, \"character\" has bones that walk and reach, and in \"physics\" things fall, swing and break down a wall. \"sound\" has things that are heard as they hit others, and sounds that Kiln makes. \"cuts\" is not a scene but a film that is cut from several, or from several views of one. For 2D, \"cutout\" is a figure of flat shapes that walks, and \"title\" has words that move."}}}, "annotations": {"readOnlyHint": true}}
+]"##
+
+/// One more for an agent whose person has the scene in a window.
+const ASK_TOOL: str = r##"{"name": "ask", "description": "Asks the person something that only they can decide, when what they want can't be told from what they said, the scene, or good sense. The question stands in the picture, at what it is about. It doesn't wait: do what doesn't depend on the answer, then end your turn. The answer comes as the next thing they say. Ask rarely, one thing at a time, in one short sentence.", "inputSchema": {"type": "object", "properties": {
+    "question": {"type": "string"},
+    "about": {"type": "string", "description": "The object that it is about."},
+    "at": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "Or the place, if it is about no object."},
+    "answers": {"type": "array", "maxItems": 4, "description": "Two to four answers to choose from, or none if they should write their own.", "items": {"type": "object", "required": ["name"], "properties": {
+      "name": {"type": "string", "description": "One to four words."},
+      "changes": {"type": "array", "items": {"type": "object"}, "description": "What this answer does to the scene, as for `change`. They can see it before they choose, and it is made when they do, so give this whenever the answer is about how something looks."}}}},
+    "take_back": {"type": "boolean", "description": "Takes back all your open questions instead, because they are settled."}}}, "annotations": {"readOnlyHint": true}}"##
+
+/// JSON as a person would write it: on one line where that fits.
+pub fn laid_out(v: std.json.Value, indent: u64) -> str {
+    let line = v.encode().replace("\n", " ")
+    let flat = if line.len() + indent <= 110 { spaced(line) } else { "" }
+    if !flat.is_empty() && flat.len() + indent <= 118 { return flat }
+    let gap = " ".repeat(indent + 2)
+    let end = " ".repeat(indent)
+    match v {
+        .Object { .. } => {
+            let rows: Vec<str> = ["$gap${quote(k)}: ${laid_out(child(v, k), indent + 2)}" for k in keys_of(v)]
+            if rows.is_empty() { "{}" } else { "{\n${std.text.join(rows, ",\n")}\n$end}" }
+        }
+        .List { .. } => {
+            let rows: Vec<str> = ["$gap${laid_out(if v.at_view(i) is .Some(x) { x.to_owned() } else { .Null }, indent + 2)}" for i in 0..v.len()]
+            if rows.is_empty() { "[]" } else { "[\n${std.text.join(rows, ",\n")}\n$end]" }
+        }
+        _ => line
+    }
+}
+
+/// A space after every comma and colon that isn't inside a string.
+priv fn spaced(line: str) -> str {
+    let out: Vec<u8> = []
+    let inside = false
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        out.push(c)
+        if inside && c == '\\' && i + 1 < line.len() {
+            i += 1
+            out.push(line.byte(i))
+        } else if c == '"' { inside = !inside } else if !inside && (c == ',' || c == ':') && i + 1 < line.len() && line.byte(i + 1) != ' ' { out.push(' ') }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The changes that an agent asked for, ready for the file. `scene` is what they are made to.
+pub fn changes_asked(v: std.json.Value, scene: str) -> Vec<Change> fails { Issue } {
+    let all = child(v, "changes")
+    if all.len() == 0 { fail Issue { path: "changes", message: "is empty" } }
+    let out: Vec<Change> = []
+    for i in 0..all.len() {
+        let .Some(c) = all.at_view(i) else { continue }
+        let p = child(c, "path")
+        let path: Vec<str> = if p.as_str() is .Some(s) { [k.clone() for k in s.split(".") if !k.is_empty()] } else { [if p.at_view(j) is .Some(k) { k.as_str() ?? k.encode() } else { "" } for j in 0..p.len()] }
+        let value = child(c, "value")
+        // Some write the JSON as text.
+        if value.as_str() is .Some(s) { if s.trim().starts_with("{") || s.trim().starts_with("[") { value = parse(s)? } }
+        // Things in lists need their name, and here it is.
+        if path.len() > 1 && value.is_object() && value.get_view("name") is .None && (written_at(scene, path[..path.len() - 1]) ?? "").starts_with("[") {
+            let o = std.json.object()
+            o.push("name", parse(quote(path[path.len() - 1]))?)
+            for k in keys_of(value) { o.push(k, child(value, k)) }
+            value = std.json.ObjectBuilder.finish(move o)
+        }
+        if path.is_empty() && !value.is_object() { fail Issue { path: "changes", message: "the whole scene can only be replaced with another one" } }
+        out.push(Change { path: move path, text: if value.is_null() { .None } else { .Some(laid_out(value, std.num.min(c.len(), 2) * 2)) } })
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct PlaceReport { name: str, bounds: BoundsReport }
+
+@derive(std.Json)
+priv struct Changed {
+    ok: bool = true
+    @std.Json(omit_empty: true)
+    warnings: Vec<str>
+    @std.Json(omit_empty: true)
+    objects: Vec<PlaceReport>
+    @std.Json(omit_empty: true)
+    physics: Option<PhysicsReport> = .None
+    /// Those of a film that is cut from scenes, as they are now.
+    @std.Json(omit_empty: true)
+    shots: Vec<CutReport> = []
+}
+
+/// The scene that a text is, as it stands at its first moment. Fails if something about it is wrong. How things fall is
+/// yet to be worked out.
+priv fn stood_up(text: str, dir: str) -> (Stage, Script, Scene, World) needs { std.sys.Fs, std.tasks.Tasks } fails { Issue, Invalid, BadMesh, std.sys.IoError } {
+    let st = Stage {}
+    st.library.in_haste = true
+    let script = open_script(parse(text)?, dir, mut st.library)?
+    let s = script.at(0.0)
+    let w = st.pose(s)?
+    st.library.in_haste = false
+    (move st, move script, move s, move w)
+}
+
+/// Where the scene is as it was before the last change, or before the first one.
+priv fn forget_before() needs { std.sys.Host } { for since in ["start", "change"] { std.sys.Fs.remove(before_text(since, own_id())) catch { std.sys.IoError { .. } => {} } } }
+priv fn own_id() -> str needs { std.sys.Process } { "${std.sys.Process.pid()}" }
+priv fn before_text(since: str, of: str) -> str needs { std.sys.Env } { "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/kiln-before-$since-$of.json" }
+
+/// Makes changes to the file, if what comes out is a good scene. `of` is the Kiln that the agent talks to.
+priv fn change_file(a: Args, v: std.json.Value, of: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, std.sys.IoError, std.os.Errno } {
+    let path = a.words[1].clone()
+    let k: u64 = 0
+    let kept = mine_file(memory_folder(), path)
+    loop {
+        let (was, dir) = read_text(a)?
+        let make = changes_asked(v, was)?
+        let (now, _) = edited(was, make)?
+        let marks = read_mine(kept)
+        let hurt = marks_hurt(marks, parse(was)?, parse(now)?)
+        if hurt.len() > 0 && child(v, "asked").as_bool() != .Some(true) {
+            let names: Vec<str> = [mark_said(m) for m in hurt]
+            fail Issue { path: std.text.join(names, ", "), message: "was set by the person's own hand. If they asked you to change exactly that, make the same call with \"asked\": true. If not, leave it as it is and find another way, or ask them" }
+        }
+        // A film that is cut from scenes is nothing that stands anywhere.
+        let film = is_montage(parse(now)?)
+        let r = Changed { warnings: [], objects: [] }
+        if film {
+            let st = Stage {}
+            let reel = st.reel(parse(now)?, dir, [], a, 1)?
+            st.cut_warnings(reel, mut r.warnings)?
+            r.shots = reel.told()
+        }
+        let (st, script, s, w) = stood_up(if film { BLACK } else { now }, dir)?
+        // The person may have done something meanwhile, and that stays.
+        k += 1
+        if k < 5 && read_text(a)?.0 != was { continue }
+        std.os.replace_file(std.sys.Fs.resolve(path)?, std.bytes.of_str(now), .RenameOnly)?
+        // For `compare`. A picture less is no reason to fail.
+        for since in ["start", "change"] { if since == "change" || !(std.sys.Fs.exists(before_text(since, of)) ?? false) { std.sys.Fs.write(before_text(since, of), std.bytes.of_str(was)) catch { std.sys.IoError { .. } => {} } } }
+        // It isn't theirs any more.
+        if hurt.len() > 0 {
+            let gone: Vec<str> = [key_of(m) for m in hurt]
+            let left: Vec<Vec<str>> = [[k.clone() for k in m] for m in marks if position_of(gone, key_of(m)) is .None]
+            write_mine(kept, left)
+        }
+        if film { return std.json.encode(r) }
+        placement_warnings(w, s, mut r.warnings)
+        reach_warnings(w, mut r.warnings)
+        st.model_warnings(s, mut r.warnings)
+        let before = try { stood_up(was, dir)?.1.falls_as() } catch { _ => "" }
+        // Another colour doesn't make anything fall differently, and a large pile takes its time.
+        if script.fall is .Some(_) && script.falls_as() != before {
+            let f = st.library.fall_of(script, s)
+            script.fall = .Some(f.twin())
+            script.measure()
+            script.fall_warnings(mut r.warnings)
+            r.physics = .Some(f.told(st.pose(script.at(script.duration))?))
+        }
+        for t in w.things {
+            let mine = false
+            for c in make { if c.path.len() > 1 && c.path[0] == "objects" && c.path[1] == t.name { mine = true } }
+            if mine && r.objects.len() < 40 { r.objects.push(PlaceReport { name: t.name.clone(), bounds: bounds_report(t.bounds) }) }
+        }
+        return std.json.encode(r)
+    }
+}
+
+const TOO_LONG: str = "that took too long"
+
+/// Runs another Kiln, so that whatever goes wrong with a picture leaves this one alone.
+priv fn kiln(args: [str]) -> (bool, str) needs { std.sys.Process } {
+    try {
+        let c = std.sys.command(std.sys.Process.self_path()?)
+        for x in args { std.sys.arg(mut c, x) }
+        c.timeout_ns = 180_000_000_000
+        let o = std.sys.Process.run_status(c)?
+        (o.status == .Code(0), if o.timed_out { TOO_LONG.clone() } else { o.stdout.clone() })
+    } catch { std.sys.IoError { .. } => (false, "Kiln can't be started") }
+}
+
+priv fn said_text(t: str) -> str { "{\"type\": \"text\", \"text\": ${quote(t)}}" }
+
+/// The size of a picture for an agent, as options: in the shape of the scene's own, with this many pixels on the long side.
+priv fn size_for(a: Args, most: f64) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let doc = try { parse(read_text(a)?.0)? } catch { _ => .Null }
+    let (w, h) = size_in(doc, folder_of(a.words[1]))
+    if w <= 0.0 { w = 960.0 }
+    if h <= 0.0 { h = 540.0 }
+    let k = most / std.f64.max(std.f64.max(w, h), 1.0)
+    ["--set", "render.width=${std.f64.round(w * k).to_u64()}", "--set", "render.height=${std.f64.round(h * k).to_u64()}"]
+}
+
+/// What `look` and `compare` have in common, as options.
+priv fn view_for(v: std.json.Value) -> Vec<str> {
+    let args: Vec<str> = [if child(v, "quick").as_bool() == .Some(true) { "--solid" } else { "--draft" }]
+    if child(v, "from").as_str() is .Some(s) { if !s.trim().is_empty() {
+        args.push("--shot")
+        args.push("look $s")
+    } }
+    if child(v, "time").as_f64() is .Some(t) {
+        args.push("--time")
+        args.push(number(t))
+    } else if child(v, "time").as_str() is .Some(t) {
+        args.push("--time")
+        args.push(t.clone())
+    }
+    let part = child(v, "crop")
+    let where_ = part.as_str() ?? (if part.is_null() { "" } else { part.encode() })
+    if !where_.is_empty() { for x in ["--crop", where_, "--closer", "max"] { args.push(x.clone()) } }
+    args
+}
+
+/// Has a picture made at `out`, which goes into the answer along with what is said about it.
+priv fn pictured(args: [str], out: str) -> (bool, Vec<str>) needs { std.sys.Host } {
+    let (ok, said) = kiln(args)
+    // The window shares the graphics card, and macOS sometimes stops one of the two.
+    if !ok && said.contains("GPU") {
+        let (better, words) = kiln(args)
+        ok = better
+        said = words
+    }
+    if !ok { return (false, [said_text(said)]) }
+    let short = if said.len() > 6000 { "${said[..std.text.floor_char_boundary(said, 6000)]}..." } else { said }
+    try {
+        let png = std.sys.Fs.read(out)?
+        std.sys.Fs.remove(out)?
+        (true, ["{\"type\": \"image\", \"mimeType\": \"image/png\", \"data\": \"${std.enc.base64_str(png, .Standard)}\"}", said_text(short)])
+    } catch { std.sys.IoError { .. } => (false, [said_text("there is no picture")]) }
+}
+
+/// Takes a picture. Gives what goes into the answer.
+priv fn look_at(a: Args, v: std.json.Value) -> (bool, Vec<str>) needs { std.sys.Host } {
+    let many = child(v, "sheet").as_bool() == .Some(true) || child(v, "strip").as_f64() is .Some(_)
+    let out = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/kiln-look-${std.sys.Process.pid()}.png"
+    let args: Vec<str> = ["render", a.words[1].clone(), "-o", out.clone()]
+    for x in size_for(a, if many { 1100.0 } else { 900.0 }) { args.push(x.clone()) }
+    for x in view_for(v) { args.push(x.clone()) }
+    if child(v, "only").as_str() is .Some(s) { if !s.is_empty() {
+        args.push("--only")
+        args.push(s.clone())
+    } }
+    if child(v, "sheet").as_bool() == .Some(true) { args.push("--sheet") }
+    if child(v, "strip").as_f64() is .Some(n) {
+        args.push("--strip")
+        args.push("${n.to_u64()}")
+    }
+    pictured(args, out)
+}
+
+/// Shows what changes did.
+priv fn compare_with(a: Args, v: std.json.Value) -> (bool, Vec<str>) needs { std.sys.Host } {
+    let before = before_text(if child(v, "since").as_str() == .Some("start") { "start" } else { "change" }, own_id())
+    if !(std.sys.Fs.exists(before) ?? false) { return (false, [said_text("You haven't changed anything yet, so there is nothing to compare with.")]) }
+    let out = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/kiln-compare-${std.sys.Process.pid()}.png"
+    let args: Vec<str> = ["compare", before, a.words[1].clone(), "--beside", "-o", out.clone()]
+    // Three of them stand side by side.
+    for x in size_for(a, 600.0) { args.push(x.clone()) }
+    for x in view_for(v) { args.push(x.clone()) }
+    pictured(args, out)
+}
+
+/// Says where light comes from.
+priv fn light_on(a: Args, v: std.json.Value) -> (bool, Vec<str>) needs { std.sys.Host } {
+    let args: Vec<str> = ["light", a.words[1].clone()]
+    let at = numbers_in(child(v, "pixel"))
+    if at.len() == 2 { for n in at { args.push("$n") } } else if child(v, "object").as_str() is .Some(name) { if !name.is_empty() { args.push(name.clone()) } }
+    // As large as in `look`, so that pixels are the same.
+    for x in size_for(a, 900.0) { args.push(x.clone()) }
+    for x in view_for(v) { args.push(x.clone()) }
+    let (ok, said) = kiln(args)
+    let (worked, answer) = if !ok && said.contains("GPU") { kiln(args) } else { (ok, said) }
+    (worked, [said_text(answer)])
+}
+
+/// Leaves a film or a picture to the background Kiln, and says how far it is.
+priv fn film_of(a: Args, v: std.json.Value) -> (bool, Vec<str>) needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
+    let sheet = child(v, "sprites")
+    let kind = if sheet.is_object() { "sprites" } else if child(v, "picture").as_bool() == .Some(true) { "picture" } else { "film" }
+    let problem: str = try {
+        let scene = std.sys.Fs.resolve(a.words[1])?
+        let (text, dir) = read_text(a)?
+        let doc = doc_of(text, a)?
+        let l = Library { in_haste: true }
+        let cut = is_montage(doc) && kind != "sprites"
+        if cut {
+            doc = gathered(doc, dir)?
+            let st = Stage { library: Library { in_haste: true } }
+            let _ = st.reel(doc, dir, [], a, 1)?
+        }
+        let still = if cut { false } else {
+            let script = open_script(doc.clone(), dir, mut l)?
+            script.duration <= 0.0 && script.fall is .None
+        }
+        if kind == "film" && still { return (false, [said_text("Nothing moves in this scene.")]) }
+        let place = child(v, "on").as_str() ?? computers_in(memory_folder()).chosen
+        let options: Vec<str> = if child(v, "quick").as_bool() == .Some(true) { [if kind == "film" { quickly(place) } else { "--draft" }] } else { [] }
+        if kind == "sprites" {
+            for k in ["only", "directions", "clips", "size"] { if child(sheet, k).as_str() is .Some(x) { if !x.is_empty() {
+                options.push("--$k")
+                options.push(x.clone())
+            } } }
+            if child(sheet, "fps").as_f64() is .Some(n) { for x in ["--fps", number(n)] { options.push(x.clone()) } }
+            if child(sheet, "normals").as_bool() == .Some(true) { options.push("--normals") }
+            let set = child(sheet, "set")
+            for k in keys_of(set) { for x in ["--set", "$k=${child(set, k).encode()}"] { options.push(x.clone()) } }
+            // Mistakes are better heard of now.
+            let all: Vec<str> = ["sprites", "-"]
+            for o in options { all.push(o.clone()) }
+            let own = read_args(all)?
+            let _ = open_script(plain_doc_of(doc.encode(), own)?, dir, mut l)?
+        }
+        let r = recipe_of(kind, scene, options, doc, dir)?
+        let k = computers_in(memory_folder())
+        r.on = child(v, "on").as_str() ?? k.chosen
+        if kind == "sprites" || r.on == ALL && kind != "film" { r.on = "" }
+        if !r.on.is_empty() { k.check(r.on)? }
+        let line = reach(memory_folder())?
+        defer line.close()
+        let known = Known {}
+        line.learn_all(mut known)
+        let out = known.place_for(r)
+        std.sys.Fs.make_dir_all(folder_of(out))?
+        let id = line.hand_in(r.text(out), r.files)?
+        line.learn_all(mut known)
+        return (true, [said_text(if known.card(id) is .Some(c) { "$out: ${c.told()}" } else { out })])
+    } catch {
+        Usage { message } => message.clone()
+        Issue { path, message, suggestion } => Issue { path, message, suggestion }.text()
+        Invalid { issues } => issues[0].text()
+        BadMesh { path, message } => "$path $message"
+        std.sys.IoError { path, .. } => "$path can't be used"
+    }
+    (false, [said_text(problem)])
+}
+
+/// What tells which Kiln an agent talks to, when that one asks another Kiln to do something.
+const FOR_ANOTHER: str = "mcp-do"
+
+/// Has another Kiln do it, because this one builds models here, and a fault there would leave the agent with nobody to talk to.
+priv fn serve_apart(a: Args, tool: str, v: std.json.Value) -> (bool, Vec<str>) needs { std.sys.Host } {
+    let asked = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/kiln-asked-${own_id()}.json"
+    let was = std.sys.Fs.read(a.words[1]) catch { std.sys.IoError { .. } => [] }
+    std.sys.Fs.write(asked, std.bytes.of_str(v.encode())) catch { std.sys.IoError { .. } => return (false, [said_text("$asked can't be written")]) }
+    defer std.sys.Fs.remove(asked) catch { std.sys.IoError { .. } => {} }
+    let (ok, out) = kiln([FOR_ANOTHER, tool.clone(), a.words[1].clone(), asked.clone(), own_id()])
+    let r = if ok { parse(out) catch { Issue { .. } => std.json.Value.Null } } else { std.json.Value.Null }
+    if child(r, "ok").as_bool() is .Some(good) {
+        let parts = child(r, "parts")
+        return (good, [child_at(parts, i).encode() for i in 0..parts.len()])
+    }
+    if out == TOO_LONG { return (false, [said_text(out)]) }
+    let now = std.sys.Fs.read(a.words[1]) catch { std.sys.IoError { .. } => [] }
+    if now != was { return (true, [said_text("The scene was changed, but Kiln broke while it looked at what came of it. That is a fault of Kiln's. Look at the scene before you go on.")]) }
+    (false, [said_text("Nothing was changed.\nKiln broke while it tried this. That is a fault of Kiln's and not a mistake of yours, and you can go on. The same again would break it again, so make fewer changes at a time to find the one that does it, or get there in another way.")])
+}
+
+/// The other side of that.
+priv fn cmd_mcp_do(a: Args) needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { Usage, Issue, std.sys.IoError } {
+    if a.words.len() != 5 { fail Usage { message: "$FOR_ANOTHER is only for Kiln itself" } }
+    let v = parse(std.text.from_utf8_lossy(std.sys.Fs.read(a.words[3])?))?
+    let (ok, parts) = serve(Args { words: ["mcp", a.words[2].clone()] }, a.words[1], v, a.words[4])
+    say("{\"ok\": $ok, \"parts\": [${std.text.join(parts, ", ")}]}\n")?
+}
+
+/// Does one thing for the agent. Gives whether it worked, and the parts of the answer. `of` is the Kiln that the agent talks to.
+priv fn serve(a: Args, tool: str, v: std.json.Value, of: str) -> (bool, Vec<str>) needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
+    if tool == "look" { return look_at(a, v) }
+    if tool == "compare" { return compare_with(a, v) }
+    if tool == "light" { return light_on(a, v) }
+    if tool == "film" { return film_of(a, v) }
+    if tool == "listen" {
+        let (ok, said) = kiln(["listen", a.words[1].clone()])
+        return (ok, [said_text(said)])
+    }
+    if tool == "check" {
+        let (ok, said) = kiln(["check", a.words[1].clone()])
+        return (ok, [said_text(if said.len() > 12000 { "${said[..std.text.floor_char_boundary(said, 12000)]}..." } else { said })])
+    }
+    if tool == "inspect" {
+        let name = child(v, "name").as_str() ?? ""
+        let (ok, said) = if ready_made().get_view(name) is .Some(_) { kiln(["inspect", name.clone()]) } else { kiln(["inspect", a.words[1].clone(), name.clone()]) }
+        return (ok, [said_text(said)])
+    }
+    if tool == "guide" {
+        let about = child(v, "about").as_str() ?? "format"
+        return (true, [said_text(if about == "basics" { EXAMPLE } else if about == "animation" { ANIMATION } else if about == "model" { BUILDING } else if about == "character" { FIGURE } else if about == "face" { FACE } else if about == "cutout" { CUTOUT } else if about == "title" { TITLE } else if about == "physics" { PHYSICS } else if about == "sound" { SOUNDING } else if about == "cuts" { CUTTING } else if about == "surfaces" { surfaces_scene() } else { SCHEMA })])
+    }
+    let issues: Vec<Issue> = try {
+        if tool == "scene" {
+            let parts: Vec<str> = [said_text(read_text(a)?.0)]
+            let held = marks_said(read_mine(mine_file(memory_folder(), a.words[1])))
+            if !held.is_empty() { parts.push(said_text(held)) }
+            return (true, move parts)
+        }
+        if tool == "ask" { return (true, [said_text(ask_person(a, v)?)]) }
+        if tool == "change" { return (true, [said_text(change_file(a, v, of)?)]) }
+        [Issue { path: "", message: "there is no tool ${quote(tool)}" }]
+    } catch {
+        Usage { message } => [Issue { path: "", message }]
+        Issue { path, message, suggestion } => [Issue { path, message, suggestion }]
+        Invalid { issues } => move issues
+        BadMesh { path, message } => [Issue { path, message }]
+        std.sys.IoError { path, .. } => [Issue { path, message: "can't be read" }]
+        std.os.Errno { .. } => [Issue { path: a.words[1].clone(), message: "can't be written" }]
+    }
+    (false, [said_text("${if tool == "ask" { "Nothing was asked." } else { "Nothing was changed." }}\n${std.text.join([i.text() for i in issues], "\n")}")])
+}
+
+/// How that begins what the person said while an agent works.
+pub const MEANWHILE: str = "The person says:"
+
+/// What the person said meanwhile, once.
+priv fn mail(box: str) -> str needs { std.sys.Fs } {
+    if box.is_empty() { return "" }
+    try {
+        let mine = "$box.read"
+        std.sys.Fs.rename(box, mine)?
+        let words = std.text.from_utf8_lossy(std.sys.Fs.read(mine)?)
+        std.sys.Fs.remove(mine)?
+        words
+    } catch { std.sys.IoError { .. } => "" }
+}
+
+/// Answers one line, or says nothing if it wants no answer.
+pub fn answer(a: Args, box: str, line: str) -> str needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } { answer_with(a, box, line, false) }
+priv fn answer_with(a: Args, box: str, line: str, apart: bool) -> str needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
+    let v = parse(line) catch { Issue { .. } => return "{\"jsonrpc\": \"2.0\", \"id\": null, \"error\": {\"code\": -32700, \"message\": \"not JSON\"}}" }
+    let id = child(v, "id")
+    if id.is_null() { return "" }
+    let method = child(v, "method").as_str() ?? ""
+    let p = child(v, "params")
+    let result: str = if method == "initialize" { "{\"protocolVersion\": ${quote(child(p, "protocolVersion").as_str() ?? "2025-06-18")}, \"capabilities\": {\"tools\": {}}, \"serverInfo\": {\"name\": \"kiln\", \"version\": \"0.1.0\"}}" } else if method == "ping" { "{}" } else if method == "tools/list" { "{\"tools\": ${(if box.is_empty() { TOOLS } else { "${TOOLS[..TOOLS.len() - 2]},\n$ASK_TOOL]" }).replace("\n", " ")}}" } else if method == "tools/call" {
+        let tool = child(p, "name").as_str() ?? ""
+        let (ok, parts) = if apart && (tool == "change" || tool == "ask") { serve_apart(a, tool, child(p, "arguments")) } else { serve(a, tool, child(p, "arguments"), own_id()) }
+        let words = mail(box)
+        if !words.is_empty() {
+            let (said_, pictures) = parted_mail(words)
+            parts.push(said_text("$MEANWHILE $said_"))
+            for x in pictures {
+                let part = picture_part(x)
+                if !part.is_empty() { parts.push(part) }
+            }
+        }
+        "{\"content\": [${std.text.join(parts, ", ")}], \"isError\": ${!ok}}"
+    } else { return "{\"jsonrpc\": \"2.0\", \"id\": ${id.encode()}, \"error\": {\"code\": -32601, \"message\": \"there is no such method\"}}" }
+    "{\"jsonrpc\": \"2.0\", \"id\": ${id.encode()}, \"result\": $result}"
+}
+
+/// Answers until nobody asks any more.
+priv fn cmd_mcp(a: Args) needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { Usage, std.sys.IoError } {
+    if a.words.len() < 2 || a.words.len() > 3 || !a.words[1].ends_with(".json") { fail Usage { message: "mcp takes one scene: kiln mcp scene.json" } }
+    let box = if a.words.len() > 2 { a.words[2].clone() } else { "" }
+    let rest: Vec<u8> = []
+    forget_before()
+    loop {
+        let more = std.bytes.Bytes.new()
+        if std.sys.Stdio.read_in(mut more)? == 0 {
+            forget_before()
+            return
+        }
+        let from_ = rest.len()
+        for b in std.bytes.Bytes.into_vec(move more) { rest.push(b) }
+        let start: u64 = 0
+        for i in from_..rest.len() {
+            if rest[i] != '\n' { continue }
+            let line = std.text.from_utf8_lossy(rest[start..i].to_vec()).trim()
+            start = i + 1
+            if line.is_empty() { continue }
+            let out = answer_with(a, box, line, true)
+            if !out.is_empty() { say("$out\n")? }
+        }
+        if start > 0 { rest = rest[start..].to_vec() }
+    }
+}

@@ -1,0 +1,792 @@
+/// Physics in a scene: which of its things fall, and where they are at every moment.
+///
+/// It is worked out once, when a scene is opened, from start to end, and kept. So any moment can be looked at by itself, in
+/// any order and by many at once, and there is nothing to bake or to clear.
+namespace kiln
+
+@derive(Copy, Eq)
+pub enum Freedom { Free, Fixed, None }
+@derive(Copy, Eq)
+pub enum Fit { Auto, Hull, Box, Ball }
+
+pub struct Joined {
+    /// Another object, itself, or none for a point in the scene.
+    to: Option<u64>
+    how: Joining
+    at: math.Vec3
+    to_at: Option<math.Vec3>
+    axis: math.Vec3
+    opens: Option<(f32, f32)>
+    length: Option<f32>
+    speed: f32, damping: f32, stiffness: f32
+}
+
+/// What physics needs to know about an object.
+pub struct Weight {
+    kind: Freedom, mass: Option<f32>, bounce: f32, friction: f32, velocity: math.Vec3
+    /// In radians a second.
+    spin: math.Vec3
+    from_: Option<f64>
+    fit: Fit
+    joints: Vec<Joined> = []
+}
+
+priv fn read_body(o: std.json.Value, s: std.json.Value, names: [str]) -> Option<Weight> {
+    let b = o.get_view("physics")?
+    if !b.is_object() { return .None }
+    let p = child(child(s, "properties"), "physics")
+    let kind = text(b, p, "type")
+    let fit = text(b, p, "fit")
+    let list = child(b, "joints")
+    let js = child(child(child(p, "properties"), "joints"), "items")
+    let joints: Vec<Joined> = []
+    for i in 0..list.len() {
+        let .Some(j) = list.at_view(i) else { continue }
+        let how = text(j, js, "type")
+        let to = text(j, .Null, "to")
+        let turn = child(j, "opens")
+        joints.push(Joined {
+            to: position_of(names, to), how: if how == "hinge" { .Hinge } else if how == "fixed" { .Fixed } else if how == "rope" { .Rope } else if how == "spring" { .Spring } else { .Ball }
+            at: vec(j, js, "at") ?? math.Vec3.ZERO, to_at: vec(j, .Null, "to_at"), axis: (vec(j, js, "axis") ?? math.Vec3.Z).normalize_or_zero()
+            opens: if turn.len() == 2 { .Some((item(turn, 0) * std.f32.PI / 180.0, item(turn, 1) * std.f32.PI / 180.0)) } else { .None }
+            length: if given(j, "length") { .Some(num(j, js, "length")) } else { .None }, speed: num(j, js, "speed"), damping: num(j, js, "damping"), stiffness: num(j, js, "stiffness")
+        })
+    }
+    .Some(Weight {
+        kind: if kind == "fixed" { .Fixed } else if kind == "none" { .None } else { .Free }, mass: if given(b, "mass") { .Some(num(b, p, "mass")) } else { .None }, bounce: num(b, p, "bounce"), friction: num(b, p, "friction")
+        velocity: vec(b, p, "velocity") ?? math.Vec3.ZERO, spin: (vec(b, p, "spin") ?? math.Vec3.ZERO).scale(std.f32.PI / 180.0), from_: moment_of(b, "from")
+        fit: if fit == "hull" { .Hull } else if fit == "box" { .Box } else if fit == "ball" { .Ball } else { .Auto }, joints: move joints
+    })
+}
+
+/// More free things than this, and it takes too long.
+const MOST_FREE: u64 = 10_000
+
+/// What `physics` says has to make sense.
+priv fn check_bodies(doc: std.json.Value, names: [str], hangs: [Option<u64>], mut out: Vec<Issue>) {
+    let list = child(doc, "objects")
+    let many: u64 = 0
+    for i in 0..list.len() {
+        let .Some(o) = list.at_view(i) else { continue }
+        let b = child(o, "physics")
+        if !b.is_object() { continue }
+        let here = "objects[$i].physics"
+        let kind = text(b, .Null, "type")
+        if kind == "fixed" || kind == "none" {
+            for f in ["mass", "velocity", "spin", "from", "joints"] { if b.get_view(f) is .Some(_) { out.push(Issue { path: "$here.$f", message: "is for things that are free, and this one is ${quote(kind)}" }) } }
+            continue
+        }
+        let c = child(child(o, "repeat"), "count")
+        many += if c.len() == 3 { std.f64.min(item(c, 0).to_f64() * item(c, 1).to_f64() * item(c, 2).to_f64(), 1.0e9).to_u64() } else { 1 }
+        let on = moment_of(o, "on_until")
+        if hangs[i] is .Some(h) && on is .None && moment_of(b, "from") is .None { out.push(Issue { path: here.clone(), message: "never gets to fall, as it is on ${quote(names[h])} all the time; say when that lets go with `on_until`" }) }
+        if on is .Some(u) && moment_of(b, "from") is .Some(f) && f < u { out.push(Issue { path: "$here.from", message: "comes before `on_until`, when it is still held; leave it out to let go then" }) }
+        let joints = child(b, "joints")
+        for k in 0..joints.len() {
+            let .Some(j) = joints.at_view(k) else { continue }
+            let path = "$here.joints[$k]"
+            let to = text(j, .Null, "to")
+            let how = text(j, .Null, "type")
+            if !to.is_empty() && position_of(names, to) is .None { out.push(Issue { path: "$path.to", message: "there is no object called ${quote(to)}", suggestion: suggest(to, names) }) }
+            if to == names[i] && o.get_view("repeat") is .None { out.push(Issue { path: "$path.to", message: "is the object itself, which only works with `repeat`: every copy is joined to the one before it" }) }
+            for f in [("axis", "hinge"), ("opens", "hinge"), ("speed", "spring"), ("damping", "spring")] { if j.get_view(f.0) is .Some(_) && how != f.1 { out.push(Issue { path: "$path.${f.0}", message: "is for a joint of type ${quote(f.1)}" }) } }
+            if j.get_view("length") is .Some(_) && how != "rope" && how != "spring" { out.push(Issue { path: "$path.length", message: "is for a rope or a spring" }) }
+            let turn = child(j, "opens")
+            if turn.len() == 2 && (item(turn, 0) > 0.0 || item(turn, 1) < 0.0) { out.push(Issue { path: "$path.opens", message: "has to have 0 in it, which is how it stands at the start: [0, 90], [-30, 30]" }) }
+        }
+    }
+    if many > MOST_FREE { out.push(Issue { path: "objects", message: "$many things with `physics` are more than Kiln can move, which is $MOST_FREE" }) }
+}
+
+/// Whether anything may fall. It can be asked of a scene that isn't whole yet, and takes no time.
+pub fn mentions_physics(doc: std.json.Value) -> bool {
+    let list = child(doc, "objects")
+    for i in 0..list.len() { if list.at_view(i) is .Some(o) && o.get_view("physics") is .Some(_) { return true } }
+    false
+}
+
+pub fn Scene.falls(s: Scene) -> bool {
+    for o in s.objects { if o.body is .Some(b) && b.kind is .Free { return true } }
+    false
+}
+
+/// Where one copy of an object was, step by step, from when it was let go. It stays at the last place.
+pub struct Strewn { object: u64, copy: u64, first: u64, way: Vec<Stand> }
+
+/// Something that happened: what hit what, by their names.
+pub struct Bump { time: f64, a: u64, b: u64, speed: f32, at: math.Vec3 }
+
+pub struct Fall {
+    /// What it came out of.
+    key: str
+    /// How far it was worked out, in seconds, and how long there is something to see.
+    until: f64
+    lasts: f64
+    all: Vec<Strewn>
+    bumps: Vec<Bump> = []
+    notes: Vec<str> = []
+    /// For each object that is free, when its last copy came to rest, or nothing if it still moves at the end.
+    rests: Vec<Rest> = []
+    /// Whether that is all there will be of it.
+    done: bool = true
+}
+
+/// How one that is free ends up: when the last of its copies lay still, unless one doesn't, and how many fell out of the scene.
+@derive(Copy)
+pub struct Rest { object: u64, time: Option<f64>, lost: u64 }
+
+/// Puts everything that is free by then in its place.
+pub fn Fall.strew(f: Fall, mut s: Scene) {
+    let t = std.f64.max(s.time, 0.0) * BEATS.to_f64()
+    for w in f.all {
+        if t <= w.first.to_f64() || w.way.len() == 0 || w.object >= s.objects.len() { continue }
+        let x = t - w.first.to_f64()
+        let i = x.to_u64()
+        let last = w.way.len() - 1
+        let a = w.way[std.num.min(i, last)]
+        let b = w.way[std.num.min(i + 1, last)]
+        let k = (x - i.to_f64()).to_f32()
+        let at = if i >= last { b } else { Stand { turn: a.turn.nlerp(b.turn, k), at: a.at.lerp(b.at, k) } }
+        while s.objects[w.object].strewn.len() < w.copy { s.objects[w.object].strewn.push(at) }
+        s.objects[w.object].strewn.push(at)
+    }
+}
+
+/// All in the text that makes a difference to physics.
+pub fn Script.falls_as(s: Script) -> str { fall_key(s, s.given) }
+
+priv fn fall_key(s: Script, given: Option<f64>) -> str {
+    let out: Vec<str> = ["${number(given ?? -1.0)} ${number(s.duration)}", child(s.doc, "meshes").encode(), child(s.doc, "physics").encode()]
+    let list = child(s.doc, "objects")
+    for i in 0..list.len() { if list.at_view(i) is .Some(o) { for k in keys_of(o) { if position_of(["material", "shading", "lines"], k) is .None { out.push("$k ${child(o, k).encode()}") } } } }
+    let keys = child(s.doc, "animate")
+    for k in keys_of(keys) { if k.starts_with("objects.") || k.starts_with("meshes.") || k.starts_with("physics.") { out.push("$k ${child(keys, k).encode()}") } }
+    digest_of(std.bytes.of_str(std.text.join(out, "\n")), 16)
+}
+
+/// The longest it goes on by itself, if nobody says how long the film is.
+const PATIENCE: f64 = 10.0
+
+/// What physics does to a scene, worked out now or known from before.
+pub fn Library.fall_of(mut l: Library, s: Script, first: Scene) -> Fall needs { std.sys.Fs, std.tasks.Tasks } {
+    let key = fall_key(s, s.given)
+    if l.known_fall(key) is .Some(f) { return move f }
+    // Whoever is in a hurry does it bit by bit.
+    if l.in_haste { return Fall { key, until: 0.0, lasts: 0.0, all: [], done: false } }
+    // What is in the files that it uses isn't in the key.
+    let recipe = if l.shelf.is_empty() { "" } else {
+        let files: Vec<str> = []
+        states_in(child(s.doc, "meshes"), s.dir, mut files)
+        "$key\n${std.text.join(files, "\n")}"
+    }
+    if fall_kept_in(l.taken_down("physics", recipe), key) is .Some(f) {
+        l.keep_fall(f)
+        return move f
+    }
+    let (w, out) = l.begin_fall(s, first)
+    let w = move w
+    let out = move out
+    w.go_on(mut out, mut l, w.steps)
+    l.keep_fall(out)
+    if out.done && !l.shelf.is_empty() { l.put_up("physics", recipe, out.whole()) }
+    move out
+}
+
+pub fn Library.known_fall(l: Library, key: str) -> Option<Fall> {
+    for f in l.falls { if f.key == key || f.key == l.lending { return .Some(f.twin()) } }
+    .None
+}
+
+/// Remembers one, for a scene that comes back as it was: after undoing something, or with another colour.
+pub fn Library.keep_fall(mut l: Library, f: Fall) {
+    l.falls = [x.twin() for x in l.falls if x.key != f.key]
+    if l.falls.len() > 15 { l.falls = [x.twin() for x in l.falls[1..]] }
+    l.falls.push(f.twin())
+}
+
+// ---- For other computers.
+
+/// What a recording is called among the files that go with a job. Computers don't all count alike to the last digit, and
+/// a small difference in how a brick falls is soon a large one. So those that make one film together all go by one recording.
+pub const RECORDING: str = "kiln.physics"
+/// Its key, as the scene reads a little differently wherever it goes. In a film that is cut from scenes the name of the shot
+/// follows, both here and in what the recording is called.
+pub const LENT: str = "lent"
+pub fn lent_for(shot: str) -> str { if shot.is_empty() { LENT.clone() } else { "$LENT $shot" } }
+
+pub fn Fall.packed(f: Fall) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in [f.until, f.lasts] { out.push_u64_le(x.to_bits()) }
+    out.push_u64_le(f.all.len())
+    for w in f.all {
+        for x in [w.object, w.copy, w.first, w.way.len()] { out.push_u64_le(x) }
+        for s in w.way { for x in [s.turn.x, s.turn.y, s.turn.z, s.turn.w, s.at.x, s.at.y, s.at.z] { out.push_u32_le(x.to_bits()) } }
+    }
+    move out
+}
+
+/// Reads such a recording, or gives nothing if it is cut short.
+pub fn unpacked(d: [u8], shot: str) -> Option<Fall> {
+    let r = std.bytes.Reader.new(d)
+    let until = std.f64.from_bits(r.u64_le()?)
+    let out = Fall { key: lent_for(shot), until, lasts: std.f64.from_bits(r.u64_le()?), all: [] }
+    for _ in 0..r.u64_le()? {
+        let w = Strewn { object: r.u64_le()?, copy: r.u64_le()?, first: r.u64_le()?, way: [] }
+        for _ in 0..r.u64_le()? {
+            let n: [f32; 7] = [0.0; 7]
+            for i in 0u64..7 { n[i] = std.f32.from_bits(r.u32_le()?) }
+            w.way.push(Stand { turn: math.Quat.from_xyzw(n[0], n[1], n[2], n[3]), at: v3(n[4], n[5], n[6]) })
+        }
+        out.all.push(move w)
+    }
+    .Some(move out)
+}
+
+/// A job as it goes to a computer that helps with it: with a recording, if anything falls. That is kept in the job's own `folder`.
+priv fn recorded(recipe: std.json.Value, memory: str, folder: str) -> std.json.Value needs { std.sys.Fs, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, std.sys.IoError } {
+    let files = child(recipe, "files")
+    let names: Vec<(str, str)> = [(k.clone(), std.path.join(memory, "Files/${words_in(child(files, k))}")) for k in keys_of(files)]
+    let words: Vec<str> = ["render", "-"]
+    let options = child(recipe, "options")
+    for i in 0..options.len() { if options.at_view(i) is .Some(o) { words.push(o.as_str() ?? "") } }
+    let doc = doc_of(renamed(child(recipe, "doc"), names), read_args(words)?)?
+    let list: Vec<str> = ["${quote(k)}: ${child(files, k).encode()}" for k in keys_of(files)]
+    let falls: Vec<(str, Fall)> = []
+    let st = Stage {}
+    if is_montage(doc) { for c in st.reel(doc, "/", [], read_args(["render", "-"])?, 1)?.cuts { if c.job.script.fall is .Some(f) { falls.push((" ${c.name}", f.twin())) } } } else if mentions_physics(doc) {
+        if open_script(doc, "/", mut st.library)?.fall is .Some(f) { falls.push(("", f.twin())) }
+    }
+    if falls.is_empty() { return recipe.clone() }
+    for f in falls {
+        let d = f.1.packed()
+        let name = stored_name(RECORDING, d)
+        std.sys.Fs.write_atomic("$folder/$name", d)?
+        list.push("${quote("$RECORDING${f.0}")}: ${quote(name)}")
+    }
+    let all: Vec<str> = ["${quote(k)}: ${child(recipe, k).encode()}" for k in keys_of(recipe) if k != "files"]
+    parse("{${std.text.join(all, ", ")}, \"files\": {${std.text.join(list, ", ")}}}")?
+}
+
+pub fn Fall.twin(f: Fall) -> Fall {
+    Fall { key: f.key.clone(), until: f.until, lasts: f.lasts, all: [Strewn { object: w.object, copy: w.copy, first: w.first, way: w.way.clone() } for w in f.all], bumps: [Bump { time: b.time, a: b.a, b: b.b, speed: b.speed, at: b.at } for b in f.bumps], notes: f.notes.clone(), rests: f.rests.clone(), done: f.done }
+}
+
+// ---- What things are for others to hit.
+
+/// A mesh in the directions of its object, before that is sized.
+priv struct Bare { verts: Vec<math.Vec3> = [], tris: Vec<Corners> = [] }
+
+priv fn Bare.take(mut b: Bare, verts: [math.Vec3], tris: [Corners]) {
+    let first = b.verts.len().to_u32()
+    for v in verts { b.verts.push(v) }
+    for t in tris { b.tris.push(Corners { a: t.a + first, b: t.b + first, c: t.c + first }) }
+}
+
+priv fn mark_of(b: Bare) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for v in b.verts { for x in [v.x, v.y, v.z] { h = (h ^ x.to_bits().to_u64()).wrapping_mul(0x100_0000_01b3) } }
+    h ^ b.tris.len()
+}
+
+/// What an object is made of now, bone by bone if `apart`, or as a whole.
+priv fn Stage.bare(mut st: Stage, s: Scene, i: u64, model: u64, apart: bool) -> Vec<(u64, Bare)> needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let o = s.objects[i]
+    let q = st.strike_pose(s, s.past.len(), i, model)?
+    let pose = st.struck[q].pose.clone()
+    let m = st.library.models[model]
+    let gone = m.left_out(o)
+    let slots = m.slots(m.face(o, s.time))
+    let out: Vec<(u64, Bare)> = []
+    let shape: Vec<math.Vec3> = []
+    let none: Vec<math.Vec3> = []
+    let bent: Vec<math.Vec3> = []
+    let packed: Vec<u32> = []
+    for k in 0..m.parts.len() {
+        if gone.len() > k && gone[k] { continue }
+        let part = m.parts[k]
+        let piece = m.pieces[part.piece]
+        piece.morphed(slots, part.face, [], mut shape, mut none)
+        if part.skin is .Some(x) {
+            piece.bent(shape, m.pull(x, pose), [], mut bent, mut packed)
+            if !apart {
+                let at = bare_at(mut out, 0)
+                out[at].1.take(bent, piece.mesh.tris)
+                continue
+            }
+            // Every point goes to the bone that holds it most.
+            for v in 0..bent.len() {
+                let (js, ws) = (piece.joints[v], piece.weights[v])
+                let best: u64 = 0
+                for w in 1u64..4 { if ws[w] > ws[best] { best = w } }
+                let bone = m.skins[x].joints[js[best].to_u64()].to_u64()
+                let .Some(back) = pose[bone].try_inverse() else { continue }
+                let at = bare_at(mut out, bone)
+                out[at].1.verts.push(back.transform_point3(bent[v]))
+            }
+        } else if apart {
+            let at = bare_at(mut out, part.bone)
+            out[at].1.take(shape, piece.mesh.tris)
+        } else {
+            let there: Vec<math.Vec3> = [pose[part.bone].transform_point3(v) for v in shape]
+            let at = bare_at(mut out, 0)
+            out[at].1.take(there, piece.mesh.tris)
+        }
+    }
+    move out
+}
+
+/// The one for this bone, made if there is none yet.
+priv fn bare_at(mut all: Vec<(u64, Bare)>, bone: u64) -> u64 {
+    let at = all.len()
+    for i in 0..all.len() { if all[i].0 == bone { at = i } }
+    if at == all.len() { all.push((bone, Bare {})) }
+    at
+}
+
+priv fn all_sized(points: [math.Vec3], k: math.Vec3) -> Vec<math.Vec3> { [p.mul(k) for p in points] }
+
+/// Solids for one of the shapes that are always there, sized.
+priv fn plain_solids(shape: Shape, scale: math.Vec3, free: bool) -> Vec<Hull> {
+    let k = v3(scale.x.abs(), scale.y.abs(), scale.z.abs())
+    let even = (k.x - k.y).abs() < k.x * 1.0e-4
+    let some: Option<Hull> = match shape {
+        .Plane => {
+            // Free ones are sheets. Others are the top of something thick, so that nothing gets through.
+            let small = std.f32.min(k.x, k.y)
+            let thick = if free { small * 0.005 } else { std.f32.clamp(small * 0.1, 0.02, 0.5) }
+            .Some(cuboid(v3(k.x * 0.5, k.y * 0.5, thick * 0.5)).moved(v3(0.0, 0.0, if free { 0.0 } else { -thick * 0.5 })))
+        }
+        .Box => .Some(cuboid(k.scale(0.5)))
+        .Sphere | .Bulb => if even && (k.x - k.z).abs() < k.x * 1.0e-4 { .Some(ball(math.Vec3.ZERO, k.x * 0.5)) } else { hull_of(all_sized(sphere(2).verts, k), 60) }
+        .Cylinder | .Cone => {
+            let top: f32 = if shape is .Cone { 0.0 } else { 0.5 }
+            if even { spindle(k.x * 0.5, k.x * top, k.z * 0.5) } else if spindle(0.5, top, 0.5) is .Some(h) { hull_of(all_sized(h.points, k), 64) } else { .None }
+        }
+        .Torus => {
+            // Sixteen sausages.
+            let ring = torus().verts
+            let out: Vec<Hull> = []
+            for a in 0u64..16 {
+                let points: Vec<math.Vec3> = []
+                for r in 0u64..8 { for q in [a * 8, (a + 1) % 16 * 8] { points.push(ring[r * 6 * 128 + q].mul(k)) } }
+                if hull_of(points, 32) is .Some(h) { out.push(move h) }
+            }
+            return move out
+        }
+        .File(_) => .None
+    }
+    if move some is .Some(h) { [h] } else { [] }
+}
+
+/// Solids for a mesh.
+priv fn Stage.solids(mut st: Stage, b: Bare, scale: math.Vec3, fit: Fit) -> Vec<Hull> needs { std.tasks.Tasks } {
+    if fit is .Box || fit is .Ball {
+        let r = Box3 {}
+        for v in b.verts { r = r.add(v.mul(scale)) }
+        let half = r.size().scale(0.5)
+        return [if fit is .Box { cuboid(half).moved(r.center()) } else { ball(r.center(), std.f32.max(half.x, std.f32.max(half.y, half.z))) }]
+    }
+    if fit is .Hull { return if hull_of(all_sized(b.verts, scale), 60) is .Some(h) { [h] } else { [] } }
+    let mark = mark_of(b)
+    let at = st.library.carved.len()
+    for i in 0..st.library.carved.len() { if st.library.carved[i].0 == mark { at = i } }
+    if at == st.library.carved.len() { st.library.carved.push((mark, carve(b.verts, b.tris, 32))) }
+    let parts = st.library.carved[at].1
+    let out: Vec<Hull> = []
+    for p in parts { if hull_of(all_sized(p, scale), if parts.len() == 1 { 60 } else { 32 }) is .Some(h) { out.push(move h) } }
+    move out
+}
+
+/// The surface of something that stays where it is, or none if it has no hollows and may as well be a solid.
+priv fn surface_of(b: Bare, scale: math.Vec3) -> Option<Ground> {
+    if b.tris.len() == 0 { return .None }
+    let verts: Vec<math.Vec3> = [v.mul(scale) for v in b.verts]
+    let around = Box3 {}
+    let known: Map<u64, u32> = Map.new()
+    let same: Vec<u32> = []
+    for v in verts { around = around.add(v) }
+    // Points in the same place are one, even if the file has them more than once for the sake of their colours.
+    let size = around.size()
+    let k = 1.0e6 / std.f32.max(std.f32.max(size.x, std.f32.max(size.y, size.z)), 1.0e-9)
+    for i in 0..verts.len() {
+        let p = verts[i].sub(around.min).scale(k)
+        let key = (p.x.to_u64() << 42) ^ (p.y.to_u64() << 21) ^ p.z.to_u64()
+        if known.lookup(key) is .Some(j) { same.push(j) } else {
+            known.insert(key, i.to_u32())
+            same.push(i.to_u32())
+        }
+    }
+    let flip = scale.x * scale.y * scale.z < 0.0
+    let tiles: Vec<Tile> = []
+    let ids: Vec<[u32; 3]> = []
+    let over: Map<u64, u32> = Map.new()
+    let volume: f64 = 0.0
+    let o = around.center()
+    for t in b.tris {
+        let q: [u32; 3] = [same[t.a.to_u64()], same[(if flip { t.c } else { t.b }).to_u64()], same[(if flip { t.b } else { t.c }).to_u64()]]
+        let p: [math.Vec3; 3] = [verts[q[0].to_u64()], verts[q[1].to_u64()], verts[q[2].to_u64()]]
+        let n = p[1].sub(p[0]).cross(p[2].sub(p[0])).normalize_or_zero()
+        if n == math.Vec3.ZERO { continue }
+        volume += (p[0].sub(o).dot(p[1].sub(o).cross(p[2].sub(o))) / 6.0).to_f64()
+        for e in 0u64..3 { over.insert((q[e].to_u64() << 32) | q[(e + 1) % 3].to_u64(), tiles.len().to_u32()) }
+        tiles.push(Tile { points: p, n, beside: [math.Vec3.ZERO; 3] })
+        ids.push(q)
+    }
+    if tiles.len() == 0 { return .None }
+    if hull_of(verts, 60) is .Some(h) && volume.to_f32() > h.heft().volume * 0.97 { return .None }
+    for i in 0..tiles.len() { for e in 0u64..3 {
+        let next = over.lookup((ids[i][(e + 1) % 3].to_u64() << 32) | ids[i][e].to_u64())
+        tiles[i].beside[e] = if next is .Some(j) { tiles[j.to_u64()].n } else { tiles[i].points[(e + 1) % 3].sub(tiles[i].points[e]).cross(tiles[i].n).normalize_or_zero() }
+    } }
+    .Some(ground_of(tiles))
+}
+
+// ---- Working it out.
+
+/// A copy of an object that is free, or will be.
+priv struct Loose { object: u64, copy: u64, body: u32, from_: u64, middle: math.Vec3, heft: Heft, mass: f32, gone: bool = false }
+
+/// Something that goes where its keys say: an object, or one of its bones.
+@derive(Copy)
+priv struct Led { object: u64, bone: Option<u64>, body: u32, step: math.Vec3 }
+
+/// Something that is being worked out, and can go on where it is.
+pub struct Falling {
+    s: Script
+    first: Scene
+    st: Stage = Stage {}
+    w: Pile
+    /// In the same order as `Fall.all`.
+    loose: Vec<Loose> = []
+    led: Vec<Led> = []
+    /// Which object a body is of, and which copy.
+    whose: Vec<(u64, u64)> = []
+    /// Keys, clips or others move something, so that it is never over before the end.
+    busy: bool = false
+    step: u64 = 0
+    steps: u64 = 0
+    /// For how many steps nothing has moved.
+    still: u64 = 0
+    /// Scenes of the next moments, the last one first.
+    ahead: Vec<Scene> = []
+    /// How high the lowest thing is that others may land on.
+    low: f32 = std.f32.INFINITY
+}
+
+/// Which objects keys, clips or others may move.
+priv fn lively(s: Script, first: Scene) -> Vec<bool> {
+    let out: Vec<bool> = []
+    let list = child(s.doc, "objects")
+    for i in 0..first.objects.len() {
+        let o = first.objects[i]
+        let any = (!o.clip.is_empty() || o.blend.len() > 0) && o.clip_speed > 0.0
+        for t in s.tracks { if t.path.len() > 2 && t.path[0] == "objects" && (item_index(list, t.path[1]) ?? 0) == i { any = true } }
+        out.push(any)
+    }
+    // And whatever goes along with those, however far down the line.
+    for _ in 0..first.objects.len() {
+        let more = false
+        for i in 0..first.objects.len() {
+            if out[i] { continue }
+            if first.objects[i].on is .Some(h) && (out[h.object] || h.from_ is .Some(_) || h.until is .Some(_) || first.objects[h.object].is_free()) { out[i] = true }
+            for b in first.objects[i].bones { if b.reach is .Some(r) && r is .Thing { object, .. } && (out[object] || first.objects[object].is_free()) { out[i] = true } }
+            if out[i] { more = true }
+        }
+        if !more { break }
+    }
+    move out
+}
+
+pub fn Object.repeats(o: Object) -> bool { o.count[0] * o.count[1] * o.count[2] > 1 }
+pub fn Object.is_free(o: Object) -> bool { if o.body is .Some(b) { b.kind is .Free } else { false } }
+
+/// Whether an object lets everything through: it says so, or it goes along with something that falls.
+priv fn is_air(s: Scene, i: u64) -> bool {
+    let k = i
+    for _ in 0..s.objects.len() {
+        if s.objects[k].body is .Some(b) && b.kind is .None { return true }
+        let .Some(h) = s.objects[k].on else { return false }
+        if s.objects[h.object].is_free() && !s.objects[i].is_free() { return true }
+        k = h.object
+    }
+    false
+}
+
+priv fn Stand.of(t: math.Transform) -> Stand { Stand { turn: quat_of(math.Mat3.from_cols(t.x_axis.normalize_or_zero(), t.y_axis.normalize_or_zero(), t.z_axis.normalize_or_zero())), at: t.translation } }
+
+/// Where one that is led goes now.
+priv fn Stage.lead(mut st: Stage, s: Scene, l: Led) -> Stand needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let spot = st.spot(s, s.past.len(), l.object)?
+    let o = s.objects[l.object]
+    if l.bone is .Some(b) && o.shape is .File(f) && s.files[f].model is .Some(m) {
+        let q = st.strike_pose(s, s.past.len(), l.object, m)?
+        return Stand.of(spot.sized(o.scale).mul(st.struck[q].pose[b]))
+    }
+    Stand { turn: spot.turn, at: spot.at.add(l.step) }
+}
+
+/// Has everything in place, ready to be let go.
+pub fn Library.begin_fall(mut l: Library, s: Script, first: Scene) -> (Falling, Fall) needs { std.sys.Fs, std.tasks.Tasks } {
+    let until = s.given ?? std.f64.max(PATIENCE, s.length)
+    let own = s.twin()
+    let f = Falling { first: own.at(0.0), s: move own, w: Pile { gravity: first.gravity }, steps: std.f64.ceil(until * BEATS.to_f64() - 1.0e-6).to_u64() }
+    let out = Fall { key: fall_key(s, s.given), until: 0.0, lasts: 0.0, all: [], done: false }
+    std.mem.swap(mut f.st.library, mut l)
+    f.put_in(mut out) catch { _ => {
+        out = Fall { key: out.key.clone(), until, lasts: 0.0, all: [], notes: ["physics is left out, as a mesh can't be read"] }
+        f.steps = 0
+    } }
+    std.mem.swap(mut f.st.library, mut l)
+    (move f, move out)
+}
+
+priv fn Falling.put_in(mut f: Falling, mut out: Fall) needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let moving = lively(f.s, f.first)
+    let up = f.first.gravity.normalize_or_zero().neg()
+    f.st.struck.clear()
+    for i in 0..f.first.objects.len() {
+        let o = f.first.objects[i]
+        if is_air(f.first, i) { continue }
+        let free = o.is_free()
+        let body = if o.body is .Some(b) { b } else { Weight { kind: .Fixed, mass: .None, bounce: 0.0, friction: 0.6, velocity: math.Vec3.ZERO, spin: math.Vec3.ZERO, from_: .None, fit: .Auto } }
+        let model: Option<u64> = if o.shape is .File(x) { f.first.files[x].model } else { .None }
+        let apart = !free && moving[i] && model is .Some(_)
+        let groups: Vec<(u64, Bare)> = []
+        if model is .Some(m) { groups = f.st.bare(f.first, i, m, apart)? } else if o.shape is .File(_) {
+            let mesh = mesh_of(f.first, o.shape)?
+            groups.push((0, Bare { verts: mesh.verts.clone(), tris: mesh.tris.clone() }))
+        } else { groups.push((0, Bare {})) }
+        let steps = copies(o)
+        for g in groups {
+            // A bone has a size of its own.
+            let scale = o.scale
+            let bone: Option<u64> = if apart { .Some(g.0) } else { .None }
+            if apart && model is .Some(m) {
+                let q = f.st.strike_pose(f.first, f.first.past.len(), i, m)?
+                let p = f.st.struck[q].pose[g.0]
+                scale = scale.scale(p.x_axis.length())
+            }
+            let forms: Vec<Form> = []
+            let solids: Vec<Hull> = if !(o.shape is .File(_)) && body.fit is .Auto { plain_solids(o.shape, scale, free) } else if !(o.shape is .File(_)) {
+                let mesh = mesh_of(f.first, o.shape)?
+                f.st.solids(Bare { verts: mesh.verts.clone(), tris: mesh.tris.clone() }, scale, body.fit)
+            } else if !free && body.fit is .Auto && surface_of(g.1, scale) is .Some(ground) {
+                forms.push(.Surface { ground: f.w.grounds.len().to_u32() })
+                f.w.grounds.push(move ground)
+                []
+            } else { f.st.solids(g.1, scale, if free || !(body.fit is .Auto) { body.fit } else { .Hull }) }
+            let hefty: Vec<Heft> = [h.heft() for h in solids]
+            let heft = hefts(hefty)
+            if free && heft.volume <= 0.0 { continue }
+            let middle = if free { heft.middle } else { math.Vec3.ZERO }
+            for h in move solids {
+                forms.push(.Solid { hull: f.w.hulls.len().to_u32() })
+                f.w.hulls.push(h.moved(middle.neg()))
+            }
+            for c in 0..steps.len() {
+                let l = Led { object: i, bone, body: f.w.rigids.len().to_u32(), step: steps[c] }
+                let at = f.st.lead(f.first, l)?
+                // Copies hit each other, but the bones of a character don't.
+                let family = if free { (f.first.objects.len() + f.w.rigids.len()).to_u32() } else { i.to_u32() }
+                let b = f.w.add_still(family, Stand { turn: at.turn, at: at.at.add(at.turn.mul_vec3(middle)) }, body.friction, if free || o.body is .Some(_) { body.bounce } else { 0.0 })
+                for x in forms { f.w.add_shell(b, x) }
+                f.whose.push((i, c))
+                if !free { for x in f.w.shells[f.w.shells.len() - forms.len()..] { for k in 0u64..8 { f.low = std.f32.min(f.low, carried(x.bounds, f.w.moves[b.to_u64()], f.w.moves[b.to_u64()].turn.to_mat3()).corner(k).dot(up)) } } } else { f.low = std.f32.min(f.low, f.w.moves[b.to_u64()].at.dot(up)) }
+                if free {
+                    let from_ = body.from_ ?? (if o.on is .Some(h) { h.until ?? 0.0 } else { 0.0 })
+                    let start = std.f64.round(from_ * BEATS.to_f64()).to_u64()
+                    f.loose.push(Loose { object: i, copy: c, body: b, from_: start, middle, heft, mass: body.mass ?? std.f32.max(heft.volume * 600.0, 1.0e-6) })
+                    out.all.push(Strewn { object: i, copy: c, first: start, way: [] })
+                    if start > 0 && moving[i] { f.led.push(l) }
+                } else if moving[i] { f.led.push(l) }
+            }
+        }
+    }
+    for i in 0..f.loose.len() { tie_up(mut f.w, f.loose, f.loose[i], f.first, f.whose, mut out.notes) }
+    f.busy = f.led.len() > 0 || has_track(f.s, "physics")
+}
+
+/// Goes on until `upto` steps are done, or all lies still if nobody has said how long.
+pub fn Falling.go_on(mut f: Falling, mut out: Fall, mut l: Library, upto: u64) needs { std.sys.Fs, std.tasks.Tasks } {
+    std.mem.swap(mut f.st.library, mut l)
+    f.steps_on(mut out, upto) catch { _ => {
+        out.notes.push("physics stops at ${number(short((f.step.to_f64() / BEATS.to_f64()).to_f32()))}s, as a mesh can't be read")
+        f.steps = f.step
+    } }
+    std.mem.swap(mut f.st.library, mut l)
+    out.until = f.step.to_f64() / BEATS.to_f64()
+    let end: u64 = 0
+    for w in out.all { end = std.num.max(end, w.first + w.way.len()) }
+    out.lasts = std.f64.max(end.to_f64() / BEATS.to_f64() + 0.5, 0.5)
+    if f.step < f.steps && f.still == 0 || out.done { return }
+    out.done = true
+    f.sum_up(mut out)
+    // It has nothing more to say from there on.
+    if f.step < f.steps { out.until = std.f64.max(out.until, f.steps.to_f64() / BEATS.to_f64()) }
+}
+
+priv fn Falling.steps_on(mut f: Falling, mut out: Fall, upto: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let h = 1.0 / BEATS.to_f32()
+    let up = f.first.gravity.normalize_or_zero().neg()
+    while f.step < std.num.min(upto, f.steps) {
+        let k = f.step
+        for i in 0..f.loose.len() { if f.loose[i].from_ == k {
+            let l = f.loose[i]
+            let b = l.body.to_u64()
+            f.w.rigids[b].weigh(l.heft, l.mass)
+            if f.first.objects[l.object].body is .Some(x) {
+                f.w.moves[b].vel = f.w.moves[b].vel.add(x.velocity)
+                f.w.moves[b].spin = f.w.moves[b].spin.add(x.spin)
+            }
+            out.all[i].way.push(l.stand(f.w.moves[b]))
+        } }
+        for i in 0..f.loose.len() { if f.loose[i].from_ == k {
+            // Whoever held it doesn't get in its way.
+            if f.first.objects[f.loose[i].object].on is .Some(x) { f.w.passes.push((f.loose[i].body, x.object.to_u32())) }
+            f.w.let_go(f.loose[i].body)
+        } }
+        if f.busy {
+            if f.ahead.len() == 0 {
+                // Reading the scene at a moment takes far longer than moving things, so many moments are read at once.
+                let many = std.num.min(f.steps - k, 64)
+                let ks: Vec<u64> = [k + many - x for x in 0..many]
+                let s = f.s
+                f.ahead = std.tasks.par_map_dynamic(ks, 2) { x => s.at(x.to_f64() / BEATS.to_f64()) }
+            }
+            let now = f.ahead.pop() catch { std.NotFound => break }
+            now.put_there(out)
+            f.w.gravity = now.gravity
+            f.st.struck.clear()
+            for l in f.led {
+                let b = l.body.to_u64()
+                if f.w.rigids[b].free() { continue }
+                let to = f.st.lead(now, l)?
+                let m = f.w.moves[b]
+                for x in f.loose { if x.body == l.body { to = Stand { turn: to.turn, at: to.at.add(to.turn.mul_vec3(x.middle)) } } }
+                m.vel = to.at.sub(m.at).scale(1.0 / h)
+                m.spin = spin_between(m.turn, to.turn, h)
+                if m.vel.length() < 1.0e-5 { m.vel = math.Vec3.ZERO }
+                if m.spin.length() < 1.0e-4 { m.spin = math.Vec3.ZERO }
+                f.w.moves[b] = m
+            }
+        }
+        f.w.go()
+        f.step += 1
+        let waiting = false
+        for i in 0..f.loose.len() {
+            let l = f.loose[i]
+            if l.from_ > k {
+                waiting = true
+                continue
+            }
+            if l.gone { continue }
+            let b = l.body.to_u64()
+            if up != math.Vec3.ZERO && f.w.moves[b].at.dot(up) < f.low - 40.0 {
+                f.loose[i].gone = true
+                f.w.rigids[b].asleep = true
+                f.w.moves[b].vel = math.Vec3.ZERO
+                f.w.moves[b].spin = math.Vec3.ZERO
+            }
+            // One that lies still says so by having no more places.
+            if f.w.rigids[b].asleep { continue }
+            while out.all[i].way.len() < f.step - l.from_ {
+                let last = out.all[i].way[out.all[i].way.len() - 1]
+                out.all[i].way.push(last)
+            }
+            out.all[i].way.push(l.stand(f.w.moves[b]))
+        }
+        f.still = if !waiting && f.w.rests() && !f.busy { f.still + 1 } else { 0 }
+        if f.still > 0 { break }
+    }
+}
+
+/// What there is to tell once it is over.
+priv fn Falling.sum_up(f: Falling, mut out: Fall) {
+    let w = f.w
+    out.bumps = [Bump { time: (h.step + 1).to_f64() / BEATS.to_f64(), a: f.whose[h.a.to_u64()].0, b: f.whose[h.b.to_u64()].0, speed: h.speed, at: h.at } for h in w.hits]
+    for i in 0..f.first.objects.len() {
+        if !f.first.objects[i].is_free() { continue }
+        let last: Option<f64> = .Some(0.0)
+        let lost: u64 = 0
+        let when: f64 = 1.0e9
+        for k in 0..f.loose.len() {
+            let l = f.loose[k]
+            if l.object != i { continue }
+            let done = (l.from_ + out.all[k].way.len()).to_f64() / BEATS.to_f64()
+            if !w.rigids[l.body.to_u64()].asleep || l.gone { last = .None } else if last is .Some(x) { last = .Some(std.f64.max(x, done)) }
+            if l.gone {
+                lost += 1
+                when = std.f64.min(when, done)
+            }
+        }
+        out.rests.push(Rest { object: i, time: last, lost })
+        if lost > 0 { out.notes.push("${quote(f.first.objects[i].name)} ${if lost > 1 { "and $lost of its copies fall" } else { "falls" }} out of the scene, for good by ${number(short(when.to_f32()))}s: there is nothing under it") }
+    }
+    let seen: Vec<(u64, u64)> = []
+    for x in w.stuck {
+        let (a, b) = (f.whose[x.0.to_u64()].0, f.whose[x.1.to_u64()].0)
+        let known = false
+        for q in seen { if q == (a, b) || q == (b, a) { known = true } }
+        if f.first.objects[a].on is .Some(o) && o.object == b { known = true }
+        if known || seen.len() >= 8 { continue }
+        seen.push((a, b))
+        let through = x.2 > w.rigids[x.0.to_u64()].long * 0.35
+        out.notes.push("${quote(f.first.objects[a].name)} starts ${number(short(x.2))} m inside ${if a == b { "another of its copies" } else { quote(f.first.objects[b].name) }}, so ${if through { "they go through each other" } else { "they push apart" }}; leave some room between them")
+    }
+}
+
+priv fn Loose.stand(l: Loose, m: Motion) -> Stand { Stand { turn: m.turn, at: m.at.sub(m.turn.mul_vec3(l.middle)) } }
+
+priv fn has_track(s: Script, head: str) -> bool {
+    for t in s.tracks { if t.path[0] == head { return true } }
+    false
+}
+
+/// Puts what is free already where it was last.
+priv fn Scene.put_there(mut s: Scene, f: Fall) {
+    for w in f.all {
+        if w.way.len() == 0 { continue }
+        let at = w.way[w.way.len() - 1]
+        while s.objects[w.object].strewn.len() < w.copy { s.objects[w.object].strewn.push(at) }
+        s.objects[w.object].strewn.push(at)
+    }
+}
+
+/// Puts the joints of one that is free in the pile.
+priv fn tie_up(mut w: Pile, loose: [Loose], l: Loose, s: Scene, whose: [(u64, u64)], mut notes: Vec<str>) {
+    let o = s.objects[l.object]
+    let .Some(body) = o.body else { return }
+    let chain = false
+    for j in body.joints { if j.to == .Some(l.object) { chain = true } }
+    for j in body.joints {
+        let own = j.to == .Some(l.object)
+        if own && l.copy == 0 || !own && chain && l.copy > 0 { continue }
+        let m = w.moves[l.body.to_u64()]
+        let on_b = j.at.mul(o.scale).sub(l.middle)
+        let here = m.at.add(m.turn.mul_vec3(on_b))
+        let other: Option<u32> = .None
+        for b in 0..whose.len() { if own && whose[b] == (l.object, l.copy - 1) || !own && j.to == .Some(whose[b].0) { other = .Some(b.to_u32()) } }
+        let long = j.how is .Rope || j.how is .Spring
+        // A point in the scene holds on to a body that isn't there.
+        let a = other ?? w.add_still(0xffff_fffe, Stand { turn: math.Quat.IDENTITY, at: math.Vec3.ZERO }, 0.0, 0.0)
+        if other is .None && j.to is .Some(t) { notes.push("${quote(o.name)} is joined to ${quote(s.objects[t].name)}, which nothing can hold on to, so it hangs in the air") }
+        let ma = w.moves[a.to_u64()]
+        let middle = math.Vec3.ZERO
+        let scale = math.Vec3.ONE
+        if j.to is .Some(t) && other is .Some(_) {
+            scale = s.objects[t].scale
+            for x in loose { if x.body == a { middle = x.middle } }
+        }
+        let on_a = if j.to_at is .Some(p) { p.mul(scale).sub(middle) } else if long && j.to is .Some(_) { middle.neg() } else { ma.turn.conjugate().mul_vec3(here.sub(ma.at)) }
+        let t = Tie {
+            a, b: l.body, how: j.how, on_a, on_b, way_a: ma.turn.conjugate().mul_vec3(j.axis), way_b: m.turn.conjugate().mul_vec3(j.axis), first: ma.turn.conjugate().mul(m.turn)
+            hertz: j.speed, damping: j.damping, stiff: j.stiffness * w.rigids[l.body.to_u64()].long, long: j.length ?? here.distance(ma.at.add(ma.turn.mul_vec3(on_a)))
+        }
+        if j.opens is .Some(x) {
+            t.least = x.0
+            t.most = x.1
+        }
+        w.ties.push(t)
+        w.joined.insert(two_key(a, l.body), true)
+    }
+}

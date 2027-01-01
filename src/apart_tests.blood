@@ -1,0 +1,221 @@
+/// Models taken apart: their parts as text, over time and by hand, and the pieces of a .glb.
+namespace kiln
+
+const WORKSHOP: str = r##"{
+  "camera": {"position": [0, -6, 0.5], "look_at": [0, 0, 0.5], "fov": 30},
+  "materials": {"clay": {"color": "#c9a184"}, "blue": {"color": "#2f5d8c"}},
+  "meshes": {
+    "mug": {"parts": [
+      {"name": "body", "shape": "cylinder", "size": [0.8, 0.8, 1]},
+      {"name": "handle", "shape": "torus", "size": [0.6, 0.6, 0.12], "rotation": [90, 0, 0], "position": [0.45, 0, 0], "blend": 0.05},
+      {"name": "inside", "shape": "cylinder", "op": "cut", "size": [0.7, 0.7, 1], "position": [0, 0, 0.1]}
+    ]}
+  },
+  "objects": [
+    {"name": "mug", "shape": "mug", "material": "clay", "anchor": "bottom"},
+    {"name": "other", "shape": "mug", "material": "clay", "position": [2, 0, 0.5]},
+    {"name": "block", "shape": "box", "material": "blue", "position": [-1.5, 0, 0.5]}
+  ],
+  "lights": [{"type": "sun", "direction": [0.3, 0.6, -1], "power": 3}]
+}
+"##
+
+priv fn workshop(make: Vec<Change>) -> str fails { Issue } { edited(WORKSHOP, make)?.0 }
+
+/// Where everything is at a moment.
+priv fn boxes_of(scene: str, time: f64) -> Vec<Box3> needs { std.sys.Fs, std.tasks.Tasks } fails { Issue, Invalid, BadMesh, std.sys.IoError } {
+    let st = Stage {}
+    let script = open_script(parse(scene)?, ".", mut st.library)?
+    [t.bounds for t in st.pose(script.at(time))?.things]
+}
+priv fn box_within(a: Box3, b: Box3, room: f32) -> bool { a.min.sub(b.min).length() < room && a.max.sub(b.max).length() < room }
+
+/// An app that has this scene open.
+priv fn scene_app(folder: str, scene: str) -> (Home, Showing, Args) needs { Gpu, Window, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { GpuError, BadMesh, Usage, Issue, Invalid, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$folder/memory/Pictures")?
+    std.sys.Fs.write("$folder/It.json", std.bytes.of_str(scene))?
+    let d = Home { scenes: folder.clone(), memory: "$folder/memory", examples: "", path: "$folder/It.json" }
+    let (n, a) = d.load(d.path, "")?
+    let s = move n
+    open_gpu()?
+    s.act(Deed { kind: SIZE, x: 640.0, y: 360.0 }, 0)?
+    let _ = s.step(1)?
+    (move d, move s, move a)
+}
+priv fn part_field(s: Showing, mesh: str, part: str, field: str) -> std.json.Value { child(part_named(child(child(child(s.plain, "meshes"), mesh), "parts"), part) ?? std.json.Value.Null, field) }
+priv fn side_dot(s: Showing, k: u64, end: bool) -> (f32, f32) {
+    for d in s.dots { if d.means is .Side { axis, far } && axis == k && far == end { return (d.x, d.y) } }
+    (-1.0, -1.0)
+}
+
+test "parts: changed for one thing or for all, copied, taken away and added" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let doc = parse(WORKSHOP)?
+        let root = parse(SCHEMA)?
+        assert makeup(doc, "mug") == .Parts && makeup(doc, "block") == .Plain && sharers(doc, "mug") == 2
+        // Only this one: it gets a model of its own.
+        let mine = workshop(part_given(WORKSHOP, doc, root, "mug", "body", [("size", "[1, 1, 1]")], 0.0, false))?
+        assert complaints(mine) == "none"
+        let d = parse(mine)?
+        assert text(object_of(d, "mug"), .Null, "shape") != "mug" && text(object_of(d, "other"), .Null, "shape") == "mug"
+        // Or all of them.
+        let both = workshop(part_given(WORKSHOP, doc, root, "mug", "body", [("size", "[1, 1, 1]")], 0.0, true))?
+        assert both == WORKSHOP.replace("[0.8, 0.8, 1]", "[1, 1, 1]")
+        // A plain shape becomes a model that looks the same.
+        let block = workshop(part_given(WORKSHOP, doc, root, "block", "box", [("round", "0.1")], 0.0, false))?
+        assert complaints(block) == "none" && makeup(parse(block)?, "block") == .Parts
+        assert box_within(boxes_of(block, 0.0)?[2], boxes_of(WORKSHOP, 0.0)?[2], 0.01)
+        let (name, make) = part_copied(WORKSHOP, doc, "other", "handle", "[-0.45, 0, 0]", false)?
+        assert name == "handle 2" && complaints(workshop(make)?) == "none"
+        let .Some(gone) = part_removed(WORKSHOP, doc, "other", "handle", true) else { assert false }
+        assert complaints(workshop(gone)?) == "none" && boxes_of(workshop(gone)?, 0.0)?[1].max.x < 2.41
+        assert part_removed(WORKSHOP, doc, "block", "box", true) is .None
+    }
+}
+
+test "parts: a figure that is copied still walks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let scene = text_of("examples/Windmill.json")?
+        let doc = parse(scene)?
+        let root = parse(SCHEMA)?
+        // Its clip moves the model itself, by the name of that.
+        let made = edited(scene, part_given(scene, doc, root, "hero", "cone", [("round", "0.02")], 0.0, false))?.0
+        assert made != scene && complaints(made) == "none"
+        let a = boxes_of(scene, 0.3)?
+        let b = boxes_of(made, 0.3)?
+        for i in 0..a.len() { assert box_within(a[i], b[i], 0.03) }
+    }
+}
+
+test "parts: they change over time, also inside of other models" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let moving = WORKSHOP.replace("  \"lights\"", "  \"animate\": {\"meshes.mug.parts.handle.position\": {\"0s\": [0.45, 0, 0], \"2s\": {\"value\": [1.45, 0, 0], \"ease\": \"linear\"}}},\n  \"lights\"").replace("    ]}\n  },", "    ]},\n    \"tray\": {\"parts\": [{\"name\": \"board\", \"shape\": \"box\", \"size\": [3, 1, 0.1]}, {\"name\": \"cup\", \"shape\": \"mug\", \"position\": [1, 0, 0.5]}]}\n  },").replace("\"shape\": \"box\", \"material\": \"blue\", \"position\"", "\"shape\": \"tray\", \"material\": \"blue\", \"position\"")
+        assert complaints(moving) == "none"
+        let a = boxes_of(moving, 0.0)?
+        let b = boxes_of(moving, 1.0)?
+        let c = boxes_of(moving, 2.0)?
+        for i in [1u64, 2] { assert (b[i].max.x - a[i].max.x - 0.5).abs() < 0.03 && (c[i].max.x - a[i].max.x - 1.0).abs() < 0.03 }
+        // What can't be halfway is refused, and so is a key that makes no shape.
+        assert complaints(WORKSHOP.replace("  \"lights\"", "  \"animate\": {\"meshes.mug.parts.handle.op\": {\"0s\": \"add\", \"1s\": \"cut\"}},\n  \"lights\"")) != "none"
+    }
+}
+
+test "parts: a film of them has one exposure" {
+    provide { std.sys.Host, Gpu, std.tasks.PoolTasks } {
+        open_gpu()?
+        let moving = WORKSHOP.replace("\"mug\": {\"parts\"", "\"mug\": {\"detail\": 0.1, \"parts\"").replace("  \"lights\"", "  \"render\": {\"width\": 64, \"height\": 40, \"exposure\": \"auto\"},\n  \"animate\": {\"meshes.mug.parts.body.size\": {\"0s\": [0.8, 0.8, 1], \"1s\": [1.2, 1.2, 1]}},\n  \"lights\"")
+        let st = Stage {}
+        let r = parse(moving)?
+        let j = st.plan(r, ".", [], Args { quality: .Draft }, 1)?
+        st.settle_exposure(mut j, 0.0, j.script.duration)?
+        assert j.stops is .Some(_)
+    }
+}
+
+test "parts: taken out it stands where it was, and joined again as well" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-apart-${std.sys.Clock.now()}"
+        defer std.sys.Fs.remove_tree(folder)?
+        let (_, s0, a0) = scene_app(folder, WORKSHOP)?
+        let (s, a) = (move s0, move a0)
+        let was = s.world.things[0].bounds
+        s.take("mug")
+        s.step_inside(true, false)
+        s.pick_chunk("handle", 0)
+        s.disturb()
+        let _ = s.step(SECOND)?
+        s.set_chunk(Deed { kind: SET, held: ROW_TAKE_OUT }, a, SECOND)?
+        let _ = s.step(SECOND)?
+        assert complaints(s.written) == "none" && s.scene.objects.len() == 4
+        let .Some(k) = object_index(s.plain, "handle") else { assert false }
+        let i = object_index(s.plain, "mug") ?? 0
+        assert box_within(s.world.things[i].bounds.join(s.world.things[k].bounds), was, 0.02)
+        assert s.world.things[i].bounds.max.x < 0.42 && s.touched() == .Some(k)
+        s.join_to(k, "mug", a, 2 * SECOND)?
+        let _ = s.step(2 * SECOND)?
+        assert complaints(s.written) == "none" && s.scene.objects.len() == 3
+        assert box_within(s.world.things[object_index(s.plain, "mug") ?? 0].bounds, was, 0.02)
+        while s.steps.len() > 0 { s.handle(Deed { kind: UNDO }, a, 3 * SECOND)? }
+        assert s.written == WORKSHOP
+    }
+}
+
+test "parts: a pulled side leaves the other one, and pushed through it becomes a hole" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-sides-${std.sys.Clock.now()}"
+        defer std.sys.Fs.remove_tree(folder)?
+        let (_, s0, a0) = scene_app(folder, WORKSHOP)?
+        let (s, a) = (move s0, move a0)
+        s.take("mug")
+        s.step_inside(true, false)
+        s.pick_chunk("body", 0)
+        s.disturb()
+        let _ = s.step(SECOND)?
+        // The top of the mug goes up, its foot stays, and it stays open.
+        let top = side_dot(s, 2, true)
+        assert top.0 > 0.0
+        drag_from(mut s, a, top.0, top.1, top.0, top.1 - 0.1, 0, 2 * SECOND)?
+        let b = s.world.things[0].bounds
+        assert b.min.z.abs() < 0.02 && b.max.z > 1.2 && complaints(s.written) == "none"
+        let mesh = text(object_of(s.plain, "mug"), .Null, "shape")
+        assert item(part_field(s, mesh, "inside", "size"), 2) > 1.2
+        // A plain box, into a model, and a shape on its front that goes in.
+        s.take("block")
+        s.step_inside(true, false)
+        s.first_part()
+        s.disturb()
+        let _ = s.step(4 * SECOND)?
+        s.handle(Deed { kind: PENCIL }, a, 4 * SECOND)?
+        assert s.pencil.held
+        s.pencil.draws = 2
+        let at = spot_of(s, v3(-1.7, -0.5, 0.7))
+        let to = spot_of(s, v3(-1.3, -0.5, 0.3))
+        s.handle(Deed { kind: PRESS, x: at.0, y: at.1 }, a, 5 * SECOND)?
+        for k in 1u64..5 { s.handle(Deed { kind: DRAG, x: at.0 + (to.0 - at.0) * k.to_f32() / 4.0, y: at.1 + (to.1 - at.1) * k.to_f32() / 4.0 }, a, 5 * SECOND)? }
+        s.handle(Deed { kind: RELEASE, x: to.0, y: to.1 }, a, 5 * SECOND)?
+        let _ = s.step(5 * SECOND)?
+        assert !s.pencil.held && s.part() == "box 2" && complaints(s.written) == "none"
+        let .Some(c) = s.chunk()? else { assert false }
+        assert text(c.fields, .Null, "op") != "cut"
+        for deep in [0.3f32, 0.5] {
+            let sets = c.side_pulled(2, true, -deep, false)
+            assert sets[0].0 == "op" && sets[0].1 == "\"cut\""
+        }
+        assert c.side_pulled(2, true, 0.5, false)[0].0 != "op"
+    }
+}
+
+test "pieces: a .glb shows only some of them, in the picture and in a file" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("pole.glb", pole("", "rig:LeftArm"))?
+        assert read_glb(std.sys.Fs.read("pole.glb")?, "pole.glb")?.piece_names() == ["Body", "Flag"]
+        let whole = posed("", 1.0)?
+        let flag = posed(", \"only\": [\"Flag\"]", 1.0)?
+        let body = posed(", \"without\": [\"Flag\"]", 1.0)?
+        assert box_within(flag.join(body), whole, 1.0e-4) && !box_within(flag, whole, 0.01) && !box_within(body, whole, 0.01)
+        assert wrong(", \"without\": [\"flag\"]").contains("no piece called \"flag\"")
+        let doc = parse("{\"meshes\": {\"p\": {\"file\": \"pole.glb\"}}, \"objects\": [{\"name\": \"a\", \"shape\": \"p\", \"only\": [\"Flag\"], \"clip\": \"bend_over\"}, {\"name\": \"b\", \"shape\": \"p\", \"without\": [\"Flag\"], \"clip\": \"bend_over\"}]}")?
+        let _ = exported(doc, .None, "two.glb")?
+        assert strays(doc, "two.glb", [0.0, 0.5, 1.0], 1.0e-3)? == ""
+    }
+}
+
+test "pieces: taken out, deleted and shown again" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("pole.glb", pole("", "rig:LeftArm"))?
+        let all = ["Flag", "Body"]
+        let scene = "{\"meshes\": {\"p\": {\"file\": \"pole.glb\"}}, \"objects\": [{\"name\": \"a\", \"shape\": \"p\", \"clip\": \"bend_over\"}], \"animate\": {\"objects.a.position\": {\"0s\": [0, 0, 0], \"2s\": [1, 0, 0]}}}"
+        let doc = parse(scene)?
+        let was = boxes_of(scene, 1.0)?[0]
+        let .Some((new, make)) = piece_taken_out(scene, doc, "a", "Flag", all, .None, 3) else { assert false }
+        let two = edited(scene, make)?.0
+        let b = boxes_of(two, 1.0)?
+        assert new == "Flag" && b.len() == 2 && box_within(b[0].join(b[1]), was, 1.0e-3)
+        // There is no more to take out of either.
+        assert piece_removed(parse(two)?, "a", "Body", all) is .None && piece_removed(parse(two)?, "Flag", "Flag", all) is .None
+        assert box_within(boxes_of(edited(two, pieces_back(parse(two)?, "a"))?.0, 1.0)?[0], was, 1.0e-3)
+        let .Some((_, beside)) = piece_taken_out(scene, doc, "a", "Flag", all, .Some(v3(5.0, 0.0, 0.0)), 3) else { assert false }
+        let c = boxes_of(edited(scene, beside)?.0, 1.0)?
+        assert box_within(c[0], was, 1.0e-3) && box_within(c[1], shifted(b[1], v3(5.0, 0.0, 0.0)), 1.0e-3)
+    }
+}

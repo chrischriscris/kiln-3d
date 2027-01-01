@@ -1,0 +1,214 @@
+/// The process that does one job for the background Kiln: it makes a film or a picture, or lets an agent work.
+namespace kiln
+
+/// What is said about an agent whose program can't be found.
+pub const ABSENT: str = "isn't on this computer"
+
+/// Why one that makes single frames for another computer has stopped by itself.
+pub const UNASKED: str = "Nobody asks for more."
+
+/// `kiln work FOLDER JOB`. Only the background Kiln starts this.
+priv fn cmd_work(a: Args) needs { std.sys.Host, std.os.Libc, Gpu, Movie, Ears, std.tasks.Tasks } fails { Usage, std.sys.IoError } {
+    // With a computer's name it has a part of the job made there, beside the one that does the rest here.
+    let place = if a.words.len() == 4 { a.words[3].clone() } else { "" }
+    if a.words.len() != 3 && place.is_empty() { fail Usage { message: "work is only for the background Kiln" } }
+    let (memory, id) = (a.words[1].clone(), a.words[2].clone())
+    let folder = std.path.join(memory, "Jobs/$id")
+    // Held until this process ends, however it does.
+    let lock = std.sys.Fs.open("$folder/lock", .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    if place.is_empty() { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)? }
+    std.sys.Process.ignore_sigpipe()
+    let .Some(l) = dial(memory) else { fail Usage { message: "there is no background Kiln" } }
+    let l = move l
+    l.say("{\"work\": ${quote(id)}, \"pid\": ${std.sys.Process.pid()}}")
+    l.push_out()
+    let .Some(w) = l.wait(10_000_000_000) else { fail Usage { message: "the background Kiln doesn't answer" } }
+    let recipe = child(w.head, "recipe")
+    if !recipe.is_object() { fail Usage { message: words_in(child(w.head, "no")) } }
+    let out = words_in(child(w.head, "out"))
+    let t = std.sys.Clock.now()
+    let last = ""
+    let took: f64 = 0.0
+    let on = words_in(child(recipe, "on"))
+    if place.is_empty() && (on.is_empty() || on == ALL) {
+        stay_awake()
+        last = if child(recipe, "kind").as_str() == .Some("agent") { run_agent(mut l, recipe) } else { draw(mut l, recipe, out, numbers_in(child(w.head, "due")), memory, folder) }
+        took = seconds(t, std.sys.Clock.now())
+    } else {
+        // What is done elsewhere goes on there while this computer is asleep.
+        let sent = if place.is_empty() { recipe.clone() } else { recorded(recipe, memory, folder) catch { _ => recipe.clone() } }
+        let e = run_away(mut l, sent, out, memory, folder, place)
+        last = e.say.clone()
+        took = e.seconds
+    }
+    l.say("{${last}, \"seconds\": ${number(took)}}")
+    l.push_out()
+    let _ = l.wait(3_000_000_000)
+    l.close()
+}
+
+/// Keeps a Mac from falling asleep by itself for as long as this process is there.
+priv fn stay_awake() needs { std.sys.Process } {
+    if !(std.os.target() is .MacOs) { return }
+    let c = std.sys.command("/usr/bin/caffeinate")
+    for x in ["-i", "-w", "${std.sys.Process.pid()}"] { std.sys.arg(mut c, x) }
+    let _ = send_off(c, move .Null) catch { std.sys.IoError { .. } => 0 }
+}
+
+/// Makes a film or a picture. Gives what to say at the end.
+priv fn draw(mut l: Line, recipe: std.json.Value, out: str, move due: Vec<u64>, memory: str, folder: str) -> str needs { std.sys.Host, std.os.Libc, Gpu, Movie, Ears, std.tasks.Tasks } {
+    let again = false
+    let issues: Vec<Issue> = try {
+        let options = child(recipe, "options")
+        let still = child(recipe, "kind").as_str() == .Some("sprites")
+        let words: Vec<str> = [if still { "sprites" } else { "render" }, "-"]
+        for i in 0..options.len() { if options.at_view(i) is .Some(o) { words.push(o.as_str() ?? "") } }
+        let a = read_args(words)?
+        // All that make a film together have to smooth it the same way, and Kiln's own is the one that everyone has.
+        let shared = words_in(child(recipe, "on")) == ALL
+        let lent = child(recipe, "kind").as_str() == .Some("frames")
+        if shared || lent { for x in ["metalfx", "oidn"] { a.without.push(x.clone()) } }
+        // The files are here under other names.
+        let files = child(recipe, "files")
+        let names: Vec<(str, str)> = [(k.clone(), std.path.join(memory, "Files/${words_in(child(files, k))}")) for k in keys_of(files)]
+        let written = renamed(child(recipe, "doc"), names)
+        let doc = if still { plain_doc_of(written, a)? } else { doc_of(written, a)? }
+        let d = Desk { stage: Stage { library: Library { shelf: shelf() } }, doc: move doc, dir: "/", out: out.clone(), t0: std.sys.Clock.now(), folder: folder.clone(), line: .Some(Line { fd: l.fd, inbox: l.inbox.clone() }) }
+        for k in keys_of(files) { if k.starts_with(RECORDING) { if unpacked(std.sys.Fs.read(std.path.join(memory, "Files/${words_in(child(files, k))}"))?, k[RECORDING.len()..].trim()) is .Some(f) { d.stage.library.falls.push(move f) } } }
+        if lent {
+            asked_frames(mut d, a, move due)?
+            return "\"failed\": ${quote(UNASKED)}, \"stopped\": true"
+        }
+        d.shared = shared
+        if still {
+            let report = std.json.encode(sprites(mut d, a, false)?)
+            if d.line.take() is .Some(m) {
+                let m = move m
+                m.push_out()
+            }
+            return "\"made\": ${quote(report)}"
+        }
+        let films = out.ends_with(".mp4") || out.contains("#")
+        check_out(out, a, films)?
+        let report = if films { std.json.encode(film(mut d, a, false)?) } else if a.shots.len() > 1 || a.sheet || a.strip > 0 { std.json.encode(several(mut d, a, false)?) } else { std.json.encode(one(mut d, a)?) }
+        // The last thing it said may still be on its way.
+        if d.line.take() is .Some(m) {
+            let m = move m
+            m.push_out()
+        }
+        return "\"made\": ${quote(report)}"
+    } catch {
+        Usage { message } => [Issue { path: "", message }]
+        Issue { path, message, suggestion } => [Issue { path, message, suggestion }]
+        Invalid { issues } => move issues
+        BadMesh { path, message } => [Issue { path, message }]
+        GpuError { message } => {
+            // macOS stops work on the graphics card when something else needs it badly. That passes.
+            again = true
+            [Issue { path: "", message }]
+        }
+        std.sys.IoError { path, .. } => [Issue { path, message: "can't be read or written" }]
+        _ => [Issue { path: "", message: "couldn't encode the image" }]
+    }
+    "\"failed\": ${quote(std.text.join([i.text() for i in issues], "\n"))}, \"again\": $again"
+}
+
+/// How often one hears of a sentence that goes on.
+const PIECE_NANOS: u64 = 80_000_000
+
+priv fn child_at(v: std.json.Value, i: u64) -> std.json.Value { if v.at_view(i) is .Some(x) { x.to_owned() } else { .Null } }
+
+/// Asks the person's shell where a command is, as an app that wasn't started from a terminal doesn't know.
+priv fn asked_shell(command: str) -> str needs { std.sys.Process, std.sys.Env } {
+    let c = std.sys.command(std.sys.Env.var("SHELL") ?? "/bin/sh")
+    for x in ["-lic", "command -v $command"] { std.sys.arg(mut c, x) }
+    c.timeout_ns = 5_000_000_000
+    c.stderr = .Null
+    let o = std.sys.Process.run_status(c) catch { std.sys.IoError { .. } => return "" }
+    for l in o.stdout.lines() { if l.starts_with("/") && (std.path.file_name(l) ?? "") == command { return l.clone() } }
+    ""
+}
+
+/// An agent's program, to be run in this folder.
+priv fn agent_command(program: str, folder: str) -> std.sys.Command needs { std.sys.Env } {
+    let c = std.sys.command(program)
+    c.cwd = folder.clone()
+    // It may need other programs next to it. And it isn't a part of whatever agent may have started this.
+    let env: Vec<str> = ["PATH=${folder_of(program)}:/opt/homebrew/bin:/usr/local/bin:${std.sys.Env.var("PATH") ?? "/usr/bin:/bin:/usr/sbin:/sbin"}"]
+    for v in std.sys.Env.vars() { if v.0 != "PATH" && v.0 != "CLAUDECODE" && v.0 != "CLAUDE_CODE_ENTRYPOINT" && !v.0.starts_with("DYLD_") { env.push("${v.0}=${v.1}") } }
+    c.env = .Some(move env)
+    c
+}
+
+/// Runs an agent's program, and passes on what it says. Gives what to say at the end.
+priv fn run_agent(mut l: Line, recipe: std.json.Value) -> str needs { std.sys.Host } {
+    let program = words_in(child(recipe, "program"))
+    let command = words_in(child(recipe, "command"))
+    if program.is_empty() || !(std.sys.Fs.exists(program) ?? false) { program = asked_shell(command) }
+    if program.is_empty() { return "\"failed\": ${quote("$command $ABSENT")}" }
+    let c = agent_command(program, words_in(child(recipe, "folder")))
+    let args = child(recipe, "args")
+    for i in 0..args.len() { if args.at_view(i) is .Some(x) { std.sys.arg(mut c, x.as_str() ?? "") } }
+    let started: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(p) = move started else { return "\"failed\": ${quote("$program can't be started")}" }
+    let p = move p
+    let input = words_in(child(recipe, "input"))
+    let given = child(recipe, "pictures")
+    if given.len() > 0 { 
+        let files: Vec<str> = [words_in(child_at(given, i)) for i in 0..given.len()]
+        input = input_with(input, files)
+    }
+    std.sys.IoChild.write_all(mut p, std.bytes.of_str(input)) catch { std.sys.IoError { .. } => {} }
+    std.sys.IoChild.close_stdin(mut p)
+    let rest = std.bytes.Bytes.new()
+    let errors = std.bytes.Bytes.new()
+    let stopped: Option<u64> = .None
+    let pushed: u64 = 0
+    let seen = words_in(child(recipe, "seen"))
+    // Pieces of sentences wait a moment for the next ones.
+    let pieces: Vec<(str, str)> = []
+    let passed: u64 = 0
+    loop {
+        let from_ = rest.len()
+        let ended = try { std.sys.IoChild.read_stdout_within(mut p, mut rest, 100_000_000)? == 0 } catch { std.sys.IoError { kind, .. } => !(kind is .TimedOut) }
+        let start: u64 = 0
+        for i in from_..rest.len() { if rest.byte(i) == '\n' {
+            let line = std.text.from_utf8_lossy(rest.view_range(start, i).to_vec()).trim()
+            start = i + 1
+            if line.is_empty() { continue }
+            if piece_in(line) is .Some(x) { add_piece(mut pieces, x) } else {
+                for x in pieces { l.say("{\"line\": ${quote(piece_line(x))}}") }
+                pieces.clear()
+                l.say("{\"line\": ${quote(with_pictures_apart(line, seen))}}")
+            }
+        } }
+        if pieces.len() > 0 && (ended || std.sys.Clock.now() > passed + PIECE_NANOS) {
+            for x in pieces { l.say("{\"line\": ${quote(piece_line(x))}}") }
+            pieces.clear()
+            passed = std.sys.Clock.now()
+        }
+        rest.consume(start)
+        l.flush()
+        let _ = l.hear()
+        if l.next() is .Some(w) { if child(w.head, "stop").as_bool() == .Some(true) && stopped is .None { stopped = .Some(std.sys.Clock.now()) } }
+        // Without the background Kiln, nobody would ever hear of it.
+        if !l.open && stopped is .None { stopped = .Some(0) }
+        if ended { break }
+        if stopped is .Some(t) {
+            let waited = std.sys.Clock.now() - t
+            let sig: Vec<i32> = [std.os.SIGINT, std.os.SIGTERM, std.sys.SIGKILL]
+            let due: u64 = if waited > 5_000_000_000 { 3 } else if waited > 2_000_000_000 { 2 } else { 1 }
+            if due > pushed { std.sys.Process.kill(std.sys.IoChild.pid(p).to_u64(), sig[due - 1]) catch { _ => {} } }
+            pushed = due
+            if waited > 7_000_000_000 { break }
+        }
+    }
+    while (std.sys.IoChild.read_stderr_within(mut p, mut errors, 50_000_000) catch { std.sys.IoError { .. } => 0 }) > 0 {}
+    let end = std.sys.IoChild.wait_within(mut p, 3_000_000_000) catch { std.sys.IoError { .. } => .None }
+    std.sys.IoChild.abort(move p)
+    let said = std.bytes.Bytes.into_str_lossy(move errors).trim()
+    if said.len() > 600 { said = said[std.text.floor_char_boundary(said, said.len() - 600)..].clone() }
+    if stopped is .Some(_) { return "\"failed\": \"\", \"stopped\": true" }
+    if end is .Some(e) && e is .Code(0) { "\"made\": ${quote(said)}" } else { "\"failed\": ${quote(said)}" }
+}

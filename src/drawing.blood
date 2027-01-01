@@ -1,0 +1,886 @@
+/// Drawings: flat shapes, words, pictures and .svg files, standing upright and facing the front. They become a model like
+/// any other, so bones, clips, light and every look work on them.
+namespace kiln
+
+/// What is special about a model that was drawn: what it takes to draw it again a moment later.
+pub struct Drawn { names: Vec<str>, dir: str, notes: Vec<str> = [], wide: f64 = 0.0, tall: f64 = 0.0, shapes: u64 = 0, now: str = "" }
+
+/// A piece with a material of the scene has this added to its number.
+pub const IN_SCENE: u64 = 1 << 30
+/// Colours next to each other in the picture that a drawing takes them from.
+const ROW: u64 = 256
+/// How far apart shapes on top of each other are, as a share of the size of it all. Too little to see, and enough to tell which is in front.
+const LAYER: f64 = 0.0002
+
+pub enum Wash {
+    Plain { dye: Dye }
+    /// `blend.to` leads from the drawing to the colours.
+    Mixed { blend: Blend }
+    /// `to` leads from the drawing to the picture, both from 0 to 1. `much` is how much of it there is.
+    Picture { photo: u64, to: Flat, much: f64, moment: Option<f64> = .None }
+    Scene { material: u64 }
+}
+
+/// One colour of one shape, ready to be filled. Everything is in metres.
+pub struct Ink {
+    lines: Vec<Vec<Pt>>
+    odd: bool = false
+    wash: Wash
+    inside: Vec<Region> = []
+    outside: Vec<Region> = []
+    bone: Option<u64> = .None
+    thick: f64 = 0.0
+    shape: u64 = 0
+}
+
+/// What reading a drawing takes, besides the drawing.
+pub struct Kit { manual: std.json.Value, dir: str = "", fonts: Vec<Font> = [], svgs: Vec<Svg> = [] }
+
+/// Which fields each shape uses, apart from those that all have.
+const USES: [(str, str); 8] = [
+    ("rect", " size round "), ("ellipse", " size "), ("polygon", " points curve "), ("line", " points curve closed "), ("path", " path "),
+    ("text", " text size font align line_height letter_gap wrap value decimals separator shown way by overlap wave follow follow_from "),
+    ("picture", " file size columns rows frame sharp moment "), ("svg", " file size only without "),
+]
+const FOR_ALL: str = " name shape fill stroke width ends corners dash dash_from trim opacity position rotation scale pivot inside outside bone material depth "
+
+/// Whether a kind of shape does something with a field.
+pub fn has_use_for(kind: str, field: str) -> bool {
+    for u in USES { if u.0 == kind && u.1.contains(" $field ") { return true } }
+    FOR_ALL.contains(" $field ")
+}
+
+/// The shapes of a drawing. An .svg by itself is a drawing with one shape.
+pub fn shapes_of(def: std.json.Value) -> std.json.Value {
+    let list = child(def, "drawing")
+    if list.is_array() { return move list }
+    let file = text(def, .Null, "file")
+    if !file.ends_with(".svg") { return .Null }
+    try { std.json.Value.parse("[{\"name\": \"all\", \"shape\": \"svg\", \"file\": ${quote(file)}}]")? } catch { std.json.Bad { .. } => .Null }
+}
+pub fn is_drawing(def: std.json.Value) -> bool { child(def, "drawing").is_array() || text(def, .Null, "file").ends_with(".svg") }
+
+priv fn number_at(o: std.json.Value, k: str) -> Option<f64> { if o.get_view(k) is .Some(v) { v.as_f64() } else { .None } }
+priv fn pair(o: std.json.Value, s: std.json.Value, k: str) -> Pt {
+    let .Some(v) = field(o, s, k) else { return pt(0.0, 0.0) }
+    if v.as_f64() is .Some(x) { return pt(x, x) }
+    pt(nth(v, 0), nth(v, 1))
+}
+priv fn nth(v: std.json.Value, i: u64) -> f64 { if v.at_view(i) is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 } }
+priv fn real(o: std.json.Value, s: std.json.Value, k: str) -> f64 { if field(o, s, k) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 } }
+
+/// A colour as it is written. Lists are light, like everywhere in a scene.
+priv fn dye_in(v: std.json.Value) -> Dye {
+    if v.as_str() is .Some(h) { return read_dye(h) ?? Dye { r: 0.0, g: 0.0, b: 0.0 } }
+    let c: Vec<f64> = [as_written(nth(v, i)) for i in 0u64..3]
+    Dye { r: c[0], g: c[1], b: c[2], a: if v.len() > 3 { nth(v, 3) } else { 1.0 } }
+}
+priv fn as_written(x: f64) -> f64 { if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f64.pow(x, 1.0 / 2.4) - 0.055 } }
+
+// ---- Checking
+
+pub fn Library.font(mut l: Library, path: str) -> u64 needs { std.sys.Fs } fails { BadFont, std.sys.IoError } {
+    for i in 0..l.kit.fonts.len() { if l.kit.fonts[i].path == path { return i } }
+    let f = if position_of(FONTS, path) is .Some(k) { open_own(k) ?? (fail BadFont { message: "is damaged" }) } else { read_font(std.sys.Fs.read(path)?, path)? }
+    l.kit.fonts.push(move f)
+    l.kit.fonts.len() - 1
+}
+
+/// Opens an .svg, or reads one that is written right there.
+pub fn Library.svg(mut l: Library, word: str, dir: str) -> u64 needs { std.sys.Fs } fails { BadSvg, std.sys.IoError } {
+    let path = svg_key(word, dir)
+    for i in 0..l.kit.svgs.len() { if l.kit.svgs[i].path == path { return i } }
+    let code = if path == word { word.clone() } else { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) }
+    let s = read_svg(code, path)?
+    l.kit.svgs.push(move s)
+    l.kit.svgs.len() - 1
+}
+priv fn svg_key(word: str, dir: str) -> str { if word.trim().starts_with("<") { word.clone() } else { std.path.join(dir, word) } }
+priv fn font_key(word: str, dir: str) -> str { if position_of(FONTS, word) is .Some(_) { word.clone() } else { std.path.join(dir, word) } }
+/// Pictures with hard pixels are other ones than the same with soft pixels.
+priv fn photo_key(word: str, dir: str, sharp: bool) -> str { if sharp { "sharp ${std.path.join(dir, word)}" } else { std.path.join(dir, word) } }
+
+/// Says what is wrong with a drawing, and opens the files that it needs.
+pub fn Library.check_drawing(mut l: Library, def: std.json.Value, dir: str, here: str, sticks: [Stick], materials: [str], mut out: Vec<Issue>) needs { std.sys.Fs } {
+    let list = shapes_of(def)
+    let names: Vec<str> = [if list.at_view(i) is .Some(o) { text(o, .Null, "name") } else { "" } for i in 0..list.len()]
+    for i in 0..list.len() {
+        let .Some(o) = list.at_view(i) else { continue }
+        let path = "$here.drawing[$i]"
+        let kind = text(o, .Null, "shape")
+        for k in 0..i { if names[k] == names[i] { out.push(Issue { path: "$path.name", message: "${quote(names[i])} is already the name of drawing[$k]" }) } }
+        let uses: str = ""
+        for u in USES { if u.0 == kind { uses = u.1.clone() } }
+        for k in keys_of(o) {
+            if FOR_ALL.contains(" $k ") || uses.contains(" $k ") { continue }
+            let who: Vec<str> = [quote(u.0) for u in USES if u.1.contains(" $k ")]
+            out.push(Issue { path: "$path.$k", message: "does nothing for ${quote(kind)}; it is for ${std.text.join(who, ", ")}" })
+        }
+        let needs: str = if kind == "polygon" || kind == "line" { "points" } else if kind == "path" { "path" } else if kind == "text" { "text" } else if kind == "picture" || kind == "svg" { "file" } else { "" }
+        if !needs.is_empty() && o.get_view(needs) is .None { out.push(Issue { path: path.clone(), message: "a ${quote(kind)} needs ${quote(needs)}" }) }
+        if o.get_view("path") is .Some(v) && v.as_str() is .Some(d) {
+            let bad = try { read_path(d)?.len() == 0 } catch { BadPath { message } => {
+                out.push(Issue { path: "$path.path", message })
+                false
+            } }
+            if bad { out.push(Issue { path: "$path.path", message: "has no lines in it" }) }
+        }
+        for f in ["inside", "outside", "follow"] {
+            let who = text(o, .Null, f)
+            if who.is_empty() { continue }
+            if who == names[i] { out.push(Issue { path: "$path.$f", message: "is the shape itself" }) } else if position_of(names, who) is .None { out.push(Issue { path: "$path.$f", message: "there is no shape called ${quote(who)} in this drawing", suggestion: suggest(who, names) }) }
+        }
+        let bone = text(o, .Null, "bone")
+        if !bone.is_empty() && stick_of(sticks, bone) is .None {
+            let all: Vec<str> = [s.name.clone() for s in sticks]
+            out.push(Issue { path: "$path.bone", message: if sticks.len() == 0 { "the drawing has no bones; name some in `bones`, next to `drawing`" } else { "there is no bone called ${quote(bone)}" }, suggestion: suggest(bone, all) })
+        }
+        let m = text(o, .Null, "material")
+        if !m.is_empty() && position_of(materials, m) is .None { out.push(Issue { path: "$path.material", message: "there is no material called ${quote(m)}", suggestion: suggest(m, materials) }) }
+        for f in ["fill", "stroke"] {
+            let c = child(o, f)
+            if c.is_object() && child(c, "at").is_array() && child(c, "at").len() != child(c, "colors").len() { out.push(Issue { path: "$path.$f.at", message: "needs one number for each colour" }) }
+        }
+        let file = text(o, .Null, "file")
+        if kind == "picture" && !file.is_empty() {
+            let sharp = if o.get_view("sharp") is .Some(v) { v.as_bool() ?? false } else { false }
+            try { let _ = l.plain_photo(std.path.join(dir, file), sharp)? } catch {
+                BadMesh { message, .. } => out.push(Issue { path: "$path.file", message: "$file $message" })
+                std.sys.IoError { .. } => out.push(Issue { path: "$path.file", message: "there is no picture at ${std.path.join(dir, file)}" })
+            }
+        }
+        if o.get_view("moment") is .Some(_) && kind == "picture" && !is_clip(file) { out.push(Issue { path: "$path.moment", message: "is for videos, and $file is a picture" }) }
+        if kind == "svg" && !file.is_empty() {
+            let k: Option<u64> = try { .Some(l.svg(file, dir)?) } catch {
+                BadSvg { message } => {
+                    out.push(Issue { path: "$path.file", message: "${if file.trim().starts_with("<") { "the code" } else { file }} $message" })
+                    .None
+                }
+                std.sys.IoError { .. } => {
+                    out.push(Issue { path: "$path.file", message: "there is no file at ${std.path.join(dir, file)}" })
+                    .None
+                }
+            }
+            if k is .Some(k) { for f in ["only", "without"] {
+                let ids = child(o, f)
+                for q in 0..ids.len() { if ids.at_view(q) is .Some(v) && v.as_str() is .Some(id) && position_of(l.kit.svgs[k].ids, id) is .None { out.push(Issue { path: "$path.$f[$q]", message: "nothing in the file has the id ${quote(id)}${if l.kit.svgs[k].ids.len() == 0 { "; it has no ids" } else { "" }}", suggestion: suggest(id, l.kit.svgs[k].ids) }) } }
+            } }
+        }
+        if kind == "text" {
+            let font = if o.get_view("font") is .Some(v) { v.as_str() ?? "" } else { "sans" }
+            try { let _ = l.font(font_key(font, dir))? } catch {
+                BadFont { message } => out.push(Issue { path: "$path.font", message: "$font $message" })
+                std.sys.IoError { .. } => out.push(Issue { path: "$path.font", message: "there is no font at ${std.path.join(dir, font)}; Kiln has ${std.text.join([quote(f) for f in FONTS], ", ")}, and opens .ttf and .otf files", suggestion: suggest(font, FONTS) })
+            }
+        }
+    }
+}
+
+/// How wide a picture is, and how much of it is empty below what is in it, both next to its longer side.
+pub fn Library.room_in(mut l: Library, path: str) -> (f64, f64) needs { std.sys.Fs } {
+    let i = l.plain_photo(path, false) catch { _ => return (1.0, 0.0) }
+    let (w, h) = (l.photos[i].w.to_u64(), l.photos[i].h.to_u64())
+    let long = std.num.max(w, h).to_f64()
+    if !l.photos[i].clip.is_empty() { return (w.to_f64() / long, 0.0) }
+    for y in 0..h { for x in 0..w { if l.photos[i].pixels[((h - 1 - y) * w + x) * 4 + 3] > 127 { return (w.to_f64() / long, y.to_f64() / long) } } }
+    (w.to_f64() / long, 0.0)
+}
+
+/// A picture for a drawing, with soft or hard pixels, that shows once and doesn't repeat.
+priv fn Library.plain_photo(mut l: Library, path: str, sharp: bool) -> u64 needs { std.sys.Fs } fails { BadMesh, std.sys.IoError } {
+    let key = "cut ${if sharp { "sharp " } else { "" }}$path"
+    for i in 0..l.photos.len() { if l.photos[i].path == key { return i } }
+    let flags = CLAMP_X | CLAMP_Y | (if sharp { NEAREST } else { 0 })
+    if is_clip(path) {
+        let (w, h) = size_of_clip(path)?
+        l.photos.push(Photo { path: key, w, h, pixels: [], flags, clip: path.clone() })
+        return l.photos.len() - 1
+    }
+    let data = std.sys.Fs.read(path)?
+    let pic = image.decode(data, image.Caps { max_pixels: 1 << 28 }) catch { _ => fail BadMesh { path: "", message: "can't be read; use a .png or .jpg" } }
+    let image.Image { w, h, pixels } = move pic
+    l.photos.push(Photo { path: key, w, h, pixels: move pixels, flags })
+    l.photos.len() - 1
+}
+
+// ---- Words that move
+
+/// What a letter is doing while it arrives: how it is moved, in sizes of the letters, how much of it there is, and how far its outline is drawn.
+@derive(Copy)
+priv struct Going { to: Flat = Flat {}, much: f64 = 1.0, line: Option<f64> = .None }
+
+/// `p` goes from 0 to 1 while a letter arrives. `mid` is its middle.
+priv fn going(way: str, p: f64, mid: Pt) -> Going {
+    if p >= 1.0 { return Going {} }
+    let left = 1.0 - p
+    let soft = 1.0 - left * left * left
+    let seen = std.f64.min(1.0, p * 1.8)
+    let around = slid(mid)
+    let back = slid(mid.by(-1.0))
+    if way == "fade" { return Going { much: p } }
+    if way == "rise" { return Going { to: slid(pt(0.0, -0.7 * (1.0 - soft))), much: seen } }
+    if way == "drop" { return Going { to: slid(pt(0.0, 0.7 * (1.0 - soft))), much: seen } }
+    if way == "slide" { return Going { to: slid(pt(-0.9 * (1.0 - soft), 0.0)), much: seen } }
+    if way == "pop" {
+        // Goes a little too far, and comes back.
+        let x = p - 1.0
+        let k = 1.0 + 2.7 * x * x * x + 1.7 * x * x
+        return Going { to: around.after(scaled_by(std.f64.max(k, 0.0001), std.f64.max(k, 0.0001))).after(back), much: if p > 0.0 { 1.0 } else { 0.0 } }
+    }
+    if way == "spin" { return Going { to: around.after(spun(-120.0 * (1.0 - soft))).after(scaled_by(std.f64.max(soft, 0.0001), std.f64.max(soft, 0.0001))).after(back), much: seen } }
+    if way == "draw" { return Going { much: std.f64.clamp((p - 0.65) / 0.35, 0.0, 1.0), line: .Some(std.f64.min(1.0, p / 0.75)) } }
+    // As if typed.
+    Going { much: 0.0 }
+}
+
+/// A number the way people write it.
+pub fn spelled(v: f64, decimals: u64, separator: str) -> str {
+    let k = std.f64.pow(10.0, decimals.to_f64())
+    let whole = std.f64.round(v.abs() * k)
+    let digits: str = "${whole.to_u64()}"
+    while digits.len() <= decimals { digits = "0$digits" }
+    let front = digits.len() - decimals
+    let out: str = if v < 0.0 && whole > 0.0 { "-" } else { "" }
+    for i in 0..front {
+        if i > 0 && (front - i) % 3 == 0 { out.push(separator) }
+        out.push(digits[i..i + 1])
+    }
+    if decimals > 0 {
+        out.push(".")
+        out.push(digits[front..])
+    }
+    move out
+}
+
+// ---- Reading
+
+/// Colours that run into each other, over a box.
+priv fn blend_in(v: std.json.Value, lo: Pt, hi: Pt, much: f64) -> Blend {
+    let colors = child(v, "colors")
+    let at = child(v, "at")
+    let n = colors.len()
+    let stops: Vec<(f64, Dye)> = []
+    for i in 0..n {
+        let .Some(c) = colors.at_view(i) else { continue }
+        let d = dye_in(c)
+        let x = if at.is_array() { nth(at, i) } else if n > 1 { i.to_f64() / (n - 1).to_f64() } else { 0.0 }
+        stops.push((if stops.len() > 0 { std.f64.max(x, stops[stops.len() - 1].0) } else { x }, Dye { a: d.a * much, ..d }))
+    }
+    let round = if v.get_view("round") is .Some(r) { r.as_bool() ?? false } else { false }
+    let mid = lo.toward(hi, 0.5)
+    let half = hi.less(lo).by(0.5)
+    let place = if round {
+        let c = if v.get_view("center") is .Some(_) { pair(v, .Null, "center") } else { pt(0.5, 0.5) }
+        let far = std.f64.max(half.long() * (number_at(v, "reach") ?? 1.0), 1.0e-9)
+        Flat { a: far, d: far, e: lo.x + (hi.x - lo.x) * c.x, f: lo.y + (hi.y - lo.y) * c.y }
+    } else {
+        // From where the box starts to where it ends, seen along the way they go.
+        let (s, c) = std.f64.sin_cos((number_at(v, "angle") ?? 0.0) * std.f64.PI / 180.0)
+        let d = pt(c, s)
+        let far = std.f64.max(half.x * c.abs() + half.y * s.abs(), 1.0e-9)
+        let a = mid.less(d.by(far))
+        Flat { a: d.x * far * 2.0, b: d.y * far * 2.0, c: -d.y, d: d.x, e: a.x, f: a.y }
+    }
+    Blend { round, stops: move stops, to: place.undone() ?? Flat {} }
+}
+
+priv fn Blend.dim(b: Blend, much: f64, first: Flat) -> Blend { Blend { round: b.round, to: b.to.after(first), stops: [(s.0, Dye { a: s.1.a * much, ..s.1 }) for s in b.stops] } }
+
+priv fn box_of(lines: [Vec<Pt>]) -> (Pt, Pt) {
+    let lo = pt(1.0e300, 1.0e300)
+    let hi = pt(-1.0e300, -1.0e300)
+    for l in lines { for p in l {
+        lo = pt(std.f64.min(lo.x, p.x), std.f64.min(lo.y, p.y))
+        hi = pt(std.f64.max(hi.x, p.x), std.f64.max(hi.y, p.y))
+    } }
+    (lo, hi)
+}
+
+/// How a shape's fields say it is filled or edged. None when it isn't.
+/// Blends of colours go over the box `over`, or else over that of the lines.
+priv fn wash_in(o: std.json.Value, k: str, lines: [Vec<Pt>], over: Option<(Pt, Pt)>, much: f64) -> Option<Wash> {
+    let .Some(v) = o.get_view(k) else { return .None }
+    if v.as_str() is .Some(w) && w == "none" { return .None }
+    if v.is_object() {
+        let (lo, hi) = over ?? box_of(lines)
+        return .Some(.Mixed { blend: blend_in(v.to_owned(), lo, hi, much) })
+    }
+    let d = dye_in(v.to_owned())
+    .Some(.Plain { dye: Dye { a: d.a * much, ..d } })
+}
+
+priv fn pen_in(o: std.json.Value, s: std.json.Value, size: f64) -> Pen {
+    let e = text(o, s, "ends")
+    let c = text(o, s, "corners")
+    Pen { wide: real(o, s, "width") * size, ends: if e == "square" { .Square } else if e == "flat" { .Flat } else { .Round }, corner: if c == "sharp" { .Sharp } else if c == "cut" { .Cut } else { .Round }, sharp_most: 8.0 }
+}
+
+/// The lines of a shape after `trim` and `dash`.
+priv fn worn(runs: [Run], o: std.json.Value, s: std.json.Value, size: f64) -> Vec<Run> {
+    let t = pair(o, s, "trim")
+    let cut = trimmed(runs, t.x, t.y)
+    if o.get_view("dash") is .None { return move cut }
+    let d = pair(o, .Null, "dash")
+    dashed(cut, [d.x * size, d.y * size], real(o, s, "dash_from") * size)
+}
+
+/// Adds how a shape with these lines looks: its inside first, then its edge.
+priv fn paint_in(o: std.json.Value, s: std.json.Value, traces: [Trace], to: Flat, off: f64, over: Option<(Pt, Pt)>, much: f64, i: u64, open: bool, materials: [str], mut out: Vec<Ink>) -> Vec<Vec<Pt>> {
+    let runs: Vec<Run> = [t.through(to).run(off) for t in traces]
+    let lines: Vec<Vec<Pt>> = [r.points.clone() for r in runs]
+    let size = to.grows()
+    let thick = real(o, s, "depth")
+    let known = position_of(materials, text(o, .Null, "material"))
+    let bare = o.get_view("fill") is .None && o.get_view("stroke") is .None
+    let fill: Option<Wash> = if known is .Some(m) && o.get_view("fill") is .None && !open { .Some(.Scene { material: m }) } else if bare && !open { .Some(.Plain { dye: Dye { r: 0.0, g: 0.0, b: 0.0, a: much } }) } else { wash_in(o, "fill", lines, over, much) }
+    if fill is .Some(_) && much > 0.0 { if fill.take() is .Some(w) { out.push(Ink { lines: lines.clone(), wash: move w, thick, shape: i }) } }
+    let edge: Option<Wash> = if open && known is .Some(m) && o.get_view("stroke") is .None { .Some(.Scene { material: m }) } else if open && bare { .Some(.Plain { dye: Dye { r: 0.0, g: 0.0, b: 0.0, a: much } }) } else { wash_in(o, "stroke", lines, over, much) }
+    if edge is .Some(_) && much > 0.0 { if edge.take() is .Some(w) {
+        let covered = inked(worn(runs, o, s, size), pen_in(o, s, size), off)
+        if covered.len() > 0 { out.push(Ink { lines: move covered, wash: move w, thick, shape: i }) }
+    } }
+    move lines
+}
+
+/// Everything a drawing shows, from the back to the front. Nothing is wrong with it any more.
+pub fn sketch(def: std.json.Value, kit: Kit, photos: [Photo], names: [str], dir: str, sticks: [Stick]) -> Vec<Ink> {
+    let list = shapes_of(def)
+    let s = kit.manual
+    let out: Vec<Ink> = []
+    // The outline of every shape, for those that others are cut by, and the lines that words follow.
+    let outlines: Vec<Vec<Vec<Pt>>> = []
+    let called: Vec<str> = [if list.at_view(i) is .Some(o) { text(o, .Null, "name") } else { "" } for i in 0..list.len()]
+    for i in 0..list.len() {
+        outlines.push([])
+        let .Some(o) = list.at_view(i) else { continue }
+        let kind = text(o, .Null, "shape")
+        let to = placed_in(o, s)
+        let much = std.f64.clamp(real(o, s, "opacity"), 0.0, 1.0)
+        let bone: Option<u64> = stick_of(sticks, text(o, .Null, "bone"))
+        let first = out.len()
+        if kind == "text" { outlines[i] = write_words(o, s, kit, dir, to, much, i, list, called, names, mut out) } else if kind == "svg" {
+            outlines[i] = copy_svg(o, s, kit, dir, to, much, i, sticks, names, mut out)
+        } else if kind == "picture" {
+            let sharp = if o.get_view("sharp") is .Some(v) { v.as_bool() ?? false } else { false }
+            let key = "cut ${photo_key(text(o, .Null, "file"), dir, sharp)}"
+            for k in 0..photos.len() {
+                if photos[k].path != key { continue }
+                let across = std.f64.max(real(o, s, "columns"), 1.0)
+                let down = std.f64.max(real(o, s, "rows"), 1.0)
+                let size = pair(o, s, "size")
+                if o.get_view("size") is .None || child(o, "size").as_f64() is .Some(_) { size.y = size.x * (photos[k].h.to_f64() / down) / (photos[k].w.to_f64() / across) }
+                let n = std.f64.floor(real(o, s, "frame"))
+                n = std.f64.rem_euclid(n, across * down)
+                let col = std.f64.rem_euclid(n, across)
+                let row = std.f64.floor(n / across)
+                // Half a pixel at each side stays out, or the next frame would shine through.
+                let hx = if across > 1.0 && !sharp { 0.5 / photos[k].w.to_f64() } else { 0.0 }
+                let hy = if down > 1.0 && !sharp { 0.5 / photos[k].h.to_f64() } else { 0.0 }
+                let part = Flat { a: (1.0 / across - 2.0 * hx) / size.x, d: -(1.0 / down - 2.0 * hy) / size.y, e: (col + 0.5) / across, f: (row + 0.5) / down }
+                let frame = rounded(pt(-size.x * 0.5, -size.y * 0.5), pt(size.x * 0.5, size.y * 0.5), 0.0, 0.0).through(to)
+                let line = frame.spots(1.0)
+                outlines[i] = [line.clone()]
+                if much > 0.0 { out.push(Ink { lines: [move line], wash: .Picture { photo: k, to: part.after(to.undone() ?? Flat {}), much, moment: if photos[k].clip.is_empty() { .None } else { child(o, "moment").as_f64() } }, shape: i, thick: 0.0 }) }
+            }
+        } else {
+            let traces = traces_of(o, s, kind)
+            let there: Vec<Trace> = [t.through(to) for t in traces]
+            let (lo, hi) = box_of_lines(there)
+            let off = std.f64.max(hi.less(lo).long(), 1.0e-9) / 8000.0
+            let open = kind == "line" || (kind == "path" && all_open(traces) && o.get_view("fill") is .None)
+            outlines[i] = paint_in(o, s, traces, to, off, .None, much, i, open, names, mut out)
+        }
+        for k in first..out.len() { if out[k].bone is .None { out[k].bone = bone } }
+    }
+    for k in 0..out.len() {
+        let .Some(o) = list.at_view(out[k].shape) else { continue }
+        if position_of(called, text(o, .Null, "inside")) is .Some(j) && j != out[k].shape {
+            out[k].inside.push(Region { lines: outlines[j].clone() })
+            // It goes along with what it is in.
+            if out[k].bone is .None && list.at_view(j) is .Some(p) { out[k].bone = stick_of(sticks, text(p, .Null, "bone")) }
+        }
+        if position_of(called, text(o, .Null, "outside")) is .Some(j) && j != out[k].shape { out[k].outside.push(Region { lines: outlines[j].clone() }) }
+    }
+    move out
+}
+
+priv fn all_open(t: [Trace]) -> bool {
+    for x in t { if x.closed { return false } }
+    true
+}
+
+/// Where a shape is in its drawing.
+priv fn placed_in(o: std.json.Value, s: std.json.Value) -> Flat {
+    let at = pair(o, s, "position")
+    let around = pair(o, s, "pivot")
+    let size = pair(o, s, "scale")
+    slid(at.plus(around)).after(spun(-real(o, s, "rotation"))).after(scaled_by(size.x, size.y)).after(slid(around.by(-1.0)))
+}
+
+/// The lines of a plain shape, around its middle.
+priv fn traces_of(o: std.json.Value, s: std.json.Value, kind: str) -> Vec<Trace> {
+    let out: Vec<Trace> = []
+    let half = pair(o, s, "size").by(0.5)
+    if kind == "rect" {
+        let r = real(o, s, "round")
+        out.push(rounded(half.by(-1.0), half, r, r))
+    } else if kind == "ellipse" { out.push(ellipse_at(pt(0.0, 0.0), half.x, half.y)) } else if kind == "path" { out = read_path(text(o, .Null, "path")) catch { BadPath { .. } => [] } } else {
+        let list = child(o, "points")
+        let p: Vec<Pt> = []
+        for i in 0..list.len() { if list.at_view(i) is .Some(v) { p.push(pt(nth(v, 0), nth(v, 1))) } }
+        let curve = if o.get_view("curve") is .Some(v) { v.as_bool() ?? false } else { false }
+        let closed = kind == "polygon" || (if o.get_view("closed") is .Some(v) { v.as_bool() ?? false } else { false })
+        if p.len() > 0 { out.push(through_points(p, closed, curve)) }
+    }
+    move out
+}
+
+priv fn write_words(o: std.json.Value, s: std.json.Value, kit: Kit, dir: str, to: Flat, much: f64, i: u64, list: std.json.Value, called: [str], names: [str], mut out: Vec<Ink>) -> Vec<Vec<Pt>> {
+    let whole: Vec<Vec<Pt>> = []
+    let key = font_key(if o.get_view("font") is .Some(v) { v.as_str() ?? "" } else { "sans" }, dir)
+    let which: u64 = 0
+    while which < kit.fonts.len() && kit.fonts[which].path != key { which += 1 }
+    if which == kit.fonts.len() { return move whole }
+    let f = kit.fonts[which]
+    let size = pair(o, s, "size").x
+    let words = text(o, .Null, "text")
+    if words.contains("{}") { words = words.replace("{}", spelled(real(o, s, "value"), whole_of(o, s, "decimals"), text(o, s, "separator"))) }
+    let a = text(o, s, "align")
+    let wrap = number_at(o, "wrap")
+    let b = f.set(words, real(o, s, "letter_gap"), real(o, s, "line_height"), if a == "left" { .Left } else if a == "right" { .Right } else { .Center }, if wrap is .Some(w) { .Some(w / size) } else { .None })
+    // How they arrive.
+    let shown = real(o, s, "shown")
+    let way = text(o, s, "way")
+    let by = text(o, s, "by")
+    let overlap = std.f64.clamp(real(o, s, "overlap"), 0.0, 1.0)
+    let units: u32 = if by == "word" { b.words } else if by == "line" { b.widths.len().to_u32() } else if by == "all" { 1 } else { b.count }
+    let each = 1.0 / (1.0 + std.num.max(units, 1).to_f64() * (1.0 - overlap) - (1.0 - overlap))
+    let wave = child(o, "wave")
+    let w = child(child(s, "properties"), "wave")
+    let high = if wave.is_object() { real(wave, w, "height") } else { 0.0 }
+    // The line that they follow, if any.
+    let rail: Option<Run> = .None
+    if position_of(called, text(o, .Null, "follow")) is .Some(j) && list.at_view(j) is .Some(p) {
+        let kind = text(p, .Null, "shape")
+        if kind != "text" && kind != "svg" && kind != "picture" {
+            let place = placed_in(p, s)
+            let t = traces_of(p, s, kind)
+            if t.len() > 0 { rail = .Some(t[0].through(place).run(size * to.grows() / 200.0)) }
+        }
+    }
+    let em = to.after(scaled_by(size, size))
+    let off = 1.0 / 2500.0
+    let shapes: Map<u64, u64> = Map.new()
+    let known: Vec<Vec<Trace>> = []
+    // Those that are all there go together, and the others by themselves, as each has its own opacity.
+    let calm: Vec<Trace> = []
+    let busy: Vec<(Vec<Trace>, Flat, Going)> = []
+    for l in b.letters {
+        if l.blank { continue }
+        let g = if shapes.lookup(l.glyph) is .Some(k) { k } else {
+            shapes.insert(l.glyph, known.len())
+            known.push(f.outline(l.glyph))
+            known.len() - 1
+        }
+        let n: u32 = if by == "word" { l.word } else if by == "line" { l.line } else if by == "all" { 0 } else { l.letter }
+        let p = std.f64.clamp((shown - n.to_f64() * (1.0 - overlap) * each) / each, 0.0, 1.0)
+        if way == "type" { p = if shown * units.to_f64() >= (n + 1).to_f64() - 1.0e-9 { 1.0 } else { 0.0 } }
+        let mid = pt(l.wide * 0.5, 0.35)
+        // Words and lines turn and grow around their own middle.
+        if by == "line" || by == "all" { mid = pt((match a[..] { "left" => b.widths[l.line.to_u64()] * 0.5, "right" => -b.widths[l.line.to_u64()] * 0.5, _ => 0.0 }) - l.at.x, 0.35) } else if by == "word" {
+            let from_ = l.at.x
+            let end = l.at.x + l.wide
+            for q in b.letters { if q.word == l.word && !q.blank && q.line == l.line {
+                from_ = std.f64.min(from_, q.at.x)
+                end = std.f64.max(end, q.at.x + q.wide)
+            } }
+            mid = pt((from_ + end) * 0.5 - l.at.x, 0.35)
+        }
+        let g_now = going(way, p, mid)
+        let at = l.at
+        if high != 0.0 { at.y += high * std.f64.sin((l.letter.to_f64() / std.f64.max(real(wave, w, "length"), 0.1) - real(wave, w, "turns")) * std.f64.TAU) }
+        let place = em.after(slid(at))
+        if rail is .Some(r) {
+            // Each letter stands on the line at its middle.
+            let far = r.length() * real(o, s, "follow_from") + (l.at.x + l.wide * 0.5) * size
+            if far < 0.0 || far > r.length() { continue }
+            let (q, d) = r.spot(far)
+            place = Flat { a: d.x, b: d.y, c: -d.y, d: d.x, e: q.x, f: q.y }.after(scaled_by(size, size)).after(slid(pt(-l.wide * 0.5, at.y)))
+        }
+        if p >= 1.0 { for t in known[g] { calm.push(t.through(place)) } } else if p > 0.0 { busy.push(([t.through(place.after(g_now.to)) for t in known[g]], place, g_now)) }
+    }
+    let unit = em.grows()
+    // The letters share one blend of colours, no matter how many of them are there.
+    let (lo, hi) = (pt(1.0e300, (1.0 - b.widths.len().to_f64()) * real(o, s, "line_height") - 0.2), pt(-1.0e300, 0.75))
+    for l in b.letters {
+        lo.x = std.f64.min(lo.x, l.at.x)
+        hi.x = std.f64.max(hi.x, l.at.x + l.wide)
+    }
+    let over: Option<(Pt, Pt)> = .Some(box_of([[em.at(lo), em.at(hi), em.at(pt(lo.x, hi.y)), em.at(pt(hi.x, lo.y))]]))
+    if calm.len() > 0 { whole = paint_in(o, s, calm, Flat {}, unit * off, over, much, i, false, names, mut out) }
+    for q in busy {
+        if q.2.line is .Some(far) {
+            // Its outline first, thin, and then what is inside.
+            let runs: Vec<Run> = []
+            for t in q.0 { runs.append_move(trimmed([t.run(unit * off)], 0.0, far)) }
+            let dim = wash_in(o, "stroke", [], over, much)
+            if dim is .None { dim = wash_in(o, "fill", [], over, much) }
+            let covered = inked(runs, Pen { wide: if o.get_view("stroke") is .Some(_) { real(o, s, "width") * to.grows() } else { unit * 0.018 } }, unit * off)
+            if covered.len() > 0 { out.push(Ink { lines: move covered, wash: dim.take() ?? Wash.Plain { dye: Dye { r: 0.0, g: 0.0, b: 0.0, a: much } }, shape: i, thick: 0.0 }) }
+        }
+        if q.2.much <= 0.0 { continue }
+        for l in paint_in(o, s, q.0, Flat {}, unit * off, over, much * q.2.much, i, false, names, mut out) { whole.push(l.clone()) }
+    }
+    move whole
+}
+
+priv fn whole_of(o: std.json.Value, s: std.json.Value, k: str) -> u64 { std.f64.clamp(real(o, s, k), 0.0, 1000.0).to_u64() }
+
+priv fn copy_svg(o: std.json.Value, s: std.json.Value, kit: Kit, dir: str, to: Flat, much: f64, i: u64, sticks: [Stick], names: [str], mut out: Vec<Ink>) -> Vec<Vec<Pt>> {
+    let whole: Vec<Vec<Pt>> = []
+    let key = svg_key(text(o, .Null, "file"), dir)
+    let which: u64 = 0
+    while which < kit.svgs.len() && kit.svgs[which].path != key { which += 1 }
+    if which == kit.svgs.len() { return move whole }
+    let g = kit.svgs[which]
+    // One number is the height. The middle of its lower edge is at 0.
+    let size = pair(o, s, "size")
+    let k = size.y / g.tall
+    let kx = if child(o, "size").is_array() { size.x / g.wide } else { k }
+    let up = to.after(Flat { a: kx, d: -k, e: -(g.left + g.wide * 0.5) * kx, f: (g.top + g.tall) * k })
+    let off = std.f64.hypot(g.wide * kx, g.tall * k) * to.grows() / 8000.0
+    let only: Vec<str> = strings_in(child(o, "only"))
+    let without: Vec<str> = strings_in(child(o, "without"))
+    let recolor = o.get_view("fill") is .Some(_)
+    let redraw = o.get_view("stroke") is .Some(_)
+    let known = position_of(names, text(o, .Null, "material"))
+    let thick = real(o, s, "depth")
+    let t = pair(o, s, "trim")
+    let over: Option<(Pt, Pt)> = .Some(box_of([[up.at(pt(g.left, g.top)), up.at(pt(g.left + g.wide, g.top + g.tall))]]))
+    for c in g.shapes {
+        if only.len() > 0 && !shares(only, c.ids) || shares(without, c.ids) { continue }
+        // The innermost of its groups that is a bone moves it.
+        let bone: Option<u64> = .None
+        for id in c.ids { if stick_of(sticks, id) is .Some(b) { bone = .Some(b) } }
+        let place = up.after(c.to)
+        let back = place.undone() ?? Flat {}
+        let grows = place.grows()
+        if !(grows > 0.0) { continue }
+        let runs: Vec<Run> = [l.through(place).run(off) for l in c.lines]
+        let lines: Vec<Vec<Pt>> = [r.points.clone() for r in runs]
+        let made: Vec<Ink> = []
+        if c.fill is .Some(w) {
+            for l in lines { whole.push(l.clone()) }
+            let wash: Wash = if known is .Some(m) { .Scene { material: m } } else if recolor { wash_in(o, "fill", lines, over, much) ?? Wash.Plain { dye: Dye { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } } } else { washed(w, much, back) }
+            made.push(Ink { lines: lines.clone(), odd: c.odd, wash: move wash, thick, shape: i, bone })
+        }
+        if c.edge is .Some(w) {
+            let kept = trimmed(runs, t.x, t.y)
+            if c.dashes.len() > 0 {
+                let d: Vec<f64> = [x * grows for x in c.dashes]
+                kept = dashed(kept, d, c.dash_from * grows)
+            }
+            let pen = Pen { wide: c.pen.wide * grows, ends: c.pen.ends, corner: c.pen.corner, sharp_most: c.pen.sharp_most }
+            let covered = inked(kept, pen, off)
+            if covered.len() > 0 {
+                if c.fill is .None { for l in covered { whole.push(l.clone()) } }
+                let wash: Wash = if known is .Some(m) { .Scene { material: m } } else if redraw { wash_in(o, "stroke", lines, over, much) ?? Wash.Plain { dye: Dye { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } } } else { washed(w, much, back) }
+                made.push(Ink { lines: move covered, wash: move wash, thick, shape: i, bone })
+            }
+        }
+        for m in 0..made.len() { for q in c.clips { made[m].inside.push(Region { odd: q.odd, lines: [l.through(up.after(q.to)).spots(off) for l in q.lines] }) } }
+        out.append_move(move made)
+    }
+    move whole
+}
+
+priv fn washed(c: Coat, much: f64, back: Flat) -> Wash { match c { .Plain { dye } => .Plain { dye: Dye { a: dye.a * much, ..dye } }, .Mixed { blend } => .Mixed { blend: blend.dim(much, back) } } }
+priv fn strings_in(v: std.json.Value) -> Vec<str> { [if v.at_view(i) is .Some(x) { x.as_str() ?? "" } else { "" } for i in 0..v.len()] }
+priv fn shares(a: [str], b: [str]) -> bool {
+    for x in a { if position_of(b, x) is .Some(_) { return true } }
+    false
+}
+
+/// What a drawing shows otherwise than it was meant.
+priv fn drawing_notes(def: std.json.Value, kit: Kit, dir: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let list = shapes_of(def)
+    for i in 0..list.len() {
+        let .Some(o) = list.at_view(i) else { continue }
+        let kind = text(o, .Null, "shape")
+        let name = text(o, .Null, "name")
+        if kind == "svg" {
+            let key = svg_key(text(o, .Null, "file"), dir)
+            for g in kit.svgs { if g.path == key && g.skipped.len() > 0 { out.push("${quote(name)} leaves out ${std.text.join(g.skipped, ", ")}") } }
+        }
+        if kind == "text" {
+            let key = font_key(if o.get_view("font") is .Some(v) { v.as_str() ?? "" } else { "sans" }, dir)
+            for f in kit.fonts { if f.path == key {
+                let lost = f.set(text(o, .Null, "text"), 0.0, 1.0, .Left, .None).missing
+                if lost.len() > 0 { out.push("the font of ${quote(name)} has no ${std.text.join([quote(char_text(c)) for c in lost], ", ")}") }
+            } }
+        }
+    }
+    move out
+}
+
+// ---- Triangles
+
+/// What moves some of a drawing: nothing, a hinge, or bones that bend it.
+@derive(Copy, Eq)
+priv enum CarriedBy { Still, Hinge { bone: u64 }, Bends { set: u64 } }
+
+/// Where the colour of a piece comes from.
+@derive(Copy, Eq)
+priv enum Taken { Sheet, Round { row: u64 }, Photo { photo: u64, moment: Option<f64> }, Scene { material: u64 } }
+
+/// Everything that moves alike and gets its colour from one place.
+priv struct Batch { moved: CarriedBy, source: Taken, sheer: bool, solid: bool, piece: Piece }
+
+/// The colours of a drawing, as a picture: plain ones next to each other, then a row for each blend.
+priv struct Dyes { plain: Vec<[u8; 4]> = [], rows: Vec<Vec<u8>> = [], round: Vec<Vec<u8>> = [] }
+
+priv fn to_byte(x: f64) -> u8 { std.f64.round(std.f64.clamp(x, 0.0, 1.0) * 255.0).to_u8() }
+
+priv fn row_of_colors(b: Blend) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let k: u64 = 0
+    for i in 0..ROW {
+        let t = i.to_f64() / (ROW - 1).to_f64()
+        while k + 1 < b.stops.len() && b.stops[k + 1].0 <= t { k += 1 }
+        let a = b.stops[k]
+        let c = if k + 1 < b.stops.len() && t > a.0 { b.stops[k + 1] } else { a }
+        let u = if c.0 > a.0 { (t - a.0) / (c.0 - a.0) } else { 0.0 }
+        for v in [a.1.r + (c.1.r - a.1.r) * u, a.1.g + (c.1.g - a.1.g) * u, a.1.b + (c.1.b - a.1.b) * u, a.1.a + (c.1.a - a.1.a) * u] { out.push(to_byte(v)) }
+    }
+    move out
+}
+
+priv fn Dyes.plain(mut p: Dyes, d: Dye) -> u64 {
+    let c: [u8; 4] = [to_byte(d.r), to_byte(d.g), to_byte(d.b), 255]
+    for i in 0..p.plain.len() { if p.plain[i] == c { return i } }
+    p.plain.push(c)
+    p.plain.len() - 1
+}
+priv fn find_row(rows: [Vec<u8>], row: [u8]) -> Option<u64> {
+    for i in 0..rows.len() { if rows[i][..] == row { return .Some(i) } }
+    .None
+}
+
+/// Bones that bend and hang together, which a shape on any of them follows.
+priv fn bending(sticks: [Stick], bone: u64) -> Vec<u64> {
+    let set: Vec<bool> = Vec.filled(sticks.len(), false)
+    set[bone] = true
+    for _ in 0..sticks.len() {
+        let more = false
+        for i in 0..sticks.len() {
+            let up = sticks[i].parent
+            if up == NOTHING || !sticks[i].bends || !sticks[up.to_u64()].bends || set[i] == set[up.to_u64()] { continue }
+            set[i] = true
+            set[up.to_u64()] = true
+            more = true
+        }
+        if !more { break }
+    }
+    [i for i in 0..sticks.len() if set[i]]
+}
+
+/// How much each of some bones moves a point: the near ones, and evenly at the joints.
+priv fn pulled(sticks: [Stick], set: [u64], p: math.Vec3) -> ([u16; 4], [f32; 4]) {
+    let near: Vec<(f32, u16)> = []
+    for k in 0..set.len() {
+        // Its number among all bones that bend.
+        let limb: u16 = 0
+        for b in 0..set[k] { if sticks[b].bends { limb += 1 } }
+        let s = sticks[set[k]]
+        let long = s.to.sub(s.at)
+        let d = off_line(p, s.at, s.to) + long.dot(long) * 0.0004
+        near.push((1.0 / (d * d), limb))
+    }
+    near.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+    let joints: [u16; 4] = [0; 4]
+    let weights: [f32; 4] = [0.0; 4]
+    let sum: f32 = 0.0
+    for k in 0..std.num.min(near.len(), 4) { sum += near[k].0 }
+    for k in 0..std.num.min(near.len(), 4) {
+        joints[k] = near[k].1
+        weights[k] = near[k].0 / sum
+    }
+    (joints, weights)
+}
+
+/// Which shapes go in front of which, as a number of layers. Shapes that don't touch may share one, so that large drawings stay thin.
+priv fn layered(inks: [Ink]) -> Vec<u64> {
+    let boxes = [box_of(k.lines) for k in inks]
+    let out: Vec<u64> = []
+    for i in 0..inks.len() {
+        let mine: u64 = 0
+        for j in 0..i {
+            if out[j] < mine { continue }
+            let (a, b) = boxes[i]
+            let (c, d) = boxes[j]
+            // What moves by itself may end up anywhere.
+            let apart = a.x > d.x || b.x < c.x || a.y > d.y || b.y < c.y
+            if !apart || inks[i].bone != inks[j].bone { mine = out[j] + 1 }
+        }
+        out.push(mine)
+    }
+    move out
+}
+
+/// Makes a model out of a drawing that was checked.
+pub fn draw_model(def: std.json.Value, name: str, kit: Kit, photos: [Photo], names: [str], dir: str) -> Model needs { std.tasks.Tasks } {
+    let none: Vec<Issue> = []
+    let sticks = read_sticks(def, "", mut none)
+    let m = rig_of(sticks, name)
+    let inks = sketch(def, kit, photos, names, dir, sticks)
+    let still = sticks.len()
+    let lo = pt(1.0e300, 1.0e300)
+    let hi = pt(-1.0e300, -1.0e300)
+    for k in inks {
+        let (a, b) = box_of(k.lines)
+        lo = pt(std.f64.min(lo.x, a.x), std.f64.min(lo.y, a.y))
+        hi = pt(std.f64.max(hi.x, b.x), std.f64.max(hi.y, b.y))
+    }
+    let size = std.f64.max(std.f64.max(hi.x - lo.x, hi.y - lo.y), 1.0e-9)
+    let layers = layered(inks)
+    let deep: u64 = 0
+    for l in layers { deep = std.num.max(deep, l) }
+    // Never more than a hundredth of its size in all.
+    let apart = size * std.f64.min(LAYER, 0.01 / std.num.max(deep, 1).to_f64())
+    let sets: Vec<Vec<u64>> = []
+    let moves: Vec<CarriedBy> = []
+    let steps: Vec<Option<f64>> = []
+    for k in inks {
+        let Option.Some(b) = k.bone else {
+            moves.push(.Still)
+            steps.push(.None)
+            continue
+        }
+        if !sticks[b].bends {
+            moves.push(.Hinge { bone: b })
+            steps.push(.None)
+            continue
+        }
+        let set = bending(sticks, b)
+        let at: u64 = 0
+        while at < sets.len() && sets[at] != set { at += 1 }
+        let short = size
+        for q in set { short = std.f64.min(short, sticks[q].to.sub(sticks[q].at).length().to_f64()) }
+        if at == sets.len() { sets.push(move set) }
+        moves.push(.Bends { set: at })
+        steps.push(.Some(std.f64.max(short / 6.0, size / 150.0)))
+    }
+    let order: Vec<u64> = [i for i in 0..inks.len()]
+    let done = std.tasks.par_map_dynamic(order, 1) { i => filled(Region { lines: inks[i].lines.clone(), odd: inks[i].odd }, inks[i].inside, inks[i].outside, steps[i], inks[i].thick > 0.0) }
+    let colors = Dyes {}
+    // Rows are known only at the end, so until then `v` is the number of the colour, and which kind it is.
+    let all: Vec<Batch> = []
+    for i in 0..inks.len() {
+        let f = done[i]
+        if f.tris.len() == 0 { continue }
+        let uv: Flat = Flat { a: 0.0, d: 0.0 }
+        let source: Taken = .Sheet
+        let much: f64 = 1.0
+        let sheer = false
+        match inks[i].wash {
+            .Plain { dye } => {
+                if dye.a <= 0.0 { continue }
+                uv = Flat { a: 0.0, d: 0.0, e: colors.plain(dye).to_f64() }
+                much = dye.a
+                sheer = dye.a < 1.0
+            }
+            .Mixed { blend } => {
+                let row = row_of_colors(blend)
+                for s in blend.stops { if s.1.a < 1.0 { sheer = true } }
+                let from_ = if blend.round { find_row(colors.round, row) } else { find_row(colors.rows, row) }
+                let at = from_ ?? (if blend.round { colors.round.len() } else { colors.rows.len() })
+                if from_ is .None { if blend.round { colors.round.push(move row) } else { colors.rows.push(move row) } }
+                uv = blend.to
+                if blend.round { source = .Round { row: at } } else { uv = Flat { b: 0.0, d: 0.0, f: -1.0 - at.to_f64(), ..uv } }
+            }
+            .Picture { photo, to, much: k, moment } => {
+                uv = to
+                source = .Photo { photo, moment }
+                much = k
+                sheer = true
+            }
+            .Scene { material } => {
+                source = .Scene { material }
+                uv = Flat { d: -1.0 }
+            }
+        }
+        let solid = inks[i].thick > 0.0
+        let k: u64 = 0
+        while k < all.len() && !(all[k].moved == moves[i] && all[k].source == source && all[k].sheer == sheer && all[k].solid == solid) { k += 1 }
+        if k == all.len() { all.push(Batch { moved: moves[i], source, sheer, solid, piece: Piece { mesh: Mesh {}, material: 0 } }) }
+        let origin = if moves[i] is .Hinge { bone } { sticks[bone].at } else { math.Vec3.ZERO }
+        let front = -(apart * layers[i].to_f64())
+        let tint: u32 = 0x00ff_ffff | to_byte(much).to_u32() << 24
+        let faces: u64 = if solid { 2 } else { 1 }
+        for side in 0..faces {
+            let y = (if side == 0 { front } else { inks[i].thick }).to_f32()
+            let first = all[k].piece.mesh.verts.len().to_u32()
+            for p in f.verts { all[k].add(v3(p.x.to_f32(), y, p.y.to_f32()), origin, uv.at(p), tint, v3(0.0, if side == 0 { -1.0 } else { 1.0 }, 0.0), sticks, sets) }
+            for t in f.tris { all[k].piece.mesh.tris.push(if side == 0 { Corners { a: t.a + first, b: t.b + first, c: t.c + first } } else { Corners { a: t.a + first, b: t.c + first, c: t.b + first } }) }
+        }
+        for e in f.edges {
+            let first = all[k].piece.mesh.verts.len().to_u32()
+            for q in [(e.0, e.2, front), (e.1, e.3, front), (e.1, e.3, inks[i].thick), (e.0, e.2, inks[i].thick)] {
+                all[k].add(v3(q.0.x.to_f32(), q.2.to_f32(), q.0.y.to_f32()), origin, uv.at(q.0), tint, v3(q.1.x.to_f32(), 0.0, q.1.y.to_f32()), sticks, sets)
+            }
+            all[k].piece.mesh.tris.push(Corners { a: first, b: first + 2, c: first + 1 })
+            all[k].piece.mesh.tris.push(Corners { a: first, b: first + 3, c: first + 2 })
+        }
+    }
+    // The picture with the colours, and one with a single row for every blend that goes round.
+    let plain_rows = (colors.plain.len() + ROW - 1) / ROW
+    let rows = std.num.max(plain_rows + colors.rows.len(), 1)
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(rows * ROW * 4)
+    for c in colors.plain { for b in c { pixels.push(b) } }
+    while pixels.len() < plain_rows * ROW * 4 { pixels.push(255) }
+    for r in colors.rows { pixels.append_copy(r) }
+    while pixels.len() < rows * ROW * 4 { pixels.push(255) }
+    m.textures.push(Texture { w: ROW.to_u32(), h: rows.to_u32(), flags: CLAMP_X | CLAMP_Y, pixels: move pixels })
+    for r in colors.round { m.textures.push(Texture { w: ROW.to_u32(), h: 1, flags: CLAMP_X | CLAMP_Y | ROUND_ABOUT, pixels: r.clone() }) }
+    // All of them share one skin, as other programs like it.
+    let limbs: Vec<u64> = [b for b in 0..sticks.len() if sticks[b].bends]
+    if sets.len() > 0 { m.skins.push(Skin { joints: [b.to_u32() for b in limbs], inverse: [math.Transform.from_translation(sticks[b].at.neg()) for b in limbs] }) }
+    for b in move all {
+        let b = move b
+        if b.source is .Sheet {
+            for i in 0..b.piece.uv.len() {
+                let (u, v) = b.piece.uv[i]
+                b.piece.uv[i] = if v < 0.0 { ((u * 255.0 + 0.5) / 256.0, (plain_rows.to_f32() - v - 0.5) / rows.to_f32()) } else { let n = u.to_u64(); (((n % ROW).to_f32() + 0.5) / 256.0, ((n / ROW).to_f32() + 0.5) / rows.to_f32()) }
+            }
+        }
+        if b.source is .Scene { material } { b.piece.material = IN_SCENE + material } else {
+            let tex: [u32; 4] = [NOTHING; 4]
+            if b.source is .Sheet { tex[0] = 0 }
+            if b.source is .Round { row } { tex[0] = (1 + row).to_u32() }
+            if b.source is .Photo { photo, moment } { m.pictures.push((m.materials.len(), photo, moment)) }
+            b.piece.material = m.materials.len()
+            m.materials.push(GpuMaterial { color: math.Vec3.ONE, roughness: 0.9, emission: math.Vec3.ZERO, metallic: 0.0, transmission: 0.0, ior: 1.5, cutoff: if b.sheer { -1.0 } else { 0.0 }, tex })
+            m.material_names.push("paint${m.materials.len()}")
+        }
+        if !b.solid { b.piece.mesh.normals = [] }
+        let (bone, skin): (u64, Option<u64>) = match b.moved { .Still => (still, .None), .Hinge { bone } => (bone, .None), .Bends { .. } => (still, .Some(0)) }
+        m.parts.push(Part { piece: m.pieces.len(), bone, skin })
+        let Batch { piece, .. } = move b
+        m.pieces.push(move piece)
+    }
+    m.drawn = .Some(Drawn { names: names.to_vec(), dir: dir.clone(), wide: std.f64.max(hi.x - lo.x, 0.0), tall: std.f64.max(hi.y - lo.y, 0.0), shapes: inks.len(), now: def.encode(), notes: drawing_notes(def, kit, dir) })
+    move m
+}
+
+priv fn Batch.add(mut b: Batch, at: math.Vec3, origin: math.Vec3, uv: Pt, tint: u32, normal: math.Vec3, sticks: [Stick], sets: [Vec<u64>]) {
+    b.piece.mesh.verts.push(at.sub(origin))
+    b.piece.mesh.normals.push(normal)
+    b.piece.uv.push((uv.x.to_f32(), uv.y.to_f32()))
+    if b.sheer { b.piece.tint.push(tint) }
+    if b.moved is .Bends { set } {
+        let (joints, weights) = pulled(sticks, sets[set], at)
+        b.piece.joints.push(joints)
+        b.piece.weights.push(weights)
+    }
+}

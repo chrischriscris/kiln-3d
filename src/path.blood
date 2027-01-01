@@ -1,0 +1,726 @@
+/// Outlines in two dimensions, across and up: lines and curves, what an .svg writes in `d`, and lines with a width.
+namespace kiln
+
+@derive(Copy, Eq)
+pub struct Pt { x: f64, y: f64 }
+
+@inline(always)
+pub fn pt(x: f64, y: f64) -> Pt { Pt { x, y } }
+@inline(always)
+pub fn Pt.plus(a: Pt, b: Pt) -> Pt { Pt { x: a.x + b.x, y: a.y + b.y } }
+@inline(always)
+pub fn Pt.less(a: Pt, b: Pt) -> Pt { Pt { x: a.x - b.x, y: a.y - b.y } }
+@inline(always)
+pub fn Pt.by(a: Pt, k: f64) -> Pt { Pt { x: a.x * k, y: a.y * k } }
+@inline(always)
+pub fn Pt.along(a: Pt, b: Pt) -> f64 { a.x * b.x + a.y * b.y }
+@inline(always)
+pub fn Pt.across(a: Pt, b: Pt) -> f64 { a.x * b.y - a.y * b.x }
+@inline(always)
+pub fn Pt.toward(a: Pt, b: Pt, t: f64) -> Pt { Pt { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t } }
+pub fn Pt.long(a: Pt) -> f64 { std.f64.hypot(a.x, a.y) }
+
+/// Moves, turns, sizes and slants: x' = a x + c y + e, y' = b x + d y + f, as .svg has it.
+@derive(Copy)
+pub struct Flat { a: f64 = 1.0, b: f64 = 0.0, c: f64 = 0.0, d: f64 = 1.0, e: f64 = 0.0, f: f64 = 0.0 }
+
+@inline(always)
+pub fn Flat.at(m: Flat, p: Pt) -> Pt { Pt { x: m.a * p.x + m.c * p.y + m.e, y: m.b * p.x + m.d * p.y + m.f } }
+/// First `n`, then `m`.
+pub fn Flat.after(m: Flat, n: Flat) -> Flat {
+    Flat { a: m.a * n.a + m.c * n.b, b: m.b * n.a + m.d * n.b, c: m.a * n.c + m.c * n.d, d: m.b * n.c + m.d * n.d, e: m.a * n.e + m.c * n.f + m.e, f: m.b * n.e + m.d * n.f + m.f }
+}
+/// How much larger it makes things, on average.
+pub fn Flat.grows(m: Flat) -> f64 { std.f64.sqrt((m.a * m.d - m.b * m.c).abs()) }
+pub fn Flat.undone(m: Flat) -> Option<Flat> {
+    let k = m.a * m.d - m.b * m.c
+    if !(k.abs() > 1.0e-300) { return .None }
+    .Some(Flat { a: m.d / k, b: -m.b / k, c: -m.c / k, d: m.a / k, e: (m.c * m.f - m.d * m.e) / k, f: (m.b * m.e - m.a * m.f) / k })
+}
+pub fn slid(p: Pt) -> Flat { Flat { e: p.x, f: p.y } }
+pub fn scaled_by(x: f64, y: f64) -> Flat { Flat { a: x, d: y } }
+/// Counts against the clock, seen with y up.
+pub fn spun(degrees: f64) -> Flat {
+    let (s, c) = std.f64.sin_cos(degrees * std.f64.PI / 180.0)
+    Flat { a: c, b: s, c: -s, d: c }
+}
+
+/// A cubic curve to `to`, with its two handles. A straight one has them on its ends.
+@derive(Copy)
+pub struct Curved { a: Pt, b: Pt, to: Pt, straight: bool = false }
+
+/// A line that goes on without a break.
+pub struct Trace { start: Pt, curves: Vec<Curved> = [], closed: bool = false }
+
+/// The same as points, close enough together.
+pub struct Run { points: Vec<Pt>, closed: bool }
+
+pub fn Trace.end(t: Trace) -> Pt { if t.curves.len() == 0 { t.start } else { t.curves[t.curves.len() - 1].to } }
+pub fn Trace.line_to(mut t: Trace, p: Pt) { t.curves.push(Curved { a: t.end(), b: p, to: p, straight: true }) }
+pub fn Trace.curve_to(mut t: Trace, a: Pt, b: Pt, to: Pt) { t.curves.push(Curved { a, b, to }) }
+/// A curve with one handle, as fonts have them.
+pub fn Trace.bend_to(mut t: Trace, a: Pt, to: Pt) {
+    let from_ = t.end()
+    t.curves.push(Curved { a: from_.toward(a, 2.0 / 3.0), b: to.toward(a, 2.0 / 3.0), to })
+}
+pub fn Trace.through(t: Trace, m: Flat) -> Trace {
+    Trace { start: m.at(t.start), closed: t.closed, curves: [Curved { a: m.at(c.a), b: m.at(c.b), to: m.at(c.to), straight: c.straight } for c in t.curves] }
+}
+
+pub fn Curved.at(c: Curved, from_: Pt, t: f64) -> Pt {
+    let u = 1.0 - t
+    from_.by(u * u * u).plus(c.a.by(3.0 * u * u * t)).plus(c.b.by(3.0 * u * t * t)).plus(c.to.by(t * t * t))
+}
+
+/// Points along it that are never further than `off` from the real line.
+pub fn Trace.run(t: Trace, off: f64) -> Run {
+    let out: Vec<Pt> = [t.start]
+    let from_ = t.start
+    for c in t.curves {
+        let n: u64 = 1
+        if !c.straight {
+            let p = from_.less(c.a.by(2.0)).plus(c.b)
+            let q = c.a.less(c.b.by(2.0)).plus(c.to)
+            let far = std.f64.max(p.long(), q.long())
+            n = std.f64.clamp(std.f64.ceil(std.f64.sqrt(0.75 * far / off)), 1.0, 200.0).to_u64()
+        }
+        for i in 1..n { out.push(c.at(from_, i.to_f64() / n.to_f64())) }
+        if c.to != from_ || n > 1 { out.push(c.to) }
+        from_ = c.to
+    }
+    if t.closed && out.len() > 1 && out[0] == out[out.len() - 1] { out.truncate(out.len() - 1) }
+    Run { points: move out, closed: t.closed }
+}
+
+pub fn Trace.spots(t: Trace, off: f64) -> Vec<Pt> {
+    let Run { points, .. } = t.run(off)
+    move points
+}
+
+// ---- Shapes
+
+const ROUND: f64 = 0.552_284_749_830_793_4
+
+pub fn ellipse_at(c: Pt, rx: f64, ry: f64) -> Trace {
+    // Starts at the top and goes with the clock, which is how a line should draw itself.
+    let t = Trace { start: pt(c.x, c.y + ry), closed: true }
+    let kx = rx * ROUND
+    let ky = ry * ROUND
+    t.curve_to(pt(c.x + kx, c.y + ry), pt(c.x + rx, c.y + ky), pt(c.x + rx, c.y))
+    t.curve_to(pt(c.x + rx, c.y - ky), pt(c.x + kx, c.y - ry), pt(c.x, c.y - ry))
+    t.curve_to(pt(c.x - kx, c.y - ry), pt(c.x - rx, c.y - ky), pt(c.x - rx, c.y))
+    t.curve_to(pt(c.x - rx, c.y + ky), pt(c.x - kx, c.y + ry), pt(c.x, c.y + ry))
+    move t
+}
+
+/// `lo` and `hi` are corners across from each other.
+pub fn rounded(lo: Pt, hi: Pt, rx: f64, ry: f64) -> Trace {
+    let x = std.f64.min(rx, (hi.x - lo.x).abs() * 0.5)
+    let y = std.f64.min(ry, (hi.y - lo.y).abs() * 0.5)
+    if !(x > 0.0 && y > 0.0) {
+        let t = Trace { start: pt(lo.x, hi.y), closed: true }
+        for p in [hi, pt(hi.x, lo.y), lo, pt(lo.x, hi.y)] { t.line_to(p) }
+        return move t
+    }
+    let kx = x * (1.0 - ROUND)
+    let ky = y * (1.0 - ROUND)
+    let t = Trace { start: pt(lo.x + x, hi.y), closed: true }
+    t.line_to(pt(hi.x - x, hi.y))
+    t.curve_to(pt(hi.x - kx, hi.y), pt(hi.x, hi.y - ky), pt(hi.x, hi.y - y))
+    t.line_to(pt(hi.x, lo.y + y))
+    t.curve_to(pt(hi.x, lo.y + ky), pt(hi.x - kx, lo.y), pt(hi.x - x, lo.y))
+    t.line_to(pt(lo.x + x, lo.y))
+    t.curve_to(pt(lo.x + kx, lo.y), pt(lo.x, lo.y + ky), pt(lo.x, lo.y + y))
+    t.line_to(pt(lo.x, hi.y - y))
+    t.curve_to(pt(lo.x, hi.y - ky), pt(lo.x + kx, hi.y), pt(lo.x + x, hi.y))
+    move t
+}
+
+/// Through points, with corners or without.
+pub fn through_points(p: [Pt], closed: bool, smooth: bool) -> Trace {
+    let n = p.len()
+    let t = Trace { start: p[0], closed }
+    let last = if closed { n } else { n - 1 }
+    for i in 0..last {
+        let a = p[i]
+        let b = p[(i + 1) % n]
+        if !smooth || n < 3 {
+            t.line_to(b)
+            continue
+        }
+        // Handles go along the neighbours, and are as long as the stretch they are on allows, so that nothing loops.
+        let before = if i > 0 { p[i - 1] } else if closed { p[n - 1] } else { a }
+        let after = if i + 2 < n { p[i + 2] } else if closed { p[(i + 2) % n] } else { b }
+        let long = b.less(a).long() / 3.0
+        let u = b.less(before)
+        let v = after.less(a)
+        t.curve_to(a.plus(u.by(long / std.f64.max(u.long(), 1.0e-300))), b.less(v.by(long / std.f64.max(v.long(), 1.0e-300))), b)
+    }
+    move t
+}
+
+// ---- Reading `d`
+
+pub struct BadPath { message: str }
+
+/// Goes through text that is numbers and letters.
+pub struct Scan { text: str, at: u64 = 0 }
+
+priv fn Scan.skip(mut s: Scan) {
+    while s.at < s.text.len() {
+        let c = s.text.byte(s.at)
+        if c != ' ' && c != ',' && c != '\n' && c != '\t' && c != '\r' { return }
+        s.at += 1
+    }
+}
+pub fn Scan.done(mut s: Scan) -> bool {
+    s.skip()
+    s.at >= s.text.len()
+}
+priv fn starts_number(c: u8) -> bool { (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' }
+pub fn Scan.has_number(mut s: Scan) -> bool { !s.done() && starts_number(s.text.byte(s.at)) }
+
+pub fn Scan.number(mut s: Scan) -> f64 fails { BadPath } {
+    s.skip()
+    let from_ = s.at
+    let n = s.text.len()
+    if s.at < n && (s.text.byte(s.at) == '-' || s.text.byte(s.at) == '+') { s.at += 1 }
+    let dot = false
+    while s.at < n {
+        let c = s.text.byte(s.at)
+        if c == '.' {
+            if dot { break }
+            dot = true
+        } else if c < '0' || c > '9' { break }
+        s.at += 1
+    }
+    if s.at + 1 < n && (s.text.byte(s.at) | 32) == 'e' {
+        let k = s.at + 1
+        if k + 1 < n && (s.text.byte(k) == '-' || s.text.byte(k) == '+') { k += 1 }
+        if s.text.byte(k) >= '0' && s.text.byte(k) <= '9' {
+            while k < n && s.text.byte(k) >= '0' && s.text.byte(k) <= '9' { k += 1 }
+            s.at = k
+        }
+    }
+    let word: str = s.text[from_..s.at].clone()
+    if word.starts_with("+") { word = word[1..].clone() }
+    // The usual ways to leave out a 0.
+    if word.starts_with(".") { word = "0$word" } else if word.starts_with("-.") { word = "-0${word[1..]}" }
+    if word.ends_with(".") { word = "${word}0" }
+    word = word.replace(".e", ".0e")
+    let v = std.num.parse_f64(word) catch { _ => fail BadPath { message: "has ${quote(from_word(s.text, from_))} where a number should be" } }
+    if !(v.abs() < 1.0e12) { fail BadPath { message: "has a number that is too large" } }
+    v
+}
+
+priv fn from_word(t: str, at: u64) -> str {
+    if at >= t.len() { return "nothing" }
+    t[t.floor_char_boundary(at)..t.floor_char_boundary(std.num.min(at + 8, t.len()))].clone()
+}
+
+/// The flags of an arc may stick together.
+priv fn Scan.flag(mut s: Scan) -> bool fails { BadPath } {
+    s.skip()
+    if s.at < s.text.len() && (s.text.byte(s.at) == '0' || s.text.byte(s.at) == '1') {
+        s.at += 1
+        return s.text.byte(s.at - 1) == '1'
+    }
+    fail BadPath { message: "has an arc whose flags aren't 0 or 1" }
+}
+
+/// Part of an oval, as .svg describes it, in curves.
+priv fn Trace.arc_to(mut t: Trace, rx0: f64, ry0: f64, tilt: f64, large: bool, sweep: bool, to: Pt) {
+    let from_ = t.end()
+    let rx = rx0.abs()
+    let ry = ry0.abs()
+    if from_ == to { return }
+    if rx == 0.0 || ry == 0.0 {
+        t.line_to(to)
+        return
+    }
+    let (s, c) = std.f64.sin_cos(tilt * std.f64.PI / 180.0)
+    let h = from_.less(to).by(0.5)
+    let p = pt(c * h.x + s * h.y, -s * h.x + c * h.y)
+    let big = p.x * p.x / (rx * rx) + p.y * p.y / (ry * ry)
+    if big > 1.0 {
+        rx *= std.f64.sqrt(big)
+        ry *= std.f64.sqrt(big)
+    }
+    let under = rx * rx * p.y * p.y + ry * ry * p.x * p.x
+    let k = std.f64.sqrt(std.f64.max(0.0, (rx * rx * ry * ry - under) / under)) * (if large == sweep { -1.0 } else { 1.0 })
+    let mid = pt(k * rx * p.y / ry, -k * ry * p.x / rx)
+    let half = from_.plus(to).by(0.5)
+    let center = pt(c * mid.x - s * mid.y + half.x, s * mid.x + c * mid.y + half.y)
+    let a0 = std.f64.atan2((p.y - mid.y) / ry, (p.x - mid.x) / rx)
+    let a1 = std.f64.atan2((-p.y - mid.y) / ry, (-p.x - mid.x) / rx)
+    let span = a1 - a0
+    if sweep && span < 0.0 { span += std.f64.TAU }
+    if !sweep && span > 0.0 { span -= std.f64.TAU }
+    let n = std.f64.max(1.0, std.f64.ceil(span.abs() / std.f64.HALF_PI - 1.0e-9))
+    let step = span / n
+    let reach = 4.0 / 3.0 * std.f64.sin(step * 0.5) / (1.0 + std.f64.cos(step * 0.5))
+    let place = Flat { a: c * rx, b: s * rx, c: -s * ry, d: c * ry, e: center.x, f: center.y }
+    for i in 0..n.to_u64() {
+        let (y0, x0) = std.f64.sin_cos(a0 + step * i.to_f64())
+        let (y1, x1) = std.f64.sin_cos(a0 + step * (i + 1).to_f64())
+        let last = i + 1 == n.to_u64()
+        t.curve_to(place.at(pt(x0 - reach * y0, y0 + reach * x0)), place.at(pt(x1 + reach * y1, y1 - reach * x1)), if last { to } else { place.at(pt(x1, y1)) })
+    }
+}
+
+/// Reads the `d` of a path, all of its commands.
+pub fn read_path(d: str) -> Vec<Trace> fails { BadPath } {
+    let s = Scan { text: d.clone() }
+    let out: Vec<Trace> = []
+    let now = Trace { start: pt(0.0, 0.0) }
+    let open = false
+    // The last command, and the handle that a smooth curve goes on from.
+    let what: u8 = 0
+    let handle = pt(0.0, 0.0)
+    let before: u8 = 0
+    while !s.done() {
+        let c = s.text.byte(s.at)
+        if (c | 32) >= 'a' && (c | 32) <= 'z' {
+            what = c
+            s.at += 1
+        } else if what == 0 { fail BadPath { message: "has to start with M, which says where the line starts" } } else if (what | 32) == 'z' || !starts_number(c) { fail BadPath { message: "has ${quote(from_word(d, s.at))} where a command should be" } }
+        let k: u8 = what | 32
+        let near = what == k
+        if k != 'm' && out.len() == 0 && !open { fail BadPath { message: "has to start with M, which says where the line starts" } }
+        let here = now.end()
+        let base = if near { here } else { pt(0.0, 0.0) }
+        if k != 'm' && k != 'z' && !open {
+            // After a Z, the next line starts where the last one did.
+            now = Trace { start: here }
+            open = true
+        }
+        if k == 'm' {
+            let to = pt(s.number()?, s.number()?).plus(base)
+            if open {
+                if now.curves.len() > 0 { out.push(move now) }
+            }
+            now = Trace { start: to }
+            open = true
+            what = if near { 'l' } else { 'L' }
+        } else if k == 'z' {
+            now.closed = true
+            let start = now.start
+            if now.end() != start { now.line_to(start) }
+            if now.curves.len() == 0 { now.line_to(start) }
+            out.push(move now)
+            now = Trace { start }
+            open = false
+        } else if k == 'l' { now.line_to(pt(s.number()?, s.number()?).plus(base)) } else if k == 'h' {
+            now.line_to(pt(s.number()? + base.x, here.y))
+        } else if k == 'v' { now.line_to(pt(here.x, s.number()? + base.y)) } else if k == 'c' {
+            let a = pt(s.number()?, s.number()?).plus(base)
+            let b = pt(s.number()?, s.number()?).plus(base)
+            now.curve_to(a, b, pt(s.number()?, s.number()?).plus(base))
+            handle = b
+        } else if k == 's' {
+            let a = if before == 'c' || before == 's' { here.by(2.0).less(handle) } else { here }
+            let b = pt(s.number()?, s.number()?).plus(base)
+            now.curve_to(a, b, pt(s.number()?, s.number()?).plus(base))
+            handle = b
+        } else if k == 'q' {
+            handle = pt(s.number()?, s.number()?).plus(base)
+            now.bend_to(handle, pt(s.number()?, s.number()?).plus(base))
+        } else if k == 't' {
+            handle = if before == 'q' || before == 't' { here.by(2.0).less(handle) } else { here }
+            now.bend_to(handle, pt(s.number()?, s.number()?).plus(base))
+        } else if k == 'a' {
+            let rx = s.number()?
+            let ry = s.number()?
+            let tilt = s.number()?
+            let large = s.flag()?
+            let sweep = s.flag()?
+            now.arc_to(rx, ry, tilt, large, sweep, pt(s.number()?, s.number()?).plus(base))
+        } else { fail BadPath { message: "has a command ${quote(from_word(d, s.at - 1))} that paths don't have" } }
+        before = k
+    }
+    if open && now.curves.len() > 0 { out.push(move now) }
+    move out
+}
+
+priv fn put_pt(mut out: str, p: Pt) {
+    out.push(" ")
+    out.push("${p.x}")
+    out.push(" ")
+    out.push("${p.y}")
+}
+
+/// Writes lines the way `read_path` reads them.
+pub fn write_path(all: [Trace]) -> str {
+    let out: str = ""
+    for t in all {
+        out.push("M")
+        put_pt(mut out, t.start)
+        for c in t.curves {
+            out.push(if c.straight { "L" } else { "C" })
+            if !c.straight {
+                put_pt(mut out, c.a)
+                put_pt(mut out, c.b)
+            }
+            put_pt(mut out, c.to)
+        }
+        if t.closed { out.push("Z") }
+    }
+    move out
+}
+
+// ---- From one shape to another
+
+/// How long a curve is, roughly.
+priv fn Curved.reach(c: Curved, from_: Pt) -> f64 { (c.a.less(from_).long() + c.b.less(c.a).long() + c.to.less(c.b).long() + c.to.less(from_).long()) * 0.5 }
+
+/// The same line in exactly `n` curves, by splitting the longest ones.
+priv fn Trace.in_curves(t: Trace, n: u64) -> Trace {
+    let out = Trace { start: t.start, closed: t.closed }
+    let long: Vec<f64> = []
+    let parts: Vec<u64> = Vec.filled(t.curves.len(), 1)
+    let from_ = t.start
+    for c in t.curves {
+        long.push(c.reach(from_))
+        from_ = c.to
+    }
+    for _ in t.curves.len()..std.num.max(n, t.curves.len()) {
+        let best: u64 = 0
+        for i in 0..parts.len() { if long[i] / parts[i].to_f64() > long[best] / parts[best].to_f64() { best = i } }
+        parts[best] += 1
+    }
+    from_ = t.start
+    for i in 0..t.curves.len() {
+        let c = t.curves[i]
+        // Straight ones have their handles a third in, so that they turn into curves evenly.
+        if c.straight { c = Curved { a: from_.toward(c.to, 1.0 / 3.0), b: from_.toward(c.to, 2.0 / 3.0), to: c.to } }
+        for k in 0..parts[i] {
+            let left = parts[i] - k
+            if left == 1 {
+                out.curves.push(c)
+                continue
+            }
+            let u = 1.0 / left.to_f64()
+            let p = from_.toward(c.a, u)
+            let q = c.a.toward(c.b, u)
+            let r = c.b.toward(c.to, u)
+            let pq = p.toward(q, u)
+            let qr = q.toward(r, u)
+            let mid = pq.toward(qr, u)
+            out.curves.push(Curved { a: p, b: pq, to: mid })
+            from_ = mid
+            c = Curved { a: qr, b: r, to: c.to }
+        }
+        from_ = c.to
+    }
+    move out
+}
+
+/// Twice the area, above 0 when it goes against the clock with y up.
+priv fn Trace.turns(t: Trace) -> f64 {
+    let sum: f64 = 0.0
+    let from_ = t.start
+    for c in t.curves {
+        for q in [c.a, c.b, c.to] {
+            sum += from_.across(q)
+            from_ = q
+        }
+    }
+    sum + from_.across(t.start)
+}
+
+priv fn Trace.backwards(t: Trace) -> Trace {
+    let out = Trace { start: t.end(), closed: t.closed }
+    let i = t.curves.len()
+    while i > 0 {
+        i -= 1
+        let c = t.curves[i]
+        out.curves.push(Curved { a: c.b, b: c.a, to: if i == 0 { t.start } else { t.curves[i - 1].to }, straight: c.straight })
+    }
+    move out
+}
+
+priv fn Trace.middle(t: Trace) -> Pt {
+    let sum = pt(0.0, 0.0)
+    for c in t.curves { sum = sum.plus(c.to) }
+    sum.by(1.0 / std.num.max(t.curves.len(), 1).to_f64())
+}
+
+/// Starts a closed line at another of its corners, the one that makes for the shortest way from `a`.
+priv fn Trace.begun_like(t: Trace, a: Trace) -> Trace {
+    let n = t.curves.len()
+    if !t.closed || !a.closed || n < 2 || a.curves.len() != n || t.end() != t.start || n > 400 { return Trace { start: t.start, closed: t.closed, curves: t.curves.clone() } }
+    let shift = t.middle().less(a.middle())
+    let best: u64 = 0
+    let least_far = 1.0e300
+    for k in 0..n {
+        let far: f64 = 0.0
+        for i in 0..n {
+            let d = t.curves[(i + k) % n].to.less(shift).less(a.curves[i].to)
+            far += d.along(d)
+        }
+        // The start stays where it is unless another one is clearly better.
+        if far < least_far * 0.999 {
+            least_far = far
+            best = k
+        }
+    }
+    let out = Trace { start: if best == 0 { t.start } else { t.curves[best - 1].to }, closed: true }
+    for i in 0..n { out.curves.push(t.curves[(i + best) % n]) }
+    move out
+}
+
+/// Makes any shapes blend into each other: afterwards, all are written with the same commands and look as before.
+pub fn matched_paths(paths: Vec<Vec<Trace>>) -> Vec<Vec<Trace>> {
+    let most: u64 = 0
+    for p in paths { most = std.num.max(most, p.len()) }
+    let counts: Vec<u64> = Vec.filled(most, 1)
+    for p in paths { for i in 0..p.len() { counts[i] = std.num.max(counts[i], p[i].curves.len()) } }
+    let out: Vec<Vec<Trace>> = []
+    for w in 0..paths.len() {
+        let made: Vec<Trace> = []
+        for i in 0..most {
+            // A line that this one hasn't got grows out of a point, where the shape has its middle.
+            if i >= paths[w].len() {
+                let spot = if paths[w].len() > 0 { paths[w][0].middle() } else { pt(0.0, 0.0) }
+                let closed = true
+                for p in paths { if i < p.len() { closed = p[i].closed } }
+                made.push(Trace { start: spot, closed, curves: Vec.filled(counts[i], Curved { a: spot, b: spot, to: spot }) })
+                continue
+            }
+            let t = paths[w][i].in_curves(counts[i])
+            if w > 0 && t.closed && out[w - 1][i].closed {
+                if t.turns() * out[w - 1][i].turns() < 0.0 { t = t.backwards() }
+                t = t.begun_like(out[w - 1][i])
+            }
+            made.push(move t)
+        }
+        out.push(move made)
+    }
+    move out
+}
+
+// ---- Lines with a width
+
+@derive(Copy, Eq)
+pub enum Ends { Round, Square, Flat }
+@derive(Copy, Eq)
+pub enum Corner { Round, Sharp, Cut }
+
+pub struct Pen { wide: f64, ends: Ends = .Round, corner: Corner = .Round, sharp_most: f64 = 4.0 }
+
+/// Keeps the part of the lines between two shares of their whole length.
+pub fn trimmed(runs: [Run], from_: f64, to: f64) -> Vec<Run> {
+    if from_ <= 0.0 && to >= 1.0 { return [Run { points: r.points.clone(), closed: r.closed } for r in runs] }
+    let all: f64 = 0.0
+    for r in runs { all += r.length() }
+    let a = from_ * all
+    let b = to * all
+    let out: Vec<Run> = []
+    let done: f64 = 0.0
+    for r in runs {
+        let long = r.length()
+        if b > done && a < done + long && b > a {
+            if a <= done && b >= done + long { out.push(Run { points: r.points.clone(), closed: r.closed }) } else { out.push(r.between(a - done, b - done)) }
+        }
+        done += long
+    }
+    move out
+}
+
+pub fn Run.length(r: Run) -> f64 {
+    let sum: f64 = 0.0
+    for i in 1..r.points.len() { sum += r.points[i].less(r.points[i - 1]).long() }
+    if r.closed && r.points.len() > 1 { sum += r.points[0].less(r.points[r.points.len() - 1]).long() }
+    sum
+}
+
+priv fn Run.between(r: Run, a: f64, b: f64) -> Run {
+    let out: Vec<Pt> = []
+    let done: f64 = 0.0
+    let n = r.points.len()
+    for i in 0..(if r.closed { n } else { n - 1 }) {
+        let p = r.points[i]
+        let q = r.points[(i + 1) % n]
+        let long = q.less(p).long()
+        if long > 0.0 && done + long > a && done < b {
+            if out.len() == 0 { out.push(p.toward(q, std.f64.max(0.0, (a - done) / long))) }
+            out.push(p.toward(q, std.f64.min(1.0, (b - done) / long)))
+        }
+        done += long
+    }
+    Run { points: move out, closed: false }
+}
+
+/// Where a run is after `far` of its length, and which way it goes there.
+pub fn Run.spot(r: Run, far: f64) -> (Pt, Pt) {
+    let left = far
+    let n = r.points.len()
+    let many = if r.closed { n } else { n - 1 }
+    for i in 0..many {
+        let p = r.points[i]
+        let q = r.points[(i + 1) % n]
+        let long = q.less(p).long()
+        if long > 0.0 && (left <= long || i + 1 == many) { return (p.toward(q, left / long), q.less(p).by(1.0 / long)) }
+        left -= long
+    }
+    (r.points[0], pt(1.0, 0.0))
+}
+
+/// Cuts lines into dashes.
+pub fn dashed(runs: [Run], pattern: [f64], start: f64) -> Vec<Run> {
+    let whole: f64 = 0.0
+    for d in pattern { whole += d }
+    let out: Vec<Run> = []
+    for r in runs {
+        let long = r.length()
+        if !(whole > 0.0) || long / whole > 20000.0 {
+            out.push(Run { points: r.points.clone(), closed: r.closed })
+            continue
+        }
+        let at = -std.f64.rem_euclid(start, whole)
+        while at < long {
+            for i in 0..pattern.len() {
+                if i % 2 == 0 && at + pattern[i] > 0.0 && at < long && pattern[i] >= 0.0 {
+                    let piece = r.between(std.f64.max(at, 0.0), std.f64.min(at + std.f64.max(pattern[i], whole * 1.0e-6), long))
+                    if piece.points.len() > 1 { out.push(move piece) }
+                }
+                at += pattern[i]
+            }
+        }
+    }
+    move out
+}
+
+priv fn left_of(p: Pt, q: Pt, half: f64) -> Pt {
+    let d = q.less(p)
+    let k = half / d.long()
+    pt(-d.y * k, d.x * k)
+}
+
+/// Goes against the clock, so that pieces add up instead of cancelling each other out.
+priv fn push_piece(mut out: Vec<Vec<Pt>>, move piece: Vec<Pt>) {
+    let sum: f64 = 0.0
+    for i in 0..piece.len() { sum += piece[i].across(piece[(i + 1) % piece.len()]) }
+    if sum < 0.0 {
+        let back: Vec<Pt> = []
+        let i = piece.len()
+        while i > 0 {
+            i -= 1
+            back.push(piece[i])
+        }
+        out.push(move back)
+    } else if sum > 0.0 { out.push(move piece) }
+}
+
+/// A slice of a circle, from one point on it to another by the shorter way.
+priv fn wedge(mid: Pt, from_: Pt, to: Pt, half: f64, off: f64) -> Vec<Pt> {
+    let a = std.f64.atan2(from_.y, from_.x)
+    let span = std.f64.atan2(from_.across(to), from_.along(to))
+    let step = 2.0 * std.f64.acos(std.f64.max(0.0, 1.0 - off / half))
+    let n = std.f64.clamp(std.f64.ceil(span.abs() / std.f64.max(step, 0.02)), 1.0, 200.0).to_u64()
+    let out: Vec<Pt> = [mid, mid.plus(from_)]
+    for i in 1..n {
+        let (s, c) = std.f64.sin_cos(a + span * i.to_f64() / n.to_f64())
+        out.push(mid.plus(pt(c * half, s * half)))
+    }
+    out.push(mid.plus(to))
+    move out
+}
+
+/// Ends the piece that has gone along both sides of a line, at `b`.
+priv fn lay_stretch(mut out: Vec<Vec<Pt>>, mut ahead: Vec<Pt>, mut back: Vec<Pt>, b: Pt, l: Pt) {
+    let piece: Vec<Pt> = [q for q in back]
+    piece.push(b.less(l))
+    piece.push(b.plus(l))
+    let i = ahead.len()
+    while i > 0 {
+        i -= 1
+        piece.push(ahead[i])
+    }
+    push_piece(mut out, move piece)
+    ahead.clear()
+    back.clear()
+}
+
+/// What a pen covers as it goes along the lines. The pieces overlap, and all go the same way around.
+pub fn inked(runs: [Run], pen: Pen, off: f64) -> Vec<Vec<Pt>> {
+    let out: Vec<Vec<Pt>> = []
+    let half = pen.wide * 0.5
+    if !(half > 0.0) { return move out }
+    for r in runs {
+        let p: Vec<Pt> = []
+        for q in r.points { if p.len() == 0 || q.less(p[p.len() - 1]).long() > half * 1.0e-5 { p.push(q) } }
+        let closed = r.closed
+        if closed && p.len() > 1 && p[0].less(p[p.len() - 1]).long() <= half * 1.0e-5 { p.truncate(p.len() - 1) }
+        let n = p.len()
+        if n == 0 { continue }
+        if n == 1 {
+            // A line without a length is a dot.
+            if pen.ends == .Round {
+                let dot = ellipse_at(p[0], half, half).run(off)
+                push_piece(mut out, move dot.points)
+            } else if pen.ends == .Square { push_piece(mut out, [p[0].plus(pt(-half, -half)), p[0].plus(pt(half, -half)), p[0].plus(pt(half, half)), p[0].plus(pt(-half, half))]) }
+            continue
+        }
+        if n == 2 { closed = false }
+        // As long as it hardly turns, one piece goes along its left side and back along the right one.
+        let ahead: Vec<Pt> = []
+        let back: Vec<Pt> = []
+        // How much of a stretch the turn at its start has taken on the inner side.
+        let taken: f64 = 0.0
+        for i in 0..(if closed { n } else { n - 1 }) {
+            let a = p[i]
+            let b = p[(i + 1) % n]
+            let l = left_of(a, b, half)
+            if ahead.is_empty() {
+                ahead.push(a.plus(l))
+                back.push(a.less(l))
+                taken = 0.0
+            }
+            if !closed && i + 2 == n {
+                lay_stretch(mut out, mut ahead, mut back, b, l)
+                continue
+            }
+            // The corner at `b`, on its outer side.
+            let c = p[(i + 2) % n]
+            let m = left_of(b, c, half)
+            let turn = std.f64.atan2(l.across(m), l.along(m))
+            let bite = half * std.f64.tan(std.f64.min(turn.abs(), 1.0) * 0.5)
+            // It can go on around the corner if both stretches are longer than what they lose on the inner side.
+            if turn.abs() < 0.2 && !(closed && i + 1 == n) && taken + bite < b.less(a).long() && bite < c.less(b).long() {
+                let k = std.f64.cos(turn * 0.5)
+                let tip = l.plus(m).by(0.5 / (k * k))
+                if turn.abs() < 1.0e-9 {} else if turn > 0.0 {
+                    ahead.push(b.plus(tip))
+                    back.push(b.less(l))
+                    back.push(b.less(m))
+                } else {
+                    ahead.push(b.plus(l))
+                    ahead.push(b.plus(m))
+                    back.push(b.less(tip))
+                }
+                taken = bite
+                continue
+            }
+            lay_stretch(mut out, mut ahead, mut back, b, l)
+            if turn.abs() < 1.0e-9 { continue }
+            let from_ = if turn > 0.0 { l.by(-1.0) } else { l }
+            let to = if turn > 0.0 { m.by(-1.0) } else { m }
+            // Small turns are what curves are made of.
+            if turn.abs() < 0.2 || pen.corner == .Cut { push_piece(mut out, [b, b.plus(from_), b.plus(to)]) } else if pen.corner == .Round { push_piece(mut out, wedge(b, from_, to, half, off)) } else {
+                let k = std.f64.cos(turn * 0.5)
+                if 1.0 / std.f64.max(k, 1.0e-9) <= pen.sharp_most { push_piece(mut out, [b, b.plus(from_), b.plus(from_.plus(to).by(0.5 / (k * k))), b.plus(to)]) } else { push_piece(mut out, [b, b.plus(from_), b.plus(to)]) }
+            }
+        }
+        if closed || pen.ends == .Flat { continue }
+        for e in [(p[0], p[1]), (p[n - 1], p[n - 2])] {
+            let l = left_of(e.0, e.1, half)
+            let back = pt(-l.y, l.x)
+            if pen.ends == .Square { push_piece(mut out, [e.0.plus(l), e.0.less(l), e.0.less(l).plus(back), e.0.plus(l).plus(back)]) } else {
+                push_piece(mut out, wedge(e.0, l, back, half, off))
+                push_piece(mut out, wedge(e.0, back, l.by(-1.0), half, off))
+            }
+        }
+    }
+    move out
+}

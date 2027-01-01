@@ -1,0 +1,60 @@
+namespace kiln
+
+test "models that were kept are the same as fresh ones" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for text in [BUILDING, FACE] {
+            let doc = parse(text)?
+            let fresh = Library {}
+            let _ = open_script(doc, ".", mut fresh)?
+            // The second time they come from the shelf, the third time what is there is no good.
+            for turn in 0u64..3 {
+                let l = Library { shelf: "/cache/Models\nthis very program" }
+                if turn == 2 { for e in std.sys.Fs.list("/cache/Models")? { std.sys.Fs.write("/cache/Models/${e.name}", [7u8; 40].to_vec())? } }
+                let _ = open_script(doc, ".", mut l)?
+                assert l.models.len() == fresh.models.len()
+                for i in 0..l.models.len() {
+                    assert packed(l.models[i]) == packed(fresh.models[i])
+                    assert l.models[i].skins.len() == fresh.models[i].skins.len()
+                    assert l.models[i].morphs.len() == fresh.models[i].morphs.len()
+                }
+                let there = 0u64
+                for m in fresh.models { if l.taken_down(m.bones[m.bones.len() - 1].name, m.path).len() > 40 { there += 1 } }
+                assert there == fresh.models.len()
+            }
+        }
+    }
+}
+
+test "the shelf for models stays small" {
+    provide { std.sys.MemFs } {
+        let l = Library { shelf: "/cache/Models\nthis very program" }
+        let big: Vec<u8> = Vec.filled(30 << 20, 1u8)
+        for i in 0u64..6 { l.put_up("m", "$i", big) }
+        let sum = 0u64
+        for e in std.sys.Fs.list("/cache/Models")? { sum += std.sys.Fs.stat("/cache/Models/${e.name}")?.len }
+        assert sum <= SHELF_ROOM
+        assert l.taken_down("m", "5").len() == big.len()
+    }
+}
+
+priv fn fall_in(s: Script) -> Vec<u8> { if s.fall is .Some(f) { f.whole() } else { [] } }
+
+test "how things fell is kept, until a file it uses changes" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let doc = parse(PHYSICS)?
+        let first = Library { shelf: "/cache/Models\nthis very program" }
+        let whole = fall_in(open_script(doc, ".", mut first)?)
+        assert whole.len() > 1000
+        let fresh = Library {}
+        assert fall_in(open_script(doc, ".", mut fresh)?) == whole
+        let l = Library { shelf: "/cache/Models\nthis very program" }
+        assert fall_in(open_script(doc, ".", mut l)?) == whole
+        std.sys.Fs.write("/a.glb", [1u8].to_vec())?
+        let one: Vec<str> = []
+        let two: Vec<str> = []
+        states_in(parse("{\"m\": {\"file\": \"a.glb\"}, \"n\": [\"b.glb\"]}")?, "/", mut one)
+        std.sys.Fs.write("/a.glb", [1u8, 2u8].to_vec())?
+        states_in(parse("{\"m\": {\"file\": \"a.glb\"}}")?, "/", mut two)
+        assert one.len() == 1 && two.len() == 1 && one[0] != two[0]
+    }
+}

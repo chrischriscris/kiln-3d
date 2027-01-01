@@ -1,0 +1,354 @@
+/// Goes through an animation without taking pictures, and tells what looks like a mistake: things that jump from one
+/// frame to the next, shake, or are there only for a moment. It goes by what the camera sees of it, so that nobody hears of
+/// what is too small or far away to notice.
+namespace kiln
+
+/// Shares of the picture's height. More than this in a single frame, out of the blue, is a jump.
+const JUMP: f32 = 0.015
+/// And this many times what the frames before and after it have.
+const OUT_OF_THE_BLUE: f32 = 2.5
+/// Going back and forth by more than this, in this many frames in a row, is shaking.
+const TREMBLE: f32 = 0.002
+const TREMBLES: u64 = 4
+/// Something that is there, or gone, for no more drawings than this was hardly meant so.
+const BRIEFLY: u64 = 2
+const MOST_MOVERS: u64 = 40
+const MOST_TIMES: u64 = 4
+
+@derive(std.Json)
+pub struct MoverReport {
+    object: str
+    /// When it moves for the first time, and when it is still for good.
+    starts: f64
+    ends: f64
+    /// Metres per second, and when.
+    fastest: f64
+    at: f64
+    /// From when to when nothing of it is in the picture.
+    @std.Json(omit_empty: true)
+    out_of_picture: Vec<Vec<f64>>
+}
+@derive(std.Json)
+pub struct StretchReport { starts: f64, ends: f64 }
+@derive(std.Json)
+pub struct MotionReport {
+    moves: Vec<MoverReport>
+    /// How many more things move.
+    @std.Json(omit_empty: true)
+    more: Option<u64>
+    @std.Json(omit_empty: true)
+    camera: Option<StretchReport>
+    /// When it is somewhere else all of a sudden.
+    @std.Json(omit_empty: true)
+    cuts: Vec<f64>
+}
+
+/// One thing in all frames: the points of `Thing.marks`, whether there is anything of it, and whether that is in the picture.
+pub struct Path { marks: Vec<Vec<math.Vec3>> = [], there: Vec<bool> = [], seen: Vec<bool> = [] }
+
+/// How far a point gets in the picture, in shares of its height. None if it is behind the camera.
+priv fn step_seen(p: Params, a: math.Vec3, b: math.Vec3) -> Option<(f32, f32)> {
+    let .Some(x) = project(p, a) else { return .None }
+    let .Some(y) = project(p, b) else { return .None }
+    let h = p.height.to_f32()
+    .Some(((y.0 - x.0) / h, (y.1 - x.1) / h))
+}
+
+priv fn long(v: (f32, f32)) -> f32 { std.f32.sqrt(v.0 * v.0 + v.1 * v.1) }
+
+/// The step `far` further on, or back, unless the camera cuts on the way.
+priv fn step_by(steps: [Option<(f32, f32)>], cut: [bool], i: u64, on: bool, far: u64) -> Option<(f32, f32)> {
+    for k in 1..far + 1 {
+        if !on && k > i { return .None }
+        let q = if on { i + k } else { i - k }
+        if q >= steps.len() || cut[q] { return .None }
+        if k == far { return steps[q] }
+    }
+    .None
+}
+
+priv fn long_or(v: Option<(f32, f32)>) -> f32 { if v is .Some(x) { long(x) } else { 0.0 } }
+
+priv fn turns_back(a: (f32, f32), b: (f32, f32)) -> bool { long(a) > TREMBLE && long(b) > TREMBLE && a.0 * b.0 + a.1 * b.1 < -0.25 * long(a) * long(b) }
+
+/// The jumps of something that has `step(i)` from frame i to the next, for `n` frames: in which step and how far.
+/// `cut` says where the camera cuts, which hides them.
+priv fn jumps_in(steps: [Option<(f32, f32)>], cut: [bool]) -> Vec<(u64, f32)> {
+    let out: Vec<(u64, f32)> = []
+    for i in 0..steps.len() {
+        let .Some(now) = steps[i] else { continue }
+        if cut[i] || long(now) <= JUMP { continue }
+        // At the ends it is as if it went on the same way.
+        let (back, on) = (step_by(steps, cut, i, false, 1), step_by(steps, cut, i, true, 1))
+        let (before, after) = (back ?? on ?? now, on ?? back ?? now)
+        let off = long((now.0 - (before.0 + after.0) * 0.5, now.1 - (before.1 + after.1) * 0.5))
+        // Two frames each way: a point that goes round, however fast, has at least half as long a step among those.
+        let usual = std.f32.max(std.f32.max(long(before), long(after)), std.f32.max(long_or(step_by(steps, cut, i, false, 2)), long_or(step_by(steps, cut, i, true, 2))))
+        if off > JUMP && long(now) > OUT_OF_THE_BLUE * usual { out.push((i, long(now))) }
+    }
+    out
+}
+
+/// Where it goes somewhere else for a single frame and comes back: in which step it leaves and how far.
+priv fn slips_in(steps: [Option<(f32, f32)>], cut: [bool]) -> Vec<(u64, f32)> {
+    let out: Vec<(u64, f32)> = []
+    for i in 0..steps.len() {
+        let .Some(now) = steps[i] else { continue }
+        let .Some(back) = step_by(steps, cut, i, true, 1) else { continue }
+        if cut[i] || long(now) <= JUMP || long((now.0 + back.0, now.1 + back.1)) > 0.35 * long(now) { continue }
+        let usual: f32 = 0.0
+        for k in 1u64..3 { usual = std.f32.max(usual, std.f32.max(long_or(step_by(steps, cut, i, false, k)), long_or(step_by(steps, cut, i, true, k + 1)))) }
+        if i > 0 && i + 2 < steps.len() && long(now) > OUT_OF_THE_BLUE * usual { out.push((i, long(now))) }
+    }
+    out
+}
+
+/// The longest stretch of steps in which it turns back every time: the first of them, how many, and how far it goes.
+priv fn shaking_in(steps: [Option<(f32, f32)>], cut: [bool]) -> Option<(u64, u64, f32)> {
+    let best: Option<(u64, u64, f32)> = .None
+    let run: u64 = 0
+    let far: f32 = 0.0
+    for i in 1..std.num.max(steps.len(), 1) {
+        let back = false
+        if steps[i - 1] is .Some(a) && steps[i] is .Some(b) && !cut[i - 1] && !cut[i] && turns_back(a, b) {
+            back = true
+            run += 1
+            far = std.f32.max(far, std.f32.max(long(a), long(b)))
+            if run >= TREMBLES && (if best is .Some(x) { run > x.1 } else { true }) { best = .Some((i - run, run, far)) }
+        }
+        if !back {
+            run = 0
+            far = 0.0
+        }
+    }
+    best
+}
+
+priv fn moment_said(t: f64) -> str { number(std.f64.round(t * 1000.0) / 1000.0) }
+
+/// "at 1 s", "at 1, 2 and 3 s", "at 1, 2, 3, 4 s and 7 more times".
+priv fn times_said(all: [f64]) -> str {
+    let some: Vec<str> = [moment_said(t) for t in all[..std.num.min(all.len(), MOST_TIMES)]]
+    if all.len() > MOST_TIMES { return "at ${std.text.join(some, ", ")} s and ${all.len() - MOST_TIMES} more times" }
+    if some.len() == 1 { "at ${some[0]} s" } else { "at ${std.text.join(some[..some.len() - 1].to_vec(), ", ")} and ${some[some.len() - 1]} s" }
+}
+
+priv fn share_said(x: f32) -> str { "${number(std.f64.round(x.to_f64() * 1000.0) / 10.0)}% of the picture's height" }
+
+/// Whether someone wrote that this holds still until a moment between the two, and is elsewhere from then on.
+priv fn Script.leaps(s: Script, name: str, index: u64, from_: f64, to: f64) -> bool {
+    // What was let go is hit and thrown, and no key could say otherwise.
+    if !name.is_empty() && s.fall is .Some(f) { for w in f.all { if w.object == index && to * BEATS.to_f64() > w.first.to_f64() { return true } } }
+    for k in s.tracks {
+        let camera = k.path.len() > 0 && k.path[0] == "camera"
+        if camera != name.is_empty() { continue }
+        if !camera && k.path[0] == "objects" && k.path.len() > 1 && k.path[1] != name && k.path[1] != "$index" { continue }
+        for i in 1..std.num.max(k.keys.len(), 1) { if k.keys[i].ease is .Hold && k.keys[i].time > from_ - 1.0e-6 && k.keys[i].time <= to + 1.0e-6 { return true } }
+    }
+    false
+}
+
+/// What the camera's picture does from one frame to the next: where its middle goes, and a corner.
+priv fn camera_steps(views: [Params], corner: bool) -> Vec<Option<(f32, f32)>> {
+    let out: Vec<Option<(f32, f32)>> = []
+    for i in 1..views.len() {
+        let (a, b) = (views[i - 1], views[i])
+        let aside = if corner { b.cam_right.add(b.cam_up).scale(0.7) } else { math.Vec3.ZERO }
+        let at = b.cam_pos.add(b.cam_fwd.scale(b.focus)).add(aside.scale(if b.flat != 0 { 1.0 } else { b.focus }))
+        let there = a.cam_pos.add(a.cam_fwd.scale(a.focus)).add(if corner { a.cam_right.add(a.cam_up).scale(0.7).scale(if a.flat != 0 { 1.0 } else { a.focus }) } else { math.Vec3.ZERO })
+        // Behind it is as far away as it gets.
+        out.push(.Some(step_seen(a, there, at) ?? (9.0, 9.0)))
+    }
+    out
+}
+
+/// Looks for mistakes in what moved. `times` are those of the frames, and `views` the camera's.
+pub fn motion_told(names: [str], paths: [Path], views: [Params], times: [f64], script: Script, bones: [Vec<str>], mut warnings: Vec<str>) -> MotionReport {
+    let out = MotionReport { moves: [], more: .None, camera: .None, cuts: [] }
+    let n = times.len()
+    if n < 2 { return out }
+    let none: Vec<bool> = Vec.filled(n, false)
+    // The camera first, as a cut explains what else happens there.
+    let cut: Vec<bool> = Vec.filled(n, false)
+    let middle = camera_steps(views, false)
+    let corner = camera_steps(views, true)
+    let leaps: Vec<(u64, f32)> = jumps_in(middle, none)
+    for x in jumps_in(corner, none) {
+        let known = false
+        for y in leaps { if y.0 == x.0 { known = true } }
+        if !known { leaps.push(x) }
+    }
+    leaps.sort_by() { x, y => x.0.cmp(y.0) }
+    let slips: Vec<f64> = []
+    let far: f32 = 0.0
+    for x in leaps {
+        let meant = script.leaps("", 0, times[x.0], times[x.0 + 1])
+        if meant || is_cut(views[x.0], views[x.0 + 1]) {
+            cut[x.0] = true
+            if out.cuts.len() < 100 { out.cuts.push(short(times[x.0 + 1].to_f32())) }
+        } else {
+            slips.push(times[x.0 + 1])
+            far = std.f32.max(far, x.1)
+        }
+    }
+    if slips.len() > 0 { warnings.push("the camera jumps ${times_said(slips)}, by up to ${share_said(far)} within one frame, which is too little for a cut and too much for a move") }
+    for x in slips_in(middle, cut) {
+        warnings.push("the camera is somewhere else for only one frame, at ${moment_said(times[x.0 + 1])} s")
+        break
+    }
+    if shaking_in(middle, cut) is .Some(x) { warnings.push("the camera shakes: it goes back and forth in every frame between ${moment_said(times[x.0])} and ${moment_said(times[x.0 + x.1 + 1])} s, by up to ${share_said(x.2)}") }
+    let still = StretchReport { starts: -1.0, ends: 0.0 }
+    for i in 0..n - 1 {
+        if long(middle[i] ?? (0.0, 0.0)) + long(corner[i] ?? (0.0, 0.0)) < 1.0e-5 && views[i].cam_pos.sub(views[i + 1].cam_pos).length() < 1.0e-5 { continue }
+        if still.starts < 0.0 { still.starts = short(times[i].to_f32()) }
+        still.ends = short(times[i + 1].to_f32())
+    }
+    if still.starts >= 0.0 { out.camera = .Some(move still) }
+
+    let movers: u64 = 0
+    for k in 0..paths.len() {
+        let w = paths[k]
+        // When it moves, and how fast.
+        let first: Option<u64> = .None
+        let last: u64 = 0
+        let fastest: f32 = 0.0
+        let when: u64 = 0
+        for i in 0..n - 1 {
+            if w.marks[i].len() != w.marks[i + 1].len() { continue }
+            let far: f32 = 0.0
+            for m in 0..w.marks[i].len() { far = std.f32.max(far, w.marks[i][m].sub(w.marks[i + 1][m]).length()) }
+            if far < 1.0e-5 { continue }
+            if first is .None { first = .Some(i) }
+            last = i + 1
+            let speed = far / (times[i + 1] - times[i]).to_f32()
+            if speed > fastest {
+                fastest = speed
+                when = i
+            }
+        }
+        // There, or gone, for a moment only.
+        let since: u64 = 0
+        for i in 1..n {
+            if w.there[i] == w.there[i - 1] { continue }
+            let hidden = false
+            for q in std.num.max(since, 1) - 1..i { if cut[q] { hidden = true } }
+            if since > 0 && i - since <= BRIEFLY && !hidden {
+                warnings.push("${quote(names[k])} ${if w.there[i - 1] { "is there" } else { "is gone" }} for only ${if i - since == 1 { "one frame" } else { "${i - since} frames" }}, at ${moment_said(times[since])} s")
+                break
+            }
+            since = i
+        }
+        let .Some(start) = first else { continue }
+        movers += 1
+
+        // The worst point in each frame speaks for all of it.
+        let worst: Vec<(u64, f32, u64)> = []
+        let shaking: Option<(u64, u64, f32)> = .None
+        let slip: Option<(u64, f32)> = .None
+        let count = w.marks[start].len()
+        for m in 0..count {
+            let steps: Vec<Option<(f32, f32)>> = []
+            for i in 0..n - 1 {
+                let both = w.marks[i].len() == count && w.marks[i + 1].len() == count && w.there[i] && w.there[i + 1] && (w.seen[i] || w.seen[i + 1])
+                steps.push(if both { step_seen(views[i], w.marks[i][m], w.marks[i + 1][m]) } else { .None })
+            }
+            for x in jumps_in(steps, cut) {
+                if script.leaps(names[k], k, times[x.0], times[x.0 + 1]) { continue }
+                let known = false
+                for q in 0..worst.len() { if worst[q].0 == x.0 {
+                    known = true
+                    // All of it jumping is nothing about this one bone.
+                    if x.1 > worst[q].1 * 1.2 { worst[q] = (x.0, x.1, m) }
+                } }
+                if !known { worst.push((x.0, x.1, m)) }
+            }
+            for x in slips_in(steps, cut) { if (if slip is .Some(y) { x.1 > y.1 } else { true }) && !script.leaps(names[k], k, times[x.0], times[x.0 + 2]) { slip = .Some(x) } }
+            if shaking_in(steps, cut) is .Some(x) { if (if shaking is .Some(y) { x.1 > y.1 } else { true }) { shaking = .Some(x) } }
+        }
+        worst.sort_by() { x, y => x.0.cmp(y.0) }
+        if worst.len() > 0 {
+            let far: f32 = 0.0
+            let mark: u64 = 0
+            for x in worst { if x.1 > far {
+                far = x.1
+                mark = x.2
+            } }
+            let when: Vec<f64> = [times[x.0 + 1] for x in worst]
+            let bone = if bones[k].len() > 0 && count == bones[k].len() + 8 && mark >= 8 { bones[k][mark - 8].clone() } else { "" }
+            warnings.push("${if bone.is_empty() { "" } else { "$bone of " }}${quote(names[k])} jumps ${times_said(when)}, by up to ${share_said(far)} from one frame to the next. If that is meant, end it in a key with \"ease\": \"hold\"")
+        }
+        if slip is .Some(x) { warnings.push("${quote(names[k])} is somewhere else for only one frame, at ${moment_said(times[x.0 + 1])} s, by ${share_said(x.1)}") }
+        if shaking is .Some(x) { warnings.push("${quote(names[k])} shakes: it goes back and forth in every frame between ${moment_said(times[x.0])} and ${moment_said(times[x.0 + x.1 + 1])} s, by up to ${share_said(x.2)}") }
+
+        if out.moves.len() == MOST_MOVERS { continue }
+        let away: Vec<Vec<f64>> = []
+        let gone: Option<u64> = .None
+        for i in 0..n + 1 {
+            let here = i == n || w.seen[i]
+            if !here && gone is .None { gone = .Some(i) }
+            if here && gone is .Some(g) {
+                if away.len() < MOST_TIMES { away.push([short(times[g].to_f32()), short(times[std.num.min(i, n - 1)].to_f32())]) }
+                gone = .None
+            }
+        }
+        out.moves.push(MoverReport { object: names[k].clone(), starts: short(times[start].to_f32()), ends: short(times[last].to_f32()), fastest: precise(fastest.to_f64()), at: short(times[when].to_f32()), out_of_picture: move away })
+    }
+    if movers > out.moves.len() { out.more = .Some(movers - out.moves.len()) }
+    out
+}
+
+/// Follows everything through all frames. `start` is the world at the first of them, whose mistakes are known.
+pub fn Stage.follow_motion(mut st: Stage, script: Script, start: World, frames: u64, mut warnings: Vec<str>) -> MotionReport needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let first = script.at(0.0)
+    let r = first.render
+    let framing = st.framing(script, r.width.to_f32() / r.height.to_f32())?
+    let names: Vec<str> = [t.name.clone() for t in start.things]
+    let bones: Vec<Vec<str>> = []
+    for o in first.objects {
+        let own: Vec<str> = []
+        if o.shape is .File(f) && first.files[f].model is .Some(m) { own = [b.name.clone() for b in st.library.models[m].bones] }
+        bones.push(own)
+    }
+    let paths: Vec<Path> = [Path {} for _ in names]
+    let views: Vec<Params> = []
+    let times: Vec<f64> = []
+    let watch = Watch {}
+    for i in 0..frames {
+        // One drawing can stay for several frames.
+        let time = held(i.to_f64() / r.fps.to_f64(), script.drawings).0
+        if times.len() > 0 && times[times.len() - 1] == time { continue }
+        let s = script.at(time)
+        let w = st.pose(s)?
+        let p = w.params(s, w.view(s.camera, r.width.to_f32() / r.height.to_f32(), framing), r.width, r.height)
+        for k in 0..paths.len() {
+            let t = w.things[k]
+            let size = t.bounds.size()
+            let there = t.bounds.min.x <= t.bounds.max.x && std.f32.max(size.x, std.f32.max(size.y, size.z)) > 1.0e-5
+            paths[k].seen.push(there && direction(p, t.bounds) is .None)
+            paths[k].there.push(there)
+            paths[k].marks.push(t.marks.clone())
+        }
+        let _ = watch.see(w, time, [], false)
+        views.push(p)
+        times.push(time)
+    }
+    let out = motion_told(names, paths, views, times, script, bones, mut warnings)
+    // What is wrong from the start on was said already.
+    let old = sinking(start)
+    let sinks: Vec<(Sink, f64, f64)> = []
+    for x in watch.sinks {
+        let known = false
+        for y in old { if y.object == x.0.object && y.floor == x.0.floor { known = true } }
+        if !known { sinks.push(x) }
+    }
+    watch.sinks = move sinks
+    let misses: Vec<(u64, str, f32, f64, f64)> = []
+    for x in watch.misses {
+        let known = false
+        for m in start.things[x.0].misses { if m.bone == x.1 { known = true } }
+        if !known { misses.push(x.clone()) }
+    }
+    watch.misses = move misses
+    watch.warnings(start, mut warnings)
+    out
+}

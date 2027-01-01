@@ -1,0 +1,11 @@
+{
+  "render": {"width": 640, "height": 360, "samples": 32, "fps": 24, "duration": 6},
+  "environment": {"sky": {"sun_height": 40}},
+  "materials": {"floor": {"color": "#cfd3da"}, "brick": {"color": "#b5533c"}, "steel": {"color": "#30363d", "metallic": 1, "roughness": 0.3}},
+  "objects": [
+    {"name": "floor", "shape": "plane", "material": "floor", "scale": 40},
+    {"name": "wall", "shape": "box", "material": "brick", "scale": [0.4, 0.2, 0.2], "position": [0, 0, 2.7], "repeat": {"count": [12, 3, 27], "spacing": [0.402, 0.202, 0.2]}, "physics": {"mass": 10}},
+    {"name": "ball", "shape": "sphere", "material": "steel", "scale": 0.6, "position": [0, -4, 2.5], "physics": {"mass": 400, "velocity": [0, 12, 1]}}
+  ],
+  "camera": {"position": [5, -7, 3], "look_at": [0, 0, 1.6]}
+}

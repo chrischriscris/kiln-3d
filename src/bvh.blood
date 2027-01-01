@@ -1,0 +1,309 @@
+/// Binned-SAH BVH2. Each node holds both children's boxes, so one fetch decides both.
+namespace kiln
+
+pub const LEAF: u32 = 0x8000_0000
+const MAX_LEAF: u64 = 8
+const BINS: u64 = 16
+/// Past this depth splits are forced to halve, which keeps traversal inside its fixed stack.
+const DEEP: u64 = 36
+
+@repr(C)
+@derive(Copy)
+pub struct Node {
+    lmin: math.Vec3 = math.Vec3.ZERO
+    left: u32 = 0
+    lmax: math.Vec3 = math.Vec3.ZERO
+    right: u32 = 0
+    rmin: math.Vec3 = math.Vec3.ZERO
+    /// Set while `refit` waits for the boxes of its children. The GPU ignores it.
+    waits: u32 = 0
+    rmax: math.Vec3 = math.Vec3.ZERO
+    pad: u32 = 0
+}
+
+@inline(always)
+pub fn Node.around(n: Node) -> Box3 { Box3 { min: n.lmin, max: n.lmax }.join(Box3 { min: n.rmin, max: n.rmax }) }
+
+@derive(Copy)
+pub struct Box3 {
+    min: math.Vec3 = math.Vec3 { x: std.f32.INFINITY, y: std.f32.INFINITY, z: std.f32.INFINITY }
+    max: math.Vec3 = math.Vec3 { x: std.f32.NEG_INFINITY, y: std.f32.NEG_INFINITY, z: std.f32.NEG_INFINITY }
+}
+
+@inline(always)
+priv fn lo(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline(always)
+priv fn hi(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+@inline(always)
+pub fn Box3.join(a: Box3, b: Box3) -> Box3 {
+    Box3 {
+        min: math.Vec3 { x: lo(a.min.x, b.min.x), y: lo(a.min.y, b.min.y), z: lo(a.min.z, b.min.z) }
+        max: math.Vec3 { x: hi(a.max.x, b.max.x), y: hi(a.max.y, b.max.y), z: hi(a.max.z, b.max.z) }
+    }
+}
+@inline(always)
+pub fn Box3.add(a: Box3, p: math.Vec3) -> Box3 { a.join(Box3 { min: p, max: p }) }
+@inline(always)
+pub fn Box3.center(a: Box3) -> math.Vec3 {
+    math.Vec3 { x: (a.min.x + a.max.x) * 0.5, y: (a.min.y + a.max.y) * 0.5, z: (a.min.z + a.max.z) * 0.5 }
+}
+pub fn Box3.size(a: Box3) -> math.Vec3 { a.max.sub(a.min) }
+pub fn Box3.corner(a: Box3, i: u64) -> math.Vec3 {
+    math.Vec3 {
+        x: if i & 1 == 0 { a.min.x } else { a.max.x }
+        y: if i & 2 == 0 { a.min.y } else { a.max.y }
+        z: if i & 4 == 0 { a.min.z } else { a.max.z }
+    }
+}
+@inline(always)
+priv fn area(a: Box3) -> f32 {
+    let x = a.max.x - a.min.x
+    let y = a.max.y - a.min.y
+    let z = a.max.z - a.min.z
+    if x < 0.0 { 0.0 } else { x * y + y * z + z * x }
+}
+
+@derive(Copy)
+pub struct Prim { b: Box3, id: u32 }
+
+/// A child reference: a node index, or `LEAF | (count-1) << 28 | first`.
+priv fn leaf(first: u64, count: u64) -> u32 {
+    assert first + count <= 0x1000_0000
+    LEAF | ((count - 1).to_u32() << 28) | first.to_u32()
+}
+
+@derive(Copy)
+priv struct Bin { b: Box3 = Box3 {}, n: u32 = 0 }
+
+@derive(Copy)
+priv struct Split { cost: f32 = std.f32.INFINITY, axis: u64 = 0, at: u64 = 0 }
+
+@inline(always)
+priv fn axis_of(v: math.Vec3, axis: u64) -> f32 { if axis == 0 { v.x } else if axis == 1 { v.y } else { v.z } }
+
+@derive(Copy)
+priv struct Bounds { all: Box3 = Box3 {}, centers: Box3 = Box3 {} }
+
+priv fn bounds_of(prims: [Prim]) -> Bounds {
+    let r = Bounds {}
+    for p in prims {
+        r.all = r.all.join(p.b)
+        r.centers = r.centers.add(p.b.center())
+    }
+    r
+}
+
+@inline(always)
+priv fn bin_index(c: f32, start: f32, k: f32) -> u64 {
+    let i = ((c - start) * k).to_u64()
+    if i >= BINS { BINS - 1 } else { i }
+}
+
+priv fn best_split(prims: [Prim], c: Box3, k: math.Vec3) -> Split {
+    let bins: [Bin; 48] = [Bin {}; 48]
+    for p in prims {
+        let m = p.b.center()
+        let at: [u64; 3] = [bin_index(m.x, c.min.x, k.x), 16 + bin_index(m.y, c.min.y, k.y), 32 + bin_index(m.z, c.min.z, k.z)]
+        for i in at {
+            bins[i].b = bins[i].b.join(p.b)
+            bins[i].n += 1
+        }
+    }
+    let best = Split {}
+    for axis in 0u64..3 {
+        if axis_of(c.max, axis) <= axis_of(c.min, axis) { continue }
+        let right: [f32; 16] = [0.0; 16]
+        let b = Box3 {}
+        let n: u32 = 0
+        let i: u64 = BINS - 1
+        while i > 0 {
+            let q = bins[axis * BINS + i]
+            b = b.join(q.b)
+            n += q.n
+            right[i] = if n == 0 { std.f32.INFINITY } else { area(b) * n.to_f32() }
+            i -= 1
+        }
+        b = Box3 {}
+        n = 0
+        for s in 1..BINS {
+            let q = bins[axis * BINS + s - 1]
+            b = b.join(q.b)
+            n += q.n
+            if n == 0 { continue }
+            let cost = area(b) * n.to_f32() + right[s]
+            if cost < best.cost { best = Split { cost, axis, at: s } }
+        }
+    }
+    best
+}
+
+/// Where to cut `prims` in two, after moving them to their sides. Zero means keep them as one leaf.
+priv fn divide(mut prims: [Prim], b: Bounds, depth: u64, max_leaf: u64) -> u64 {
+    let n = prims.len()
+    if n == 1 { return 0 }
+    let ext = b.centers.size()
+    let mid: u64 = 0
+    if depth < DEEP && hi(ext.x, hi(ext.y, ext.z)) > 0.0 {
+        let scale: f32 = BINS.to_f32() * 0.9999
+        let k = math.Vec3 { x: scale / hi(ext.x, 1e-30), y: scale / hi(ext.y, 1e-30), z: scale / hi(ext.z, 1e-30) }
+        let best = best_split(prims, b.centers, k)
+        // One node visit costs about as much as two triangle tests.
+        if n <= max_leaf && n.to_f32() * area(b.all) <= best.cost + area(b.all) * 2.0 { return 0 }
+        if best.cost < std.f32.INFINITY {
+            let start = axis_of(b.centers.min, best.axis)
+            let ka = axis_of(k, best.axis)
+            let j = n
+            while mid < j {
+                if bin_index(axis_of(prims[mid].b.center(), best.axis), start, ka) < best.at { mid += 1 } else {
+                    j -= 1
+                    let t = prims[mid]
+                    prims[mid] = prims[j]
+                    prims[j] = t
+                }
+            }
+        }
+    }
+    if mid == 0 || mid == n {
+        if n <= max_leaf { return 0 }
+        mid = n / 2
+        let axis: u64 = if ext.x >= ext.y && ext.x >= ext.z { 0 } else if ext.y >= ext.z { 1 } else { 2 }
+        prims.sort_by { x, y =>
+            let cx = axis_of(x.b.center(), axis)
+            let cy = axis_of(y.b.center(), axis)
+            if cx < cy { .Less } else if cx > cy { .Greater } else { x.id.cmp(y.id) }
+        }
+    }
+    mid
+}
+
+/// Builds prims `from..to` depth first. Leaves count triangles from `first`, nodes from `base`.
+priv fn grow(mut prims: [Prim], from: u64, to: u64, b: Bounds, depth: u64, max_leaf: u64, base: u64, first: u64, mut nodes: Vec<Node>) -> u32 {
+    let cut = divide(mut prims[from..to], b, depth, max_leaf)
+    if cut == 0 { return leaf(first + from, to - from) }
+    let me = nodes.len()
+    nodes.push(Node {})
+    let mid = from + cut
+    let lb = bounds_of(prims[from..mid])
+    let rb = bounds_of(prims[mid..to])
+    let left = grow(mut prims, from, mid, lb, depth + 1, max_leaf, base, first, mut nodes)
+    let right = grow(mut prims, mid, to, rb, depth + 1, max_leaf, base, first, mut nodes)
+    nodes[me] = Node { lmin: lb.all.min, left, lmax: lb.all.max, right, rmin: rb.all.min, rmax: rb.all.max }
+    (base + me).to_u32()
+}
+
+pub struct Tree { root: u32, nodes: Vec<Node>, bounds: Box3 }
+
+/// Reorders `prims` to match the leaves. References are offset so trees can share one buffer.
+pub fn tree(mut prims: [Prim], node_base: u64, prim_base: u64, one_per_leaf: bool) -> Tree {
+    let nodes: Vec<Node> = Vec.with_capacity<Node>(prims.len() / 2 + 1)
+    let b = bounds_of(prims)
+    let n = prims.len()
+    let root = grow(mut prims, 0, n, b, 0, if one_per_leaf { 1 } else { MAX_LEAF }, node_base, prim_base, mut nodes)
+    Tree { root, nodes, bounds: b.all }
+}
+
+/// The same in the order they are in, halved over and over, which takes a fraction of the time. Rays find the way through it a
+/// lot slower, so it is for what is gone again before many of them come by.
+pub fn plain_tree(prims: [Prim], node_base: u64, prim_base: u64, one_per_leaf: bool) -> Tree {
+    let nodes: Vec<Node> = Vec.with_capacity<Node>(prims.len() + 1)
+    let (root, bounds) = halve(prims, 0, prims.len(), if one_per_leaf { 1 } else { MAX_LEAF }, node_base, prim_base, mut nodes)
+    Tree { root, nodes, bounds }
+}
+
+priv fn halve(prims: [Prim], from: u64, to: u64, max_leaf: u64, base: u64, first: u64, mut nodes: Vec<Node>) -> (u32, Box3) {
+    if to - from <= max_leaf {
+        let b = Box3 {}
+        for i in from..to { b = b.join(prims[i].b) }
+        return (leaf(first + from, to - from), b)
+    }
+    let me = nodes.len()
+    nodes.push(Node {})
+    let mid = (from + to) / 2
+    let (left, l) = halve(prims, from, mid, max_leaf, base, first, mut nodes)
+    let (right, r) = halve(prims, mid, to, max_leaf, base, first, mut nodes)
+    nodes[me] = Node { lmin: l.min, left, lmax: l.max, right, rmin: r.min, rmax: r.max }
+    ((base + me).to_u32(), l.join(r))
+}
+
+/// Below this one thread is enough.
+const GRAIN: u64 = 4096
+
+/// A stretch of the primitives that isn't divided yet, and which side of which node it goes to.
+priv struct Clump { prims: Vec<Prim>, b: Bounds, up: u64, left: bool }
+
+/// The same as `tree`, on all cores. It doesn't depend on how many there are.
+pub fn wide_tree(mut prims: Vec<Prim>, node_base: u64, prim_base: u64) -> Tree needs { std.tasks.Tasks } {
+    if prims.len() <= GRAIN * 2 { return tree(mut prims, node_base, prim_base, false) }
+    let n = prims.len()
+    let nodes: Vec<Node> = Vec.with_capacity<Node>(n / 2 + 1)
+    let all = bounds_of(prims)
+    let clumps: Vec<Clump> = [Clump { prims: prims.clone(), b: all, up: 0, left: true }]
+    let depth: u64 = 0
+    while depth < 6 {
+        let halves = std.tasks.par_map_dynamic(clumps, 1) { c =>
+            let out: Vec<Clump> = []
+            if c.prims.len() > GRAIN {
+                let own = c.prims.clone()
+                let cut = divide(mut own, c.b, depth, MAX_LEAF)
+                out.push(Clump { b: bounds_of(own[..cut]), prims: own[..cut].to_vec(), up: 0, left: true })
+                out.push(Clump { b: bounds_of(own[cut..]), prims: own[cut..].to_vec(), up: 0, left: false })
+            }
+            out
+        }
+        let next: Vec<Clump> = []
+        for i in 0..clumps.len() {
+            if halves[i].len() == 0 {
+                next.push(Clump { prims: clumps[i].prims.clone(), b: clumps[i].b, up: clumps[i].up, left: clumps[i].left })
+                continue
+            }
+            let me = nodes.len()
+            let l = halves[i][0].b.all
+            let r = halves[i][1].b.all
+            nodes.push(Node { lmin: l.min, lmax: l.max, rmin: r.min, rmax: r.max })
+            if me > 0 { nodes[clumps[i].up].hang(clumps[i].left, (node_base + me).to_u32()) }
+            for h in halves[i] { next.push(Clump { prims: h.prims.clone(), b: h.b, up: me, left: h.left }) }
+        }
+        clumps = move next
+        depth += 1
+    }
+    let starts: Vec<u64> = []
+    let sum = prim_base
+    for c in clumps {
+        starts.push(sum)
+        sum += c.prims.len()
+    }
+    let ids: Vec<u64> = [i for i in 0..clumps.len()]
+    let grown = std.tasks.par_map_dynamic(ids, 1) { i =>
+        let own = clumps[i].prims.clone()
+        let mine: Vec<Node> = Vec.with_capacity<Node>(own.len() / 2 + 1)
+        let k = own.len()
+        let root = grow(mut own, 0, k, clumps[i].b, depth, MAX_LEAF, 0, starts[i], mut mine)
+        (root, mine, own)
+    }
+    prims.clear()
+    for i in 0..clumps.len() {
+        let base = (node_base + nodes.len()).to_u32()
+        nodes[clumps[i].up].hang(clumps[i].left, rebased(grown[i].0, base))
+        for k in grown[i].1 { nodes.push(Node { lmin: k.lmin, left: rebased(k.left, base), lmax: k.lmax, right: rebased(k.right, base), rmin: k.rmin, rmax: k.rmax }) }
+        prims.append_copy(grown[i].2)
+    }
+    Tree { root: node_base.to_u32(), nodes, bounds: all.all }
+}
+
+/// Appends the nodes of a tree that was built as if it were alone, with its first triangle at `first`. Gives its root.
+pub fn plant(mut nodes: Vec<Node>, own: [Node], root: u32, first: u64, node: u64) -> u32 {
+    let base = node.to_u32()
+    let by = first.to_u32()
+    nodes.reserve(own.len())
+    for k in own { nodes.push(Node { lmin: k.lmin, left: shoved(k.left, base, by), lmax: k.lmax, right: shoved(k.right, base, by), rmin: k.rmin, rmax: k.rmax }) }
+    shoved(root, base, by)
+}
+
+@inline(always)
+priv fn shoved(child: u32, base: u32, first: u32) -> u32 { if child & LEAF != 0 { child + first } else { child + base } }
+
+priv fn Node.hang(mut n: Node, left: bool, child: u32) { if left { n.left = child } else { n.right = child } }
+
+@inline(always)
+priv fn rebased(child: u32, base: u32) -> u32 { if child & LEAF != 0 { child } else { child + base } }

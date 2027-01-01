@@ -1,0 +1,230 @@
+/// What a person set by hand. An agent leaves that alone, unless they asked it to change it. It is kept beside what was
+/// said about the scene, not in the scene, as a list of places in that.
+namespace kiln
+
+/// What can be held of a thing, as its card has it.
+const HOLDS: [str; 7] = ["Place", "Turn", "Size", "Material", "Shape", "Movement", "Everything"]
+const EVERYTHING: u64 = 6
+
+/// Where that list is for the scene at `path`.
+pub fn mine_file(memory: str, path: str) -> str needs { std.sys.Fs } {
+    // The scene itself may not have a file yet.
+    let folder = std.sys.Fs.resolve(folder_of(path)) catch { std.sys.IoError { .. } => folder_of(path) }
+    let whole = std.path.join(folder, std.path.file_name(path) ?? "")
+    std.path.join(memory, "Talks/${std.hash.fnv1a(std.bytes.of_str(whole))}.mine")
+}
+
+pub fn read_mine(file: str) -> Vec<Vec<str>> needs { std.sys.Fs } {
+    if file.is_empty() { return [] }
+    try { std.json.decode(std.text.from_utf8_lossy(std.sys.Fs.read(file)?))? } catch { _ => [] }
+}
+
+pub fn write_mine(file: str, marks: [Vec<str>]) needs { std.sys.Fs } {
+    if file.is_empty() { return }
+    if marks.len() == 0 {
+        std.sys.Fs.remove(file) catch { std.sys.IoError { .. } => {} }
+        return
+    }
+    let rows: Vec<str> = [key_of(m) for m in marks]
+    try {
+        std.sys.Fs.make_dir_all(folder_of(file))?
+        std.sys.Fs.write(file, std.bytes.of_str("[${std.text.join(rows, ", ")}]"))?
+    } catch { std.sys.IoError { .. } => {} }
+}
+
+/// Whether `path` is `whole` or something in it.
+pub fn is_within(path: [str], whole: [str]) -> bool {
+    if path.len() < whole.len() { return false }
+    for i in 0..whole.len() { if path[i] != whole[i] { return false } }
+    true
+}
+
+priv fn put_mark(mut all: Vec<Vec<str>>, p: Vec<str>) {
+    for m in all { if is_within(p, m) { return } }
+    all = [[k.clone() for k in m] for m in all if !is_within(m, p)]
+    all.push([k.clone() for k in p])
+}
+
+priv fn copied_marks(all: [Vec<str>]) -> Vec<Vec<str>> { [[k.clone() for k in m] for m in all] }
+
+priv fn is_count(k: str) -> bool { (std.num.parse_u64(k) ?? std.u64.MAX) != std.u64.MAX }
+
+/// What there is at a place of a scene. Things in lists go by their name, or by their number.
+pub fn what_is_at(doc: std.json.Value, path: [str]) -> std.json.Value {
+    let v = doc.clone()
+    for k in path {
+        let next = member(v, k)
+        if next.is_null() && v.is_array() && is_count(k) && v.at_view(std.num.parse_u64(k) ?? 0) is .Some(x) { next = x.to_owned() }
+        v = next
+    }
+    v
+}
+
+/// `marks` after hands made these changes.
+pub fn marks_after(marks: [Vec<str>], make: [Change]) -> Vec<Vec<str>> {
+    let out = copied_marks(marks)
+    for c in make {
+        let p = c.path
+        if p.is_empty() { continue }
+        let .Some(t) = c.text else {
+            out = [[k.clone() for k in m] for m in out if !is_within(m, p)]
+            continue
+        }
+        if p.len() == 3 && p[0] == "objects" && p[2] == "name" {
+            // It is the same thing under another name.
+            let new = plain_text(t)
+            out = [renamed_mark(m, p[1], new) for m in out]
+            continue
+        }
+        // A new thing is where someone wanted it. The rest of it is only what new things are like.
+        if p.len() == 2 && p[0] == "objects" { put_mark(mut out, ["objects", p[1].clone(), "position"]) } else if p.len() == 2 && p[0] == "materials" && t.starts_with("{\"like\"") {
+            continue
+        } else if p.len() > 1 || !(p[0] == "objects" || p[0] == "materials" || p[0] == "meshes" || p[0] == "animate" || p[0] == "shots") {
+            // One number of three is about all of them.
+            let n = p.len()
+            while n > 3 && is_count(p[n - 1]) { n -= 1 }
+            // Neither keys nor their curves go one by one.
+            if p[0] == "animate" { n = std.num.min(n, 2) }
+            put_mark(mut out, [k.clone() for k in p[..n]])
+        }
+    }
+    out
+}
+
+/// `marks` with what became of `from_` when it turned into `to`, for undoing that and doing it again.
+pub fn marks_turned(marks: [Vec<str>], from_: [Vec<str>], to: [Vec<str>]) -> Vec<Vec<str>> {
+    let (a, b) = ([key_of(m) for m in from_], [key_of(m) for m in to])
+    let out: Vec<Vec<str>> = [[k.clone() for k in m] for m in marks if position_of(a, key_of(m)) is .None || position_of(b, key_of(m)) is .Some(_)]
+    for m in to { if position_of(a, key_of(m)) is .None { put_mark(mut out, m) } }
+    out
+}
+
+priv fn renamed_mark(m: [str], old: str, new: str) -> Vec<str> {
+    let out: Vec<str> = [k.clone() for k in m]
+    if out.len() > 1 && out[0] == "objects" && out[1] == old { out[1] = new.clone() }
+    if out.len() > 1 && out[0] == "animate" && out[1].starts_with("objects.$old.") { out[1] = "objects.$new.${out[1][old.len() + 9..]}" }
+    out
+}
+
+/// The marks whose value isn't the same any more.
+pub fn marks_hurt(marks: [Vec<str>], was: std.json.Value, now: std.json.Value) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for m in marks {
+        let hurt = !same_value(what_is_at(was, m), what_is_at(now, m))
+        // All of a thing is also what it is made of, and how it moves.
+        if !hurt && m.len() == 2 && m[0] == "objects" {
+            let o = object_of(was, m[1])
+            for k in [("materials", "material"), ("meshes", "shape")] {
+                let n = text(o, .Null, k.1)
+                if !n.is_empty() && !same_value(child(child(was, k.0), n), child(child(now, k.0), n)) { hurt = true }
+            }
+            for d in [was.clone(), now.clone()] {
+                let tracks = child(d, "animate")
+                for k in keys_of(tracks) { if k.starts_with("objects.${m[1]}.") && !same_value(child(child(was, "animate"), k), child(child(now, "animate"), k)) { hurt = true } }
+            }
+        }
+        if hurt { out.push([k.clone() for k in m]) }
+    }
+    out
+}
+
+/// How an agent reads of a place: "cup.position", "materials.red.color".
+pub fn mark_said(m: [str]) -> str {
+    if m[0] == "objects" && m.len() > 1 { return std.text.join(m[1..].to_vec(), ".") }
+    std.text.join(m.to_vec(), ".")
+}
+
+/// What an agent has to know about all of them, or nothing.
+pub fn marks_said(marks: [Vec<str>]) -> str {
+    if marks.len() == 0 { return "" }
+    let names: Vec<str> = [mark_said(m) for m in marks]
+    if names.len() > 60 { names = names[names.len() - 60..].to_vec() }
+    "Set by the person's own hand, so leave it as it is unless they ask for it: ${std.text.join(names, ", ")}."
+}
+
+// ---- On the card of a thing.
+
+/// Which of `HOLDS` a mark belongs to for this thing, if any.
+priv fn hold_of(doc: std.json.Value, name: str, m: [str]) -> Option<u64> {
+    if m.len() < 2 { return .None }
+    if m[0] == "objects" && m[1] == name {
+        if m.len() == 2 { return .Some(EVERYTHING) }
+        return .Some(if m[2] == "position" || m[2] == "anchor" || m[2] == "on" { 0 } else if m[2] == "rotation" { 1 } else if m[2] == "scale" { 2 } else if m[2] == "material" { 3 } else if m[2] == "clip" || m[2] == "speed" { 5 } else { 4 })
+    }
+    let o = object_of(doc, name)
+    if m[0] == "materials" && m[1] == text(o, .Null, "material") { return .Some(3) }
+    if m[0] == "meshes" && m[1] == text(o, .Null, "shape") { return .Some(4) }
+    if m[0] == "animate" && m[1].starts_with("objects.$name.") { return .Some(5) }
+    .None
+}
+
+/// Whether each of `HOLDS` is held for this thing.
+pub fn held_of(doc: std.json.Value, name: str, marks: [Vec<str>]) -> Vec<bool> {
+    let out: Vec<bool> = [false for _ in HOLDS]
+    for m in marks { if hold_of(doc, name, m) is .Some(k) { out[k] = true } }
+    out
+}
+
+/// `marks` with one of `HOLDS` held or let go of.
+pub fn hold_set(doc: std.json.Value, name: str, which: u64, yes: bool, marks: [Vec<str>]) -> Vec<Vec<str>> {
+    let own = "objects"
+    let o = object_of(doc, name)
+    let whole = false
+    for m in marks { if m.len() == 2 && m[0] == own && m[1] == name { whole = true } }
+    if !yes {
+        // Letting go of all of it leaves nothing. Letting go of one part of it leaves the others.
+        let out: Vec<Vec<str>> = [[k.clone() for k in m] for m in marks if hold_of(doc, name, m) is .None || which != EVERYTHING && hold_of(doc, name, m) != .Some(which) && hold_of(doc, name, m) != .Some(EVERYTHING)]
+        if whole && which != EVERYTHING { for k in 0..EVERYTHING { if k != which { for p in paths_of_hold(o, name, k) { put_mark(mut out, p) } } } }
+        return out
+    }
+    let out = copied_marks(marks)
+    for p in paths_of_hold(o, name, which) { put_mark(mut out, p) }
+    out
+}
+
+priv fn paths_of_hold(o: std.json.Value, name: str, which: u64) -> Vec<Vec<str>> {
+    if which == EVERYTHING { return [["objects", name.clone()]] }
+    if which == 3 {
+        let m = text(o, .Null, "material")
+        return if m.is_empty() { [["objects", name.clone(), "material"]] } else { [["objects", name.clone(), "material"], ["materials", m]] }
+    }
+    if which == 4 {
+        let m = text(o, .Null, "shape")
+        return if position_of(BUILT_IN, m) is .Some(_) { [["objects", name.clone(), "shape"]] } else { [["objects", name.clone(), "shape"], ["meshes", m]] }
+    }
+    if which == 5 { return [] }
+    let field = if which == 0 { "position" } else if which == 1 { "rotation" } else { "scale" }
+    [["objects", name.clone(), field]]
+}
+
+/// For the card: what can be held, and what is.
+pub fn holds_told(doc: std.json.Value, name: str, marks: [Vec<str>]) -> str {
+    let on = held_of(doc, name, marks)
+    let rows: Vec<str> = ["{\"name\": ${quote(HOLDS[k])}, \"on\": ${on[k]}, \"id\": $k}" for k in 0..HOLDS.len() if k != 5 || on[k]]
+    "[${std.text.join(rows, ", ")}]"
+}
+
+// ---- While someone works.
+
+/// What they set by hand changed, and goes where agents find it.
+pub fn Showing.keep_mine(mut s: Showing, move marks: Vec<Vec<str>>) needs { std.sys.Fs } {
+    s.mine = move marks
+    write_mine(s.mine_at, s.mine)
+    s.stir()
+}
+
+/// They hold something, or let go of it: `held` of `HOLDS` for what is touched, or the setting that the words name.
+pub fn Showing.set_hold(mut s: Showing, e: Deed, words: str, now: u64) needs { Window, std.sys.Fs } {
+    let yes = e.x > 0.5
+    if words.is_empty() {
+        let .Some(i) = s.touched() else { return }
+        s.keep_mine(move hold_set(s.plain, s.world.things[i].name, e.held.to_u64(), yes, s.mine))
+    } else {
+        let p = path_in(words)
+        if p.is_empty() { return }
+        let next = copied_marks(s.mine)
+        if yes { put_mark(mut next, p) } else { next = [[k.clone() for k in m] for m in next if !is_within(m, p) && !is_within(p, m)] }
+        s.keep_mine(move next)
+    }
+    if s.card_out { s.show_card(now) }
+}

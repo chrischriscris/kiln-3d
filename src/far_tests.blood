@@ -1,0 +1,182 @@
+/// Work on other computers, as far as that goes without one.
+namespace kiln
+
+test "far: a computer is called by its host if nobody says otherwise" {
+    for x in [("me@192.168.0.7", "192.168.0.7"), ("ssh://me@studio.local:2222", "studio"), ("studio", "studio"), ("ssh://studio:22/", "studio")] { assert host_in(x.0) == x.1 }
+}
+
+test "far: computers are added, moved and forgotten" {
+    let k = Computers {}
+    k.add("", "me@studio")?
+    k.add("Attic", " ssh://me@10.0.0.2:2222 ")?
+    k.add("studio", "you@studio")?
+    k.chosen = "Attic"
+    let back: Computers = std.json.decode(std.json.encode(k))?
+    assert back.named("Attic")?.address == "ssh://me@10.0.0.2:2222" && back.named("studio")?.address == "you@studio" && back.computers.len() == 2
+    back.remove("Attic")
+    assert back.chosen.is_empty() && back.computers.len() == 1
+    let said = try {
+        let _ = back.named("Attic")?
+        ""
+    } catch { Usage { message } => message.clone() }
+    assert said.contains("only studio")
+    // Nothing that SSH would take for one of its options.
+    for bad in ["", " ", "-oProxyCommand=x", "me@a b"] {
+        let refused = try {
+            back.add("x", bad)?
+            false
+        } catch { Usage { .. } => true }
+        assert refused
+    }
+}
+
+test "far: what SSH says becomes a reason, and only what may pass is tried again" {
+    let c = Computer { name: "Attic", address: "me@attic" }
+    let gone = c.complaint("ssh: connect to host attic port 22: Operation timed out\n")
+    assert !gone.lasting && gone.why == "Attic can't be reached."
+    let shut = c.complaint("me@attic: Permission denied (publickey).\n")
+    assert shut.lasting && shut.why.contains("ssh-copy-id me@attic")
+    let strange = c.complaint("Host key verification failed.\n")
+    assert strange.lasting && strange.why.contains("ssh me@attic")
+    // The warning about another key ends with the same words, but means something worse.
+    let other = c.complaint("@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed.\n")
+    assert other.lasting && other.why.contains("another key")
+}
+
+test "far: a job leaves without where it belongs, and is the same one every time" {
+    let doc = parse("{\"kind\": \"film\", \"on\": \"Attic\", \"name\": \"a.mp4\", \"scene\": \"/home/me/secret/a.json\", \"out\": \"/home/me/secret/a.mp4\", \"files\": {\"b.glb\": \"x\"}, \"doc\": {\"n\": [1, null]}}")?
+    let r = parse(sent_recipe(doc))?
+    assert child(r, "out").as_str() == .Some("a.mp4") && child(r, "on").is_null() && child(r, "scene").is_null()
+    assert !r.encode().contains("secret") && child(r, "doc") == child(doc, "doc") && child(r, "files") == child(doc, "files")
+    assert job_of(sent_recipe(doc)) == job_of(sent_recipe(doc))
+}
+
+test "far: a report names the files that are here" {
+    let one = parse(moved_report("{\"ok\": true, \"video\": \"/there/Jobs/1/made/a.mp4\", \"seconds\": 3}", "/here"))?
+    assert child(one, "video").as_str() == .Some("/here/a.mp4") && child(one, "seconds").as_f64() == .Some(3.0)
+    let many = moved_report("{\"shots\": [{\"name\": \"left\", \"image\": \"/there/s-left.png\"}, {\"name\": \"top\"}]}", "/here")
+    assert many.contains("\"/here/s-left.png\"") && !many.contains("/there")
+    assert moved_report("done", "/here") == "done"
+}
+
+test "far: other computers don't wait for the graphics card of this one" {
+    let b = Board {}
+    for x in [("here", ""), ("there", "Attic"), ("too", "Attic"), ("later", "")] { b.orders.push(Order { card: Card { id: x.0.clone(), kind: "film", name: x.0.clone(), on: x.1.clone() } }) }
+    let came: Vec<str> = []
+    while b.next() is .Some(i) {
+        came.push(b.orders[i].card.id.clone())
+        b.set_state(i, "working", "")
+    }
+    came.sort()
+    assert came == ["here", "there", "too"]
+}
+
+test "far: the card says where it is made, and what holds it up" {
+    let c = Card { id: "x", kind: "film", name: "Mill.mp4", on: "Attic", state: "working", note: "Connecting to Attic" }
+    assert c.line() == "Connecting to Attic"
+    c.note = ""
+    assert c.line() == "Working on Attic"
+    c.done = 41
+    c.of = 96
+    c.left = .Some(38)
+    assert c.line() == "41 of 96 on Attic, 40 seconds left"
+    c.note = "Attic is out of reach"
+    assert c.line() == "41 of 96, Attic is out of reach"
+}
+
+test "far: only plain files are taken from there" {
+    provide { std.sys.Host } {
+        let folder = "/tmp/kiln-far-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(folder)?
+        defer std.sys.Fs.remove_tree(folder)?
+        for name in ["../a.mp4", "/etc/x", ".ssh", ""] {
+            let r = Errand { to: Computer { name: "Attic", address: "a" }, memory: folder.clone(), folder: folder.clone(), recipe: "{}", out: "$folder/a.mp4", job: "j" }
+            let (l, far) = (Line {}, Line {})
+            let e = r.heed(mut l, mut far, Word { head: parse("{\"files\": [{\"name\": ${quote(name)}, \"size\": 3}]}")? })?
+            assert e is .Some(_) && far.quiet()
+        }
+        // One that comes in two pieces, with a break in between.
+        let r = Errand { to: Computer { name: "Attic", address: "a" }, memory: folder.clone(), folder: folder.clone(), recipe: "{}", out: "$folder/out/a.mp4", job: "j" }
+        let (l, far) = (Line {}, Line {})
+        assert r.heed(mut l, mut far, Word { head: parse("{\"files\": [{\"name\": \"a.mp4\", \"size\": 3}]}")? })? is .None
+        assert r.heed(mut l, mut far, Word { head: parse("{\"file\": \"a.mp4\", \"from\": 0}")?, body: [1, 2] })? is .None
+        // The same piece again doesn't count twice.
+        assert r.heed(mut l, mut far, Word { head: parse("{\"file\": \"a.mp4\", \"from\": 0}")?, body: [1, 2] })? is .None
+        assert r.heed(mut l, mut far, Word { head: parse("{\"file\": \"a.mp4\", \"from\": 2}")?, body: [3] })? is .Some(_)
+        assert std.sys.Fs.read("$folder/out/a.mp4")? == [1u8, 2, 3]
+    }
+}
+
+test "far: a shared film is given out from its end, and nothing twice" {
+    let s = Together { front: 2 }
+    assert s.give("Attic", 10, 3) == [9, 8, 7] && s.give("Shed", 10, 2) == [6, 5]
+    s.comes(9, "Attic")
+    s.comes(9, "Attic")
+    s.comes(6, "Shed")
+    assert s.done() == 4 && s.lent == [("Attic", 1), ("Shed", 1)]
+    // Attic is gone, so what it hadn't sent is there for others. The frame at the front is being made here.
+    s.take_back("Attic")
+    assert s.give("Shed", 10, 9) == [8, 7, 4, 3] && s.give("Shed", 10, 9).is_empty()
+    // What came in counts once the front has passed it, but not twice.
+    s.front = 7
+    assert s.done() == 8
+    s.front = 10
+    assert s.done() == 10
+}
+
+test "far: the time that is left goes by all who help" {
+    let s = Together { front: 4, since: 1_000_000_000, had: 0 }
+    assert s.left(20, 2_000_000_000) is .None
+    s.comes(19, "Attic")
+    // Five frames in five seconds.
+    assert s.left(20, 6_000_000_000) == .Some(15)
+}
+
+test "far: a computer is asked for no more than keeps it busy" {
+    let r = Errand { to: Computer { name: "Attic", address: "attic" }, memory: "", folder: "", recipe: "", out: "", lends: true, since: 0 }
+    assert r.appetite(1) == 2
+    // Ten frames a second, and then one in five.
+    r.brought = 10
+    assert r.appetite(1_000_000_000) == 17
+    assert r.appetite(50_000_000_000) == 2
+    assert r.accept(parse("{\"frames\": [95, 94]}")?) && r.frames == [95, 94] && r.appetite(50_000_000_000) == 0
+    assert !r.accept(parse("{\"stop\": true}")?)
+}
+
+test "far: single frames are another job than the film, and nobody learns whose" {
+    let doc = parse("{\"kind\": \"film\", \"on\": \"all\", \"name\": \"a.mp4\", \"scene\": \"/home/me/secret/a.json\", \"out\": \"/home/me/secret/a.mp4\", \"options\": [\"--draft\"], \"doc\": {}}")?
+    let r = parse(lent_recipe(doc))?
+    assert child(r, "kind").as_str() == .Some("frames") && child(r, "out").as_str() == .Some("frames") && child(r, "options") == child(doc, "options")
+    assert !r.encode().contains("secret") && child(r, "on").is_null()
+}
+
+test "far: \"all\" means every computer, and is nobody's name" {
+    let k = Computers {}
+    let refused: u64 = 0
+    for what in [0u64, 1] { try { if what == 0 { k.add("all", "me@x")? } else { k.check(ALL)? } } catch { Usage { .. } => { refused += 1 } } }
+    assert refused == 2
+    k.add("Attic", "me@attic")?
+    k.check(ALL)?
+    k.chosen = ALL
+    k.remove("Attic")
+    assert k.chosen.is_empty()
+}
+
+test "far: a shared film needs the graphics card here too, and its card says who helps" {
+    let c = Card { id: "x", kind: "film", name: "Mill.mp4", on: "all", state: "working", done: 41, of: 96, left: .Some(5), with: ["Attic"] }
+    assert c.draws() && !c.is_away()
+    assert c.line().starts_with("41 of 96 with Attic, ") && c.line().ends_with(" left")
+    c.held = true
+    assert c.line() == "41 of 96, Attic goes on"
+    c.held = false
+    c.with = []
+    c.trouble = "Attic can't be reached."
+    assert c.line().ends_with(" left. Attic can't be reached.")
+}
+
+test "far: the report says who made how many" {
+    let r = parse(with_lenders("{\"ok\": true}", [("Attic", 9)], ""))?
+    assert child(child(r, "frames_made_elsewhere"), "Attic").as_f64() == .Some(9.0) && child(r, "trouble").is_null()
+    assert child(parse(with_lenders("{\"ok\": true}", [], "no way"))?, "trouble").as_str() == .Some("no way")
+    assert with_lenders("{\"ok\": true}", [], "") == "{\"ok\": true}"
+}

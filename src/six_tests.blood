@@ -1,0 +1,92 @@
+/// Six versions: always the same, all different, and all good scenes.
+namespace kiln
+
+const STAGE_SET: str = r##"{
+  "materials": {"clay": {"color": "#c4512d"}, "glow": {"color": "#ffffff", "emission": "#fff0dc", "emission_strength": 300}, "wood": {"like": "oak"}},
+  "meshes": {
+    "vase": {"parts": [{"name": "body", "shape": "lathe", "outline": [[0.04, 0], [0.08, 0.1], [0.05, 0.22], [0.06, 0.3]], "shell": 0.004}]},
+    "stool": {"parts": [{"name": "seat", "shape": "box", "size": [0.4, 0.4, 0.05], "material": "wood"}, {"name": "leg", "shape": "box", "size": [0.05, 0.05, 0.4], "position": [0.15, 0.15, -0.2], "mirror": "xy", "material": "wood"}]}
+  },
+  "objects": [
+    {"name": "floor", "shape": "plane", "material": "clay", "scale": 10},
+    {"name": "crate", "shape": "box", "material": "clay", "position": [0, 0, 0.5]},
+    {"name": "vase", "shape": "vase", "material": "clay", "anchor": "bottom", "position": [1, 0, 0]},
+    {"name": "stool", "shape": "stool", "position": [2, 0, 0.4]},
+    {"name": "stool 2", "shape": "stool", "position": [3, 0, 0.4]},
+    {"name": "lamp", "shape": "sphere", "material": "glow", "position": [0, 0, 3], "scale": 0.2}
+  ]
+}
+"##
+
+priv fn all_good(all: [Version], what: str, mut l: Library) needs { std.sys.Fs, std.tasks.Tasks } fails { Issue, Invalid } {
+    if all.len() != 6 { fail Issue { path: what.clone(), message: "has ${all.len()} versions" } }
+    let seen: Vec<str> = []
+    for v in all {
+        let text = edited(STAGE_SET, v.make)?.0
+        if position_of(seen, text) is .Some(_) { fail Issue { path: "$what, ${v.name}", message: "is there twice" } }
+        seen.push(text.clone())
+        let _ = open_script(parse(text)?, ".", mut l)?
+        for o in all { if o.name == v.name && o.make.len() != v.make.len() { fail Issue { path: v.name.clone(), message: "names two" } } }
+    }
+}
+
+priv fn stand_of(what: str) -> Stature { Stature { above: if what == "crate" { 0.5 } else if what == "lamp" { 0.1 } else { 0.4 }, size: math.Vec3.ONE, ground: what == "floor" } }
+
+priv fn vases(turn: u64) -> str fails { Issue } { std.text.join([v.name.clone() for v in six_of(STAGE_SET, "vase", stand_of("vase"), turn)?], "; ") }
+
+priv fn three_times(what: str) needs { std.sys.Fs, std.tasks.Tasks } fails { Issue, Invalid } {
+    // What was built once stays in there.
+    let l = Library {}
+    for turn in 0u64..3 {
+        let all = six_of(STAGE_SET, what, stand_of(what), turn)?
+        all_good(all, what, mut l)?
+        all_good(six_near(STAGE_SET, what, all[turn], stand_of(what), turn)?, "$what, closer", mut l)?
+    }
+}
+
+test "six: a floor and a lamp, all different and all good scenes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        three_times("floor")?
+        three_times("lamp")?
+    }
+}
+test "six: a box, all different and all good scenes" { provide { std.sys.Host, std.tasks.PoolTasks } { three_times("crate")? } }
+test "six: a vase, all different and all good scenes" { provide { std.sys.Host, std.tasks.PoolTasks } { three_times("vase")? } }
+test "six: a stool, all different and all good scenes" { provide { std.sys.Host, std.tasks.PoolTasks } { three_times("stool")? } }
+
+test "six: the same ones every time, and others after that" {
+    assert vases(0)? == vases(0)? && vases(0)? != vases(1)?
+}
+
+test "six: the one to stay close to comes first" {
+    let all = six_of(STAGE_SET, "crate", stand_of("crate"), 0)?
+    let near = six_near(STAGE_SET, "crate", all[2], stand_of("crate"), 0)?
+    assert near[0].name == all[2].name && edited(STAGE_SET, near[0].make)?.0.len() == edited(STAGE_SET, all[2].make)?.0.len()
+}
+
+test "six: what carries something keeps its shape and size" {
+    for v in six_of(STAGE_SET, "crate", Stature { above: 0.5, carries: true }, 0)? {
+        let o = object_of(parse(edited(STAGE_SET, v.make)?.0)?, "crate")
+        assert text(o, .Null, "shape") == "box" && child(o, "scale").is_null() && !v.make.is_empty()
+    }
+}
+
+test "six: parts that hide a thing's own material get the new one" {
+    let mill = "{\"materials\": {\"stone\": {\"color\": \"#ccc\"}, \"wood\": {\"color\": \"#630\"}}, \"meshes\": {\"mill\": {\"parts\": [{\"name\": \"tower\", \"shape\": \"box\", \"material\": \"stone\"}, {\"name\": \"axle\", \"shape\": \"box\", \"material\": \"wood\"}, {\"name\": \"blades\", \"shape\": \"box\", \"material\": \"wood\"}]}}, \"objects\": [{\"name\": \"mill\", \"shape\": \"mill\", \"material\": \"stone\"}]}"
+    let parts = child(child(child(parse(edited(mill, redressed(mill, parse(mill)?, "mill", "oak")?)?.0)?, "meshes"), "mill"), "parts")
+    let now: Vec<str> = [if parts.at_view(i) is .Some(p) { text(p, .Null, "material") } else { "" } for i in 0..parts.len()]
+    assert now == ["oak", "wood", "wood"]
+    // One without parts, or with one that shows it, needs nothing.
+    let bare = mill.replace(", \"material\": \"wood\"}, {", "}, {")
+    assert redressed(bare, parse(bare)?, "mill", "oak")?.is_empty()
+}
+
+test "six: what stands stays on its foot, and others keep their shape" {
+    let doc = parse(STAGE_SET)?
+    assert edited(STAGE_SET, stretched(doc, "crate", 1.0, 1.4, 0.5))?.0.contains("[0, 0, 0.7], \"scale\": [1, 1, 1.4]") || edited(STAGE_SET, stretched(doc, "crate", 1.0, 1.4, 0.5))?.0.contains("\"position\": [0, 0, 0.7]")
+    // Both stools are one mesh, so only one of them may change.
+    for v in six_of(STAGE_SET, "stool", stand_of("stool"), 0)? {
+        let new = parse(edited(STAGE_SET, v.make)?.0)?
+        assert child(child(new, "meshes"), "stool").encode() == child(child(doc, "meshes"), "stool").encode()
+    }
+}

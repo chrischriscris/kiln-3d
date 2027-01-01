@@ -1,0 +1,170 @@
+/// Posing by hand, drawing with the pencil, and hands on the shapes of a drawing.
+namespace kiln
+
+/// An app with one of the examples open, and that a copy of it.
+priv fn example_app(folder: str, name: str) -> (Home, Showing, Args) needs { Gpu, Window, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { GpuError, BadMesh, Usage, Issue, Invalid, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$folder/memory/Pictures")?
+    std.sys.Fs.write("$folder/It.json", std.sys.Fs.read("examples/$name.json")?)?
+    let d = Home { scenes: folder.clone(), memory: "$folder/memory", examples: "", path: "$folder/It.json" }
+    let (n, a) = d.load(d.path, "")?
+    let s = move n
+    open_gpu()?
+    s.act(Deed { kind: SIZE, x: 640.0, y: 360.0 }, 0)?
+    let _ = s.step(1)?
+    (move d, move s, move a)
+}
+
+/// Where the dot of a joint is.
+priv fn dot_of(s: Showing, bone: str, pulls: Pulls) -> (f32, f32) {
+    for d in s.dots { if d.means is .Joint { i } && s.joint_name(s.touched() ?? 0, i) == bone && s.grips[i].pulls == pulls { return (d.x, d.y) } }
+    (-1.0, -1.0)
+}
+priv fn on_screen_near(a: (f32, f32), b: (f32, f32), points: f32) -> bool { std.f32.hypot((a.0 - b.0) * 640.0, (a.1 - b.1) * 360.0) < points }
+
+test "posing: pulled hands get there, feet stay while hips move, and turns come back as they were written" {
+    let n: u64 = 0
+    for x in [-170.0f32, -60.0, 0.0, 35.0, 120.0] { for y in [-90.0f32, -80.0, 10.0, 88.0, 90.0] { for z in [-100.0f32, 0.0, 179.0] {
+        let q = turn_of(v3(x, y, z))
+        let back = degrees_of(q, v3(x, y, z))
+        assert turn_of(back).dot(q).abs() > 0.99999 && (y.abs() > 89.0 || back.sub(v3(x, y, z)).length() < 0.05)
+        n += 1
+    } } }
+    assert n == 75
+}
+
+test "posing: one key for a whole pose, on a figure and on a cut-out one" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        for (name, who, hand, hips) in [("Windmill", "friend", "right_forearm", "spine"), ("Paper walk", "pip", "near_hand", "body")] {
+            let folder = "/tmp/kiln-pose-${std.sys.Clock.now()}"
+            defer std.sys.Fs.remove_tree(folder)?
+            let (_, s0, a0) = example_app(folder, name)?
+            let (s, a) = (move s0, move a0)
+            s.take(who)
+            s.step_inside(true, true)
+            s.disturb()
+            let _ = s.step(SECOND)?
+            let from_ = dot_of(s, hand, .Limb)
+            assert from_.0 > 0.0
+            let before = s.written.clone()
+            let feet: Vec<(str, (f32, f32))> = [(s.joint_name(s.touched() ?? 0, i), (0.0f32, 0.0f32)) for i in 0..s.grips.len() if s.grips[i].pulls == .Limb]
+            for i in 0..feet.len() { feet[i].1 = dot_of(s, feet[i].0, .Limb) }
+            let to = (from_.0 + 0.02, from_.1 - 0.05)
+            drag_from(mut s, a, from_.0, from_.1, to.0, to.1, 0, 2 * SECOND)?
+            assert s.part() == hand && on_screen_near(dot_of(s, hand, .Limb), to, 1.5)
+            assert s.steps.len() == 1 && s.written != before
+            // Hips go down, and what stands stays.
+            let h = dot_of(s, hips, .Body)
+            assert h.0 > 0.0
+            drag_from(mut s, a, h.0, h.1, h.0, h.1 + 0.02, 0, 3 * SECOND)?
+            assert on_screen_near(dot_of(s, hips, .Body), (h.0, h.1 + 0.02), 1.5)
+            for f in feet { if names_one(f.0, LEGS) { assert on_screen_near(dot_of(s, f.0, .Limb), f.1, 1.5) } }
+            s.handle(Deed { kind: UNDO }, a, 4 * SECOND)?
+            s.handle(Deed { kind: UNDO }, a, 4 * SECOND)?
+            let _ = s.step(4 * SECOND)?
+            assert s.written == before && s.is_inside() && on_screen_near(dot_of(s, hand, .Limb), from_, 0.2)
+        }
+    }
+}
+
+test "pencil: rough lines, clean shapes and corners, all in one drawing" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-pencil-${std.sys.Clock.now()}"
+        defer std.sys.Fs.remove_tree(folder)?
+        let (d0, s0, a0) = flat_app(folder)?
+        let (_, s, a) = (move d0, move s0, move a0)
+        s.handle(Deed { kind: PENCIL }, a, SECOND)?
+        assert s.pencil.held
+        // Around once, and then the hand rests.
+        s.handle(Deed { kind: PRESS, x: 0.6, y: 0.5 }, a, SECOND)?
+        for i in 1u64..80 {
+            let t = i.to_f32() / 78.0 * 2.0 * std.f32.PI
+            s.handle(Deed { kind: DRAG, x: 0.5 + 0.1 * std.f32.cos(t) * (1.0 + 0.03 * std.f32.sin(3.0 * t)), y: 0.5 + 0.1 * 16.0 / 9.0 * std.f32.sin(t) }, a, SECOND + i * 10_000_000)?
+        }
+        s.rest_on_ink(3 * SECOND)
+        assert s.pencil.neat is .Some(.Oval { .. })
+        s.handle(Deed { kind: RELEASE, x: 0.6, y: 0.5 }, a, 3 * SECOND)?
+        let _ = s.step(3 * SECOND)?
+        let o = first_shape(s, "drawing")
+        assert text(o, .Null, "shape") == "ellipse" && s.scene.objects.len() == 1
+        // Four corners, and the first one again.
+        for p in [(0.2f32, 0.2f32), (0.3, 0.2), (0.3, 0.4), (0.2, 0.4), (0.201, 0.201)] {
+            s.handle(Deed { kind: PRESS, x: p.0, y: p.1 }, a, 4 * SECOND)?
+            s.handle(Deed { kind: TAP, x: p.0, y: p.1 }, a, 4 * SECOND)?
+        }
+        assert !s.pencil.corners && s.scene.objects.len() == 1 && child(child(child(s.plain, "meshes"), "drawing"), "drawing").len() == 2
+        // Down with it, and there is the drawing. Then each shape by itself.
+        s.handle(Deed { kind: BACK }, a, 5 * SECOND)?
+        assert !s.pencil.held && s.touched() == .Some(0)
+        let _ = s.step(5 * SECOND)?
+        s.handle(Deed { kind: PRESS, x: 0.25, y: 0.3 }, a, 5 * SECOND)?
+        s.handle(Deed { kind: TAP, x: 0.25, y: 0.3 }, a, 5 * SECOND)?
+        assert s.is_inside() && s.part() == "shape"
+        s.disturb()
+        let _ = s.step(5 * SECOND)?
+        // A corner goes elsewhere, and shows there before the hand lets go.
+        let (n, was) = (s.dots.len(), s.written.clone())
+        assert n == 5
+        s.handle(Deed { kind: PRESS, x: 0.2, y: 0.2 }, a, 6 * SECOND)?
+        s.handle(Deed { kind: DRAG, x: 0.1, y: 0.1 }, a, 6 * SECOND)?
+        let _ = s.step(6 * SECOND)?
+        assert s.written == was && s.dot_under(0.1, 0.1) is .Some(_) && s.hit(0.13, 0.15, 6 * SECOND)? is .Some(_)
+        s.handle(Deed { kind: RELEASE, x: 0.1, y: 0.1 }, a, 6 * SECOND)?
+        assert s.written != was
+        // Undone, it is where it was, also in the picture.
+        s.handle(Deed { kind: UNDO }, a, 7 * SECOND)?
+        let _ = s.step(7 * SECOND)?
+        assert s.written == was && s.hit(0.13, 0.15, 7 * SECOND)? is .None && s.hit(0.25, 0.3, 7 * SECOND)? is .Some(_) && s.part() == "shape"
+        // It moves by its middle, over time, together with a colour.
+        s.attend_panels(Deed { kind: KEY, held: SET_GOING }, "", a, 8 * SECOND)?
+        assert s.time == 2.0
+        let _ = s.step(8 * SECOND)?
+        drag_from(mut s, a, 0.25, 0.3, 0.75, 0.3, 0, 9 * SECOND)?
+        s.handle(Deed { kind: SET, held: ROW_FILL, x: 1.0, y: 0.0, dx: 0.0, dy: 1.0 }, a, 10 * SECOND)?
+        let group = shape_group("drawing", "shape")
+        assert members_of(s.plain, group).len() == 2 && marks_of(s.plain, group).len() == 2
+        s.go_to(1.0, 11 * SECOND)
+        let _ = s.step(11 * SECOND)?
+        assert s.hit(0.5, 0.22, 11 * SECOND)? is .Some(_) && s.hit(0.22, 0.22, 11 * SECOND)? is .None
+        // Taking it out takes its movement along.
+        s.handle(Deed { kind: DELETE, held: 1 }, a, 12 * SECOND)?
+        assert child(s.plain, "animate").is_null() && child(child(child(s.plain, "meshes"), "drawing"), "drawing").len() == 1 && s.touched() == .Some(0)
+        while s.steps.len() > 0 { s.handle(Deed { kind: UNDO }, a, 13 * SECOND)? }
+        assert s.scene.objects.len() == 0
+    }
+}
+
+test "shapes: a copy that shares its drawing gets its own while a hand is still at it" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-shared-${std.sys.Clock.now()}"
+        defer std.sys.Fs.remove_tree(folder)?
+        std.sys.Fs.make_dir_all("$folder/memory/Pictures")?
+        std.sys.Fs.write("$folder/It.json", std.bytes.of_str(r##"{"look": {"style": "flat"}, "camera": {"flat": true, "from": "front", "look_at": [0, 0, 0], "tall": 2},
+  "meshes": {"d": {"drawing": [{"name": "back", "shape": "rect", "size": 0.5, "fill": "#ff0000"}, {"name": "dot", "shape": "ellipse", "size": 0.2, "fill": "#0000ff"}]}},
+  "objects": [{"name": "a", "shape": "d", "position": [-0.8, 0, 0]}, {"name": "b", "shape": "d", "position": [0.8, 0, 0]},
+    {"name": "elsewhere", "shape": "box", "material": "m", "position": [9, 0, 0], "physics": {}}], "materials": {"m": {}}}"##))?
+        let d = Home { scenes: folder.clone(), memory: "$folder/memory", examples: "", path: "$folder/It.json" }
+        let (n, a0) = d.load(d.path, "")?
+        let (s, a) = (move n, move a0)
+        open_gpu()?
+        s.act(Deed { kind: SIZE, x: 640.0, y: 360.0 }, 0)?
+        let _ = s.step(1)?
+        s.take("b")
+        s.step_inside(true, false)
+        s.pick_part("back", .None)
+        s.disturb()
+        let _ = s.step(SECOND)?
+        let at = spot_of(s, v3(1.0, 0.0, 0.2))
+        let to = spot_of(s, v3(1.0, 0.0, 0.7))
+        s.handle(Deed { kind: PRESS, x: at.0, y: at.1 }, a, SECOND)?
+        s.handle(Deed { kind: DRAG, x: to.0, y: to.1 }, a, SECOND)?
+        let _ = s.step(SECOND)?
+        let other = spot_of(s, v3(-0.6, 0.0, 0.7))
+        assert s.hit(to.0, to.1, SECOND)? is .Some(_) && s.hit(other.0, other.1, SECOND)? is .None
+        s.handle(Deed { kind: RELEASE, x: to.0, y: to.1 }, a, SECOND)?
+        let _ = s.step(SECOND)?
+        assert s.hit(to.0, to.1, SECOND)? is .Some(_) && s.hit(other.0, other.1, SECOND)? is .None && child(s.plain, "meshes").len() == 2
+        s.handle(Deed { kind: UNDO }, a, 2 * SECOND)?
+        let _ = s.step(2 * SECOND)?
+        assert s.hit(to.0, to.1, SECOND)? is .None && child(s.plain, "meshes").len() == 1
+    }
+}

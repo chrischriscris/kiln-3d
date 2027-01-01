@@ -1,0 +1,15 @@
+/.blood/
+/kiln
+/kiln-linux-*
+__pycache__/
+*.png
+*.pfm
+*.mp4
+/Kiln.app/
+/examples/*.jpg
+/native/gnome/sys/
+/kiln-*.tar.gz
+!/linux/*.png
+node_modules/
+/bench/duel/out/
+/bench/duel/public/

@@ -1,0 +1,250 @@
+/// Physics against what the books say.
+namespace kiln
+
+pub fn level_at(x: f32, y: f32, z: f32) -> Stand { Stand { turn: math.Quat.IDENTITY, at: v3(x, y, z) } }
+
+/// A pile with a floor 40 m across, whose top is at 0.
+pub fn floor_only(friction: f32) -> Pile {
+    let w = Pile {}
+    let f = w.add_still(0, level_at(0.0, 0.0, -0.5), friction, 0.0)
+    w.hulls.push(cuboid(v3(20.0, 20.0, 0.5)))
+    w.add_shell(f, .Solid { hull: 0 })
+    move w
+}
+
+/// Something free, with a density of 500 kg/m³. Gives its number.
+pub fn Pile.toss(mut w: Pile, move h: Hull, s: Stand, friction: f32, bounce: f32) -> u64 {
+    let h = move h
+    let t = h.heft()
+    let b = w.add_still(w.rigids.len().to_u32() + 1, s, friction, bounce)
+    w.hulls.push(move h)
+    w.add_shell(b, .Solid { hull: (w.hulls.len() - 1).to_u32() })
+    w.rigids[b.to_u64()].weigh(t, t.volume * 500.0)
+    b.to_u64()
+}
+
+pub fn Pile.run(mut w: Pile, seconds: f64) needs { std.tasks.Tasks } { for _ in 0..(seconds * BEATS.to_f64() + 0.5).to_u64() { w.go() } }
+
+test "tumble: falls as fast as anything does, and bounces as high as it should" {
+    provide { std.tasks.PoolTasks } {
+        let w = floor_only(0.6)
+        let b = w.toss(ball(math.Vec3.ZERO, 0.1), level_at(0.0, 0.0, 5.1), 0.6, 0.8)
+        w.run(1.0)
+        // 5 m take 1.0096 s, and after one second there are 4.905 of them done.
+        assert (w.moves[b].at.z - 0.195).abs() < 0.03
+        let top: f32 = 0.0
+        for _ in 0u64..180 {
+            w.go()
+            if w.moves[b].vel.z > 0.0 { top = std.f32.max(top, w.moves[b].at.z - 0.1) }
+        }
+        assert (top - 3.2).abs() < 0.12
+        assert w.hits.len() == 1 && (w.hits[0].speed - 9.9).abs() < 0.12
+        w.run(20.0)
+        assert w.rests() && (w.moves[b].at.z - 0.1).abs() < 0.001
+    }
+}
+
+test "tumble: a tower stands still, and a taller one too" {
+    provide { std.tasks.PoolTasks } {
+        for many in [10u64, 25u64] {
+            let w = floor_only(0.6)
+            let all: Vec<u64> = [w.toss(cuboid(v3(0.25, 0.25, 0.25)), level_at(0.0, 0.0, 0.25 + i.to_f32() * 0.5), 0.6, 0.0) for i in 0..many]
+            w.run(4.0)
+            assert w.rests()
+            let m = w.moves[all[many - 1]]
+            assert std.f32.sqrt(m.at.x * m.at.x + m.at.y * m.at.y) < 0.003
+            assert (m.at.z - (0.25 + (many - 1).to_f32() * 0.5)).abs() < 0.0015 * many.to_f32()
+        }
+    }
+}
+
+test "tumble: slides on a slope if that is steeper than its friction, and no faster than it should" {
+    provide { std.tasks.PoolTasks } {
+        // Leaning gravity is a slope. At a friction of 0.5 it holds up to 26.6 degrees.
+        for degrees in [24.0f32, 30.0f32] {
+            let w = floor_only(0.5)
+            let b = w.toss(cuboid(v3(0.2, 0.2, 0.05)), level_at(0.0, 0.0, 0.05), 0.5, 0.0)
+            let (s, c) = std.f32.sin_cos(degrees * std.f32.PI / 180.0)
+            w.gravity = v3(9.81 * s, 0.0, -9.81 * c)
+            w.run(2.0)
+            let far = w.moves[b].at.x
+            if degrees < 26.0 { assert far.abs() < 0.002 } else { assert (far - 0.5 * 9.81 * (s - 0.5 * c) * 4.0).abs() < 0.03 }
+        }
+    }
+}
+
+test "tumble: a ball and a barrel roll down, and stop on the flat" {
+    provide { std.tasks.PoolTasks } {
+        let (s, c) = std.f32.sin_cos(5.0 * std.f32.PI / 180.0)
+        // How much of the pull goes into turning differs: 5/7 is left for a ball and 2/3 for a barrel.
+        for round in [true, false] {
+            let w = floor_only(0.6)
+            let shape = if round { ball(math.Vec3.ZERO, 0.2) } else { spindle(0.2, 0.2, 0.3) ?? fail Usage { message: "nothing" } }
+            let lying = if round { math.Quat.IDENTITY } else { math.Quat.from_rotation_x(1.5707964) }
+            let b = w.toss(move shape, Stand { turn: lying, at: v3(0.0, 0.0, 0.2) }, 0.6, 0.0)
+            w.gravity = v3(9.81 * s, 0.0, -9.81 * c)
+            w.run(1.0)
+            let want = 0.5 * 9.81 * s * (if round { 5.0 / 7.0 } else { 2.0 / 3.0 })
+            // The floor gives in a little under it, which takes three hundredths of its weight away.
+            let less = 0.5 * 9.81 * 0.03 * (if round { 5.0 / 7.0 } else { 2.0 / 3.0 })
+            assert (w.moves[b].at.x - want + less).abs() < want * 0.06
+            assert w.moves[b].at.y.abs() < 0.02
+            w.gravity = v3(0.0, 0.0, -9.81)
+            w.run(40.0)
+            assert w.rests() && w.moves[b].at.x > 0.4 && w.moves[b].at.x < 1.5
+        }
+    }
+}
+
+test "tumble: something led along wakes what sleeps in its way" {
+    provide { std.tasks.PoolTasks } {
+        let w = floor_only(0.6)
+        let b = w.toss(cuboid(v3(0.1, 0.1, 0.1)), level_at(0.0, 0.0, 0.1), 0.6, 0.0)
+        let top = w.toss(cuboid(v3(0.1, 0.1, 0.1)), level_at(0.0, 0.0, 0.3), 0.6, 0.0)
+        let foot = w.add_still(77, level_at(-1.0, 0.0, 0.1), 0.6, 0.0)
+        w.hulls.push(cuboid(v3(0.05, 0.05, 0.05)))
+        w.add_shell(foot, .Solid { hull: (w.hulls.len() - 1).to_u32() })
+        w.run(1.0)
+        assert w.rests()
+        w.moves[foot.to_u64()].vel = v3(1.0, 0.0, 0.0)
+        w.run(1.5)
+        assert w.moves[b].at.x > 0.6 && w.moves[top].at.x.abs() > 0.05
+    }
+}
+
+test "tumble: a pendulum keeps its time, and a chain nearly its length" {
+    provide { std.tasks.PoolTasks } {
+        let w = Pile {}
+        let top = w.add_still(0, level_at(0.0, 0.0, 3.0), 0.6, 0.0)
+        let b = w.toss(ball(math.Vec3.ZERO, 0.05), level_at(0.1, 0.0, 2.005), 0.6, 0.0)
+        w.ties.push(Tie { a: top, b: b.to_u32(), how: .Rope, on_a: math.Vec3.ZERO, on_b: math.Vec3.ZERO, long: 1.0 })
+        // One metre takes 2.006 s to come back.
+        let back: Vec<f32> = []
+        let was = w.moves[b].at.x
+        for i in 0u64..720 {
+            w.go()
+            let x = w.moves[b].at.x
+            if was < 0.0 && x >= 0.0 { back.push(i.to_f32() / BEATS.to_f32()) }
+            was = x
+            assert (w.moves[b].at.distance(v3(0.0, 0.0, 3.0)) - 1.0).abs() < 0.004
+        }
+        assert back.len() >= 2 && (back[1] - back[0] - 2.006).abs() < 0.04
+
+        let c = Pile {}
+        let hook = c.add_still(0, level_at(0.0, 0.0, 5.0), 0.6, 0.0)
+        let last = hook
+        for i in 0u64..20 {
+            let k = c.toss(cuboid(v3(0.1, 0.02, 0.02)), level_at(0.1 + i.to_f32() * 0.2, 0.0, 5.0), 0.6, 0.0).to_u32()
+            c.rigids[k.to_u64()].family = 7
+            c.ties.push(Tie { a: last, b: k, how: .Ball, on_a: v3(if i == 0 { 0.0 } else { 0.1 }, 0.0, 0.0), on_b: v3(-0.1, 0.0, 0.0) })
+            last = k
+        }
+        for _ in 0u64..600 {
+            c.go()
+            let m = c.moves[last.to_u64()]
+            assert m.at.add(m.turn.mul_vec3(v3(0.1, 0.0, 0.0))).distance(v3(0.0, 0.0, 5.0)) < 4.1
+        }
+    }
+}
+
+test "tumble: light links with something heavy on them swing smoothly, and no slower" {
+    provide { std.tasks.PoolTasks } {
+        // Held out level and let go, like a wrecking ball: 5 kg on links of 48 g.
+        let c = Pile {}
+        let last = c.add_still(0, level_at(0.0, 0.0, 5.0), 0.6, 0.0)
+        let links: Vec<u64> = []
+        for i in 0u64..10 {
+            let heavy = i == 9
+            let k = c.toss(if heavy { ball(math.Vec3.ZERO, 0.1337) } else { cuboid(v3(0.12, 0.01, 0.02)) }, level_at(if heavy { 2.3 } else { 0.12 + i.to_f32() * 0.24 }, 0.0, 5.0), 0.6, 0.0)
+            c.rigids[k].family = 7
+            c.ties.push(Tie { a: last, b: k.to_u32(), how: .Ball, on_a: v3(if i == 0 { 0.0 } else { 0.12 }, 0.0, 0.0), on_b: v3(if heavy { -0.14 } else { -0.12 }, 0.0, 0.0) })
+            last = k.to_u32()
+            links.push(k)
+        }
+        let (early, late, fastest) = (0.0f32, 0.0f32, 0.0f32)
+        for t in 0u64..480 {
+            c.go()
+            let p: Vec<math.Vec3> = [c.moves[k].at for k in links]
+            let along = p[8].sub(p[0]).normalize_or_zero()
+            for i in 1u64..8 {
+                let z = p[i - 1].add(p[i + 1]).sub(p[i].scale(2.0))
+                let off = z.sub(along.scale(z.dot(along))).length()
+                if t < 60 { early = std.f32.max(early, off) }
+                // At the ends of a swing it hangs loose, and may bend.
+                if t >= 240 && p[9].z < 3.5 { late = std.f32.max(late, off) }
+            }
+            fastest = std.f32.max(fastest, c.moves[links[9]].vel.length())
+        }
+        // It falls 2.3 m, which is 6.7 m/s.
+        if late > early || late > 0.02 || (fastest - 6.72).abs() > 0.2 { std.test.fail_msg("bent by $early m at first and by $late m later, and $fastest m/s") }
+    }
+}
+
+test "tumble: a door turns about its hinge only, and as far as it may" {
+    provide { std.tasks.PoolTasks } {
+        let w = Pile {}
+        let wall = w.add_still(0, level_at(0.0, 0.0, 0.0), 0.6, 0.0)
+        let d = w.toss(cuboid(v3(0.4, 0.02, 1.0)), level_at(0.4, 0.0, 1.0), 0.6, 0.0)
+        w.ties.push(Tie { a: wall, b: d.to_u32(), how: .Hinge, on_a: v3(0.0, 0.0, 1.0), on_b: v3(-0.4, 0.0, 0.0), least: 0.0, most: 1.5707964 })
+        w.moves[d].spin = v3(0.0, 0.0, 2.0)
+        w.moves[d].vel = v3(0.0, 0.8, 0.0)
+        let far: f32 = 0.0
+        for _ in 0u64..360 {
+            w.go()
+            let x = w.moves[d].turn.mul_vec3(math.Vec3.X)
+            far = std.f32.max(far, x.y)
+            assert x.z.abs() < 0.01 && x.x > -0.05 && w.moves[d].at.z > 0.99
+        }
+        assert far > 0.99
+    }
+}
+
+test "tumble: nothing gets through a thin wall, however fast" {
+    provide { std.tasks.PoolTasks } {
+        let w = floor_only(0.6)
+        let f = w.add_still(1, level_at(2.0, 0.0, 1.0), 0.6, 0.0)
+        w.hulls.push(cuboid(v3(0.01, 1.0, 1.0)))
+        w.add_shell(f, .Solid { hull: 1 })
+        let l = Luck { state: 5 }
+        for i in 0u64..12 {
+            let b = w.toss(if i % 2 == 0 { ball(math.Vec3.ZERO, 0.03) } else { cuboid(v3(0.03, 0.02, 0.03)) }, level_at(-1.0, -0.8 + i.to_f32() * 0.14, 1.0), 0.6, 0.3)
+            w.moves[b].vel = v3(40.0 + l.next() * 80.0, 0.0, 0.0)
+            w.moves[b].spin = l.way().scale(20.0)
+        }
+        for _ in 0u64..60 {
+            let was: Vec<f32> = [m.at.x for m in w.moves]
+            w.go()
+            // Around it is fine.
+            for i in 2..w.moves.len() { if was[i] < 2.0 && w.moves[i].at.x >= 2.0 { assert w.moves[i].at.y.abs() > 0.9 || w.moves[i].at.z > 1.9 } }
+        }
+    }
+}
+
+test "tumble: the same every time" {
+    provide { std.tasks.PoolTasks } {
+        let ends: Vec<Vec<Motion>> = []
+        for _ in 0u64..2 {
+            let w = floor_only(0.6)
+            let l = Luck { state: 11 }
+            for i in 0u64..60 {
+                let p = Stand { turn: l.turn(), at: v3(l.next() - 0.5, l.next() - 0.5, 0.5 + i.to_f32() * 0.25) }
+                let _ = w.toss(if i % 3 == 0 { ball(math.Vec3.ZERO, 0.12) } else { cuboid(v3(0.1, 0.1 + l.next() * 0.1, 0.1)) }, p, 0.6, 0.1)
+            }
+            w.run(3.0)
+            ends.push([m for m in w.moves])
+        }
+        for i in 0..ends[0].len() { assert ends[0][i].at == ends[1][i].at && ends[0][i].turn == ends[1][i].turn }
+    }
+}
+
+test "tumble: what falls flat lands flat" {
+    provide { std.tasks.PoolTasks } {
+        let w = floor_only(0.6)
+        let tall = w.toss(cuboid(v3(0.1, 0.1, 0.5)), level_at(0.0, 0.0, 1.2), 0.6, 0.2)
+        let long = w.toss(cuboid(v3(0.5, 0.1, 0.05)), level_at(3.0, 0.0, 2.0), 0.6, 0.6)
+        w.run(4.0)
+        assert w.rests()
+        assert (w.moves[tall].at.z - 0.5).abs() < 0.002 && w.moves[tall].at.x.abs() < 0.001 && w.moves[tall].at.y.abs() < 0.001
+        assert w.moves[long].turn.mul_vec3(math.Vec3.X).distance(math.Vec3.X) < 0.002
+    }
+}

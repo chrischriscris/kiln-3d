@@ -1,0 +1,145 @@
+/// Every detail: what a scene has to set, and what typing something does to the text.
+namespace kiln
+
+const SET_TABLE: str = r##"{
+  "render": {"samples": 64},
+  "camera": {"look_at": "cup", "frame": ["cup", "jug"]},
+  "environment": {"color": "#808080"},
+  "materials": {
+    "clay": {"color": "#c4512d", "roughness": 0.5},
+    "wood": {"like": "oak", "tint": "#ffeedd"}
+  },
+  "meshes": {"mug": {"parts": [{"name": "body", "shape": "cylinder", "size": [0.1, 0.1, 0.12]}, {"name": "handle", "shape": "torus", "blend": 0.01, "material": "wood"}]}},
+  "objects": [
+    {"name": "cup", "shape": "box", "material": "clay", "position": [0, 0.5, 1]},
+    {"name": "jug", "shape": "mug", "material": "clay", "scale": [1, 2, 3], "on": "cup"},
+    {"name": "shelf", "shape": "box", "material": "wood"}
+  ],
+  "lights": [{"type": "sun", "power": 3}],
+  "animate": {"objects.cup.position": {"0s": [0, 0, 1], "1s": {"value": [1, 0, 1], "ease": "in"}}}
+}
+"##
+
+priv fn chapters_for(subject: [str]) -> Vec<Chapter> fails { Issue } { details_of(parse(SET_TABLE)?, parse(SCHEMA)?, subject, Abilities {}) }
+
+priv fn one_of(all: [Chapter], path: str) -> Setting fails { Issue } {
+    for c in all { for s in c.all { if std.text.join(s.path, ".") == path { return Setting { path: [k.clone() for k in s.path], name: s.name.clone(), kind: s.kind.clone(), value: s.value.clone(), unit: s.unit.clone(), choices: s.choices.clone(), set: s.set, needed: s.needed, round: s.round, low: s.low, high: s.high, moves: s.moves, find: s.find.clone() } } } }
+    fail Issue { path: path.clone(), message: "isn't there" }
+}
+
+/// The scene after someone typed that.
+priv fn typed_in(subject: [str], path: str, words: str) -> str fails { Issue } {
+    let doc = parse(SET_TABLE)?
+    let s = one_of(details_of(doc, parse(SCHEMA)?, subject, Abilities {}), path)?
+    edited(SET_TABLE, set_to(SET_TABLE, doc, subject, s, written_for(s, words)?)?)?.0
+}
+
+/// Every field that the format has under `s`, wherever it is.
+priv fn fields_under(s: std.json.Value, mut out: Vec<str>) {
+    let props = child(s, "properties")
+    for k in keys_of(props) {
+        let f = child(props, k)
+        put_once(mut out, k)
+        fields_under(f, mut out)
+        fields_under(child(f, "items"), mut out)
+        fields_under(child(f, "additionalProperties"), mut out)
+    }
+}
+
+test "details: a thing has every field of the format" {
+    let root = parse(SCHEMA)?
+    let shown: Vec<str> = []
+    // With a sky and one of each part switched on, nothing is left that can't be reached.
+    let doc = parse(r##"{"environment": {"sky": {}, "fog": {}}, "materials": {"m": {"layers": [{"name": "l", "pattern": "noise"}]}}, "lights": [{"type": "sun"}],
+        "meshes": {"x": {"bones": {"b": {"at": [0, 0, 0]}}, "clips": {"c": {}}, "morphs": {"n": {}}, "parts": [{"name": "p", "shape": "box", "bumps": {"height": 1}, "repeat": {}, "around": {}}]}, "y": {"file": "a.glb"}},
+        "objects": [{"name": "o", "shape": "x", "material": "m", "bones": {"b": {}}, "repeat": {}, "blend": {"c": 1}, "morphs": {"n": 1}, "physics": {"joints": [{"type": "hinge"}, {"type": "spring"}]}}, {"name": "q", "shape": "y"}]}"##)?
+    for subject in ["objects.o", "objects.q", "lights.0", "camera"] {
+        for c in details_of(doc, root, split_path(subject), Abilities {}) { for s in c.all { for k in s.path { put_once(mut shown, k) } } }
+    }
+    let wanted: Vec<str> = []
+    for section in ["render", "camera", "environment", "materials", "objects", "lights", "physics"] { fields_under(part(root, section), mut wanted) }
+    let missing: Vec<str> = [w.clone() for w in wanted if position_of(shown, w) is .None]
+    if missing.len() > 0 { fail Issue { path: std.text.join(missing, ", "), message: "can't be set in the window" } }
+}
+
+test "details: what is written, and what counts otherwise" {
+    let all = chapters_for(["objects", "cup"])?
+    let at = one_of(all, "objects.cup.position")?
+    assert at.kind == "three" && at.value == "0\t0.5\t1" && at.unit == "m" && at.set && at.moves
+    let turn = one_of(all, "objects.cup.rotation")?
+    assert turn.value == "0\t0\t0" && !turn.set && turn.unit == "°"
+    assert one_of(all, "objects.cup.material")?.value == "clay" && position_of(one_of(all, "objects.cup.material")?.choices, "marble") is .Some(_)
+    assert one_of(all, "materials.clay.color")?.value == "#c4512d"
+    // Those of the whole scene can be found from here.
+    assert one_of(all, "render.samples")?.value == "64" && one_of(all, "camera.look_at")?.value == "cup"
+    // What oak brings along shows, but the scene doesn't say it.
+    let shelf = chapters_for(["objects", "shelf"])?
+    let oak = one_of(shelf, "materials.wood.like")?
+    assert oak.value == "oak" && oak.set
+    let layers: Vec<str> = [c.name.clone() for c in shelf if c.about == "Layer of Wood"]
+    assert layers.len() > 0
+    assert one_of(chapters_for(["lights", "0"])?, "lights.0.power")?.unit == "W"
+    let jug = chapters_for(["objects", "jug"])?
+    assert one_of(jug, "meshes.mug.parts.handle.blend")?.value == "0.01" && one_of(jug, "materials.wood.tint")?.set
+    // By the names that other programs have for it.
+    assert one_of(jug, "meshes.mug.parts.body.round")?.find.contains("bevel")
+}
+
+test "details: what someone types" {
+    assert measured_as("30 cm", "m") == .Some(0.3) && measured_as("-1,5", "m") == .Some(-1.5) && measured_as("7cm", "m") == .Some(0.07) && measured_as("1e-3", "") == .Some(0.001)
+    assert measured_as("30 cm", "°") is .None && measured_as("tall", "m") is .None && measured_as("", "m") is .None && measured_as("50%", "") == .Some(0.5)
+    let cup: Vec<str> = ["objects", "cup"]
+    assert typed_in(cup, "objects.cup.rotation", "0\t0\t45°")?.contains("1], \"rotation\": [0, 0, 45]}")
+    assert typed_in(cup, "objects.cup.scale", "20 cm")? != SET_TABLE
+    assert typed_in(cup, "objects.cup.scale", "1, 2, 3")?.contains("\"scale\": [1, 2, 3]")
+    assert typed_in(cup, "objects.cup.anchor", "bottom")?.contains("\"anchor\": \"bottom\"")
+    assert typed_in(cup, "camera.look_at", "0, 0, 1")?.contains("\"look_at\": [0, 0, 1]")
+    assert typed_in(cup, "camera.look_at", "jug")?.contains("\"look_at\": \"jug\"")
+    // Left empty, it is as if nobody had said anything.
+    assert typed_in(cup, "render.samples", "")?.contains("\"render\": {}")
+    assert typed_in(cup, "render.exposure", "auto")?.contains("{\"samples\": 64, \"exposure\": \"auto\"}")
+    assert typed_in(cup, "environment.sky", "true")?.contains("\"sky\": {}")
+    let bad = try { typed_in(cup, "objects.cup.shape", "")? } catch { Issue { message, .. } => message.clone() }
+    assert bad == "can't be left out"
+    let odd = try { typed_in(cup, "objects.cup.position", "0\t0\thigh")? } catch { Issue { message, .. } => message.clone() }
+    assert odd == "“high” isn't a length, such as 30 cm"
+    // A key of a movement keeps its curve.
+    assert typed_in(cup, "animate.objects.cup.position.1s.value", "2\t0\t1")? == SET_TABLE.replace("[1, 0, 1]", "[2, 0, 1]")
+}
+
+test "details: a material that others wear gets a copy" {
+    let out = typed_in(["objects", "cup"], "materials.clay.roughness", "0.1")?
+    assert out.contains("\"clay\": {\"color\": \"#c4512d\", \"roughness\": 0.5}") && out.contains("\"cup clay\": {\"color\": \"#c4512d\", \"roughness\": 0.1}")
+    // One layer of a ready-made material, without writing down the others.
+    let doc = parse(SET_TABLE)?
+    let shelf: Vec<str> = ["objects", "shelf"]
+    let all = details_of(doc, parse(SCHEMA)?, shelf, Abilities {})
+    let grain = ""
+    for c in all { if c.about == "Layer of Wood" && grain.is_empty() { grain = c.all[0].path[3].clone() } }
+    let s = one_of(all, "materials.wood.layers.$grain.amount")?
+    let new = parse(edited(SET_TABLE, set_to(SET_TABLE, doc, ["lights", "0"], s, written_for(s, "0.25")?)?)?.0)?
+    assert child(child(child(new, "materials"), "wood"), "layers").encode() == "[{\"name\":\"$grain\",\"amount\":0.25}]"
+    assert child(dress_up(new)?, "materials").encode().contains("\"amount\":0.25")
+}
+
+test "details: another name goes everywhere" {
+    let out = typed_in(["objects", "cup"], "objects.cup.name", "beaker")?
+    assert !out.contains("\"cup\"") && !out.contains("objects.cup.")
+    assert out.contains("\"on\": \"beaker\"") && out.contains("[\"beaker\", \"jug\"]") && out.contains("\"look_at\": \"beaker\"") && out.contains("\"objects.beaker.position\": {\"0s\"")
+    let taken = try { typed_in(["objects", "cup"], "objects.cup.name", "jug")? } catch { Issue { message, .. } => message.clone() }
+    assert taken == "there is a Jug already"
+}
+
+test "details: as a command, and by dragging" {
+    let all = chapters_for(["objects", "cup"])?
+    assert command_for("My cup.json", one_of(all, "render.samples")?) == .Some("kiln render 'My cup.json' --set render.samples=64")
+    assert command_for("a.json", one_of(all, "objects.cup.position")?) == .Some("kiln render a.json --set 'objects.cup.position=[0, 0.5, 1]'")
+    assert command_for("a.json", one_of(all, "materials.clay.color")?) == .Some("kiln render a.json --set 'materials.clay.color=#c4512d'")
+    let rough = one_of(all, "materials.clay.roughness")?
+    assert nudged(rough, 20.0) == "0.6" && nudged(rough, 9000.0) == "1" && nudged(one_of(all, "render.samples")?, 10.0) == "70"
+}
+
+test "details: a size that slides never gets to nothing" {
+    let s = Setting { path: ["objects", "cup", "scale"], name: "Scale", kind: "any", value: "0.5" }
+    assert nudged(s, 100.0) == "1" && nudged(s, -100.0) == "0.25"
+}

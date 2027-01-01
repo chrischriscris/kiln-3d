@@ -1,0 +1,1169 @@
+/// Hands on things: touching one, dragging it, its knobs and its card. What a drag means is worked out here, and
+/// `touch.blood` turns it into changes to the text. While hands move, the changes only show. When they let go, the file
+/// has them.
+namespace kiln
+
+/// The thing that is touched. It goes by its name, since others may come and go.
+pub struct Touch {
+    name: str
+    /// Whether the card shows numbers.
+    numbers: bool = false
+    /// How large it was when the card came out: the middle of the slider.
+    size: f64 = 1.0
+    /// The materials its card offers, and one that was added only to try it.
+    offers: Vec<str> = []
+    tried: Option<str> = .None
+    /// Where its light comes from, and the scene that this was true for.
+    lit: Option<(str, str)> = .None
+    /// Whether one is at its shapes or its joints, which of those it is, the one in hand, and a point of that.
+    inside: bool = false
+    bones: bool = false
+    part: str = ""
+    knot: Option<Nub> = .None
+    /// Of a model: which copy of the part, how far its parts are spread out to see them all, and whether changes are
+    /// for every thing that has this model.
+    copy: u64 = 0
+    apart: f32 = 0.0
+    every: bool = false
+}
+
+/// Something to undo or do again.
+pub struct Step {
+    name: str
+    object: str
+    make: Vec<Change>
+    /// For what an agent did, in which of its turns, and the text before that.
+    turn: u64 = 0
+    base: str = ""
+    /// What was set by hand after what it takes back, and before that.
+    mine: Option<(Vec<Vec<str>>, Vec<Vec<str>>)> = .None
+}
+
+/// Changes that show, but aren't in the file yet.
+pub struct Trial { name: str, object: str, make: Vec<Change>, since: u64 }
+
+@derive(Copy, Eq)
+pub enum Grasp { Look, Move, Turn, Size, Key, Sun, Shape, Joint, Ink, Part }
+
+/// A drag.
+pub struct Pull {
+    how: Grasp
+    /// Where it began.
+    x: f32
+    y: f32
+    name: str = ""
+    /// The middle of the foot of the thing as it was, how far it reaches, and what it turns around.
+    foot: math.Vec3 = math.Vec3.ZERO
+    extent: math.Vec3 = math.Vec3.ONE
+    pivot: math.Vec3 = math.Vec3.ZERO
+    /// What it was taken from: the camera, and what one sees without the thing.
+    p: Params
+    without: Params
+    seen: Vec<First> = []
+    /// How high each thing starts.
+    low: Vec<f32> = []
+    /// Where the foot is in the picture, from the pointer.
+    off_x: f32 = 0.0
+    off_y: f32 = 0.0
+    /// How high what it stands on is, there and now. None for what floats.
+    from_: f32 = 0.0
+    ground: Option<f32> = .None
+    /// How far it is moved so far.
+    by: math.Vec3 = math.Vec3.ZERO
+    /// How far it is turned so far, and the last direction to the pointer.
+    degrees: f32 = 0.0
+    last: f32 = 0.0
+    /// For the sun, whether it left its way, and whether it is the real one and not that on the dial.
+    free: bool = false
+    real: bool = false
+    /// For a shape in a drawing, and for a joint.
+    shape: Option<ShapePull> = .None
+    joint: Option<JointPull> = .None
+    /// For a part of a model.
+    chunk: Option<ChunkPull> = .None
+}
+
+pub const ROW_COLOR: u32 = 1
+pub const ROW_GLOSS: u32 = 2
+pub const ROW_SIZE: u32 = 3
+pub const ROW_GLOW: u32 = 4
+/// Three each for place, turn and size.
+pub const ROW_NUMBERS: u32 = 10
+/// One for each text of a drawing, then the letters, and how words arrive.
+pub const ROW_WORDS: u32 = 30
+pub const ROW_FONT: u32 = 40
+pub const ROW_ARRIVAL: u32 = 41
+pub const ROW_FALLS: u32 = 42
+pub const ROW_HANGS: u32 = 43
+pub const ROW_LIT: u32 = 44
+/// Colours come without an end. This long without a new one is the end.
+const COLOR_NANOS: u64 = 600_000_000
+/// How near one has to be to a knob, and how far beside a small thing still counts, in points.
+const REACH: f32 = 18.0
+const BESIDE: f32 = 7.0
+const BALL_PIXELS: u32 = 96
+const MOST_STEPS_BACK: u64 = 500
+
+priv fn empty_box(b: Box3) -> bool { b.min.x > b.max.x }
+
+/// The direction to a place in the picture. Places go from 0 to 1.
+pub fn way_to(p: Params, x: f32, y: f32) -> math.Vec3 { if p.flat != 0 { p.cam_fwd } else { p.cam_fwd.add(p.cam_right.scale(x * 2.0 - 1.0)).add(p.cam_up.scale(1.0 - y * 2.0)) } }
+
+/// Where one looks from for that. Only without perspective does it depend on the place.
+pub fn eye_at(p: Params, x: f32, y: f32) -> math.Vec3 { if p.flat != 0 { p.cam_pos.add(p.cam_right.scale(x * 2.0 - 1.0)).add(p.cam_up.scale(1.0 - y * 2.0)) } else { p.cam_pos } }
+
+/// The way from a point to the camera.
+pub fn to_eye(p: Params, at: math.Vec3) -> math.Vec3 { if p.flat != 0 { p.cam_fwd.neg() } else { p.cam_pos.sub(at) } }
+
+/// Where that direction meets a plane, if it does so in front of the camera and not in the far distance.
+pub fn meets(p: Params, x: f32, y: f32, at: math.Vec3, normal: math.Vec3) -> Option<math.Vec3> {
+    let d = way_to(p, x, y)
+    let slope = d.dot(normal)
+    if slope.abs() < 0.01 * d.length() { return .None }
+    let eye = eye_at(p, x, y)
+    let t = at.sub(eye).dot(normal) / slope
+    if t <= 0.0 { .None } else { .Some(eye.add(d.scale(t))) }
+}
+
+/// Where a point is in the picture, from 0 to 1.
+pub fn place_of(p: Params, at: math.Vec3) -> Option<(f32, f32)> {
+    let q = p
+    q.width = 1
+    q.height = 1
+    project(q, at)
+}
+
+pub fn Showing.touched(s: Showing) -> Option<u64> {
+    let .Some(t) = s.touch else { return .None }
+    let .Some(i) = object_index(s.plain, t.name) else { return .None }
+    if i < s.world.things.len() { .Some(i) } else { .None }
+}
+
+/// Whether a thing is around the camera or under everything, rather than in front of one.
+pub fn Showing.surrounds(s: Showing, i: u64, now: u64) -> bool {
+    let b = s.world.things[i].bounds
+    let c = s.view(now).position
+    s.world.things[i].is_plane || c.x > b.min.x && c.y > b.min.y && c.z > b.min.z && c.x < b.max.x && c.y < b.max.y && c.z < b.max.z
+}
+
+/// What a finger means: the thing under it, or a small one right beside.
+pub fn Showing.under(s: Showing, x: f32, y: f32, now: u64) -> Option<u64> needs { Gpu } fails { GpuError } {
+    let r = BESIDE * s.density
+    let (rx, ry) = (r / s.width.to_f32(), r / s.height.to_f32())
+    let n: u32 = 15
+    let all = look(s.params(s.view(now), s.width, s.height).part_of(x - rx, y - ry, x + rx, y + ry, n, n))?
+    let best: Option<u64> = .None
+    let far: f32 = 1.0e9
+    let middle = all[(n / 2 * n + n / 2).to_u64()]
+    if middle.object != NOTHING { best = .Some(middle.object.to_u64()) }
+    if best is .Some(i) && !s.surrounds(i, now) { return best }
+    for k in 0..all.len() {
+        if all[k].object == NOTHING || s.surrounds(all[k].object.to_u64(), now) { continue }
+        let (dx, dy) = ((k % n.to_u64()).to_f32() - 7.0, (k / n.to_u64()).to_f32() - 7.0)
+        if dx * dx + dy * dy < far && dx * dx + dy * dy <= 49.0 {
+            far = dx * dx + dy * dy
+            best = .Some(all[k].object.to_u64())
+        }
+    }
+    best
+}
+
+pub fn Showing.hide_card(mut s: Showing) needs { Window } {
+    if s.card_out { Window.card([], if s.touch is .Some(_) { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0) }
+    s.card_out = false
+}
+
+pub fn Showing.unmark(mut s: Showing) needs { Window } {
+    Window.outline([], 0, 0, 0.0, 0.0, 0.0, 0.0)
+    Window.knobs([])
+    if s.course.drawn { Window.way([], -1) }
+    s.course.drawn = false
+    s.course.keys = []
+    s.knobs = []
+    if s.dots.len() > 0 { Window.dots([], []) }
+    s.dots = []
+    s.marked = false
+}
+
+pub fn Showing.let_go(mut s: Showing) needs { Window } {
+    s.leave_six()
+    s.course.picked = ""
+    s.touch = .None
+    s.stir()
+    Window.card([], 0.0, 0.0, 0.0, 0.0)
+    s.card_out = false
+    s.unmark()
+}
+
+pub fn Showing.take(mut s: Showing, name: str) needs { Window } {
+    // Only one of them can be in hand.
+    if s.pencil.held { s.lay_down() }
+    let numbers = if s.touch is .Some(t) { t.numbers } else { s.digits }
+    s.touch = .Some(Touch { name: name.clone(), numbers, size: first_size(s.plain, name) })
+    if s.subject.len() > 0 && s.subject[0] == "sounds" { s.subject = ["objects", name.clone()] }
+    // It may never get a card, if every detail is out.
+    Window.card([], 1.0, 0.0, 0.0, 0.0)
+    s.card_out = false
+    s.marked = false
+    s.stir()
+}
+
+priv fn first_size(doc: std.json.Value, name: str) -> f64 { as_list(child(object_of(doc, name), "scale"), 1.0)[0] }
+
+/// After something else changed the scene.
+pub fn Showing.follow_touch(mut s: Showing) needs { Window } {
+    s.stir()
+    if s.touch is .None { return }
+    if s.touched() is .None { s.let_go() }
+    if s.is_inside() && !s.poses() && !s.has_part() { s.pick_part("", .None) }
+    s.marked = false
+    if s.card_out { s.show_card(s.moved) }
+}
+
+// ---- Trying changes, and keeping them.
+
+/// Puts the changes in the scene without saving them.
+pub fn Showing.redraft(mut s: Showing, make: [Change], now: u64) {
+    let patches: Vec<Patch> = [Patch { path: c.path.clone(), text: if c.text is .Some(t) { t.clone() } else { "null" } } for c in make]
+    let doc = try { dress_up(patched(s.plain, patches)?)? } catch { Issue { .. } => return }
+    if s.film is .Some(_) {
+        s.cutter.draft = .Some(move doc)
+        s.moved = now
+        s.stir()
+        s.disturb()
+        return
+    }
+    s.relight = true
+    let doc = s.spread_text(move doc)
+    let issues: Vec<Issue> = []
+    if s.job.script.tracks.len() > 0 { s.job.script.tracks = read_tracks(doc, s.job.script.root, mut issues) }
+    s.job.script.doc = move doc
+    s.slices.owed = true
+    // A sky takes longer than there is while the sun moves.
+    if s.dial is .Some(_) { s.stage.hurried = true }
+    s.stage.coarse = s.roughly
+    s.posed = false
+    s.moved = now
+    s.stir()
+    s.disturb()
+}
+
+/// Shows what `make` does, until it is kept or dropped. It starts from the scene as it is saved, never from an earlier try.
+pub fn Showing.try_out(mut s: Showing, name: str, object: str, move make: Vec<Change>, now: u64) {
+    s.pin(make, now)
+    s.redraft(make, now)
+    s.trial = .Some(Trial { name: name.clone(), object: object.clone(), make: move make, since: now })
+}
+
+/// The scene's camera may follow what moves. The person's eyes don't, unless it is the camera that they change.
+priv fn Showing.pin(mut s: Showing, make: [Change], now: u64) {
+    if s.film is .Some(_) { return }
+    for c in make { if c.path.len() > 0 && c.path[0] == "camera" { return } }
+    if s.own is .None {
+        s.own = .Some(s.view(now))
+        s.pinned = true
+    }
+    s.flight = .None
+}
+
+/// Whoever looks from the same place as the scene's camera again looks through that.
+priv fn Showing.unpin(mut s: Showing) needs { Window } {
+    let .Some(v) = s.own else { return }
+    if v.position.sub(s.camera.position).length() + v.look_at.sub(s.camera.look_at).length() < 1.0e-4 {
+        s.own = .None
+        Window.away(0)
+    } else if s.pinned { Window.away(1) }
+    s.pinned = false
+}
+
+pub fn Showing.drop_trial(mut s: Showing, now: u64) needs { Window } {
+    if s.trial is .None { return }
+    s.trial = .None
+    s.redraft([], now)
+    s.unpin()
+}
+
+/// Whether this scene has a file that can take changes.
+priv fn file_of(a: Args) -> Option<str> { if a.words[1] == "-" || a.words[1].ends_with(".glb") { .None } else { .Some(a.words[1].clone()) } }
+
+/// Changes the scene for good. Gives what takes that back, or none if it can't be, and then says why.
+priv fn Showing.rewrite(mut s: Showing, name: str, make: [Change], a: Args) -> Option<Vec<Change>> needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let was = s.written.clone()
+    let problem: str = try {
+        // Someone else may have written to it a moment ago, and that stays.
+        let fresh = if file_of(a) is .Some(f) && std.sys.Fs.exists(f)? { std.text.from_utf8_lossy(std.sys.Fs.read(f)?) } else { was.clone() }
+        let (now, back) = edited(fresh, make)?
+        s.take_in(now, a, false)?
+        s.note_guest(was, fresh)
+        if file_of(a) is .Some(f) {
+            // A link stays a link, and the file keeps its rights.
+            let there = std.sys.Fs.exists(f)?
+            if !there { std.sys.Fs.make_dir_all(folder_of(f))? }
+            std.os.replace_file(if there { std.sys.Fs.resolve(f)? } else { f }, std.bytes.of_str(now), .RenameOnly)?
+            if s.sources.len() > 0 { s.sources[0] = source(f) }
+        }
+        return .Some(back)
+    } catch {
+        Usage { message } => message.clone()
+        Issue { path, message, suggestion } => Issue { path, message, suggestion }.text()
+        Invalid { issues } => issues[0].text()
+        BadMesh { path, message } => "$path $message"
+        std.sys.IoError { path, .. } => "$path can't be read"
+        std.os.Errno { .. } => "${a.words[1]} can't be written"
+    }
+    if s.written != was { s.take_in(was, a, false) catch { _ => {} } }
+    Window.note(std.bytes.of_str("${name}: $problem"))
+    .None
+}
+
+pub fn Showing.tell_steps(s: Showing) needs { Window } {
+    Window.steps(std.bytes.of_str(if s.steps.len() > 0 { s.steps[s.steps.len() - 1].name } else { "" }), std.bytes.of_str(if s.undone.len() > 0 { s.undone[s.undone.len() - 1].name } else { "" }))
+}
+
+/// Remembers how to undo what an agent did. All of one turn is one step, unless hands did something in between.
+pub fn Showing.note_guest(mut s: Showing, was: str, now: str) needs { Window } {
+    if s.guest.is_empty() || was == now { return }
+    let base = was.clone()
+    let n = s.steps.len()
+    if n > 0 && s.steps[n - 1].turn == s.guest_turn {
+        base = s.steps[n - 1].base.clone()
+        s.steps.truncate(n - 1)
+    }
+    let make = way_back(now, base)
+    if make.len() > 0 { s.steps.push(Step { name: s.guest.clone(), object: "", make: move make, turn: s.guest_turn, base }) }
+    if s.steps.len() > MOST_STEPS_BACK { let _ = s.steps.remove(0) catch { std.NotFound { .. } => return } }
+    s.undone.clear()
+    s.tell_steps()
+}
+
+/// Makes a change that hands are done with, and remembers how to undo it.
+pub fn Showing.make(mut s: Showing, name: str, object: str, make: [Change], a: Args, now: u64) -> bool needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    if make.len() == 0 {
+        s.unpin()
+        return true
+    }
+    s.pin(make, now)
+    let back = s.rewrite(name, make, a)
+    if back is .Some(b) {
+        let held = marks_after(s.mine, make)
+        s.steps.push(Step { name: name.clone(), object: object.clone(), make: b.clone(), mine: .Some((copied_marks(held), copied_marks(s.mine))) })
+        s.keep_mine(move held)
+        if s.steps.len() > MOST_STEPS_BACK { let _ = s.steps.remove(0) catch { std.NotFound { .. } => return true } }
+        s.undone.clear()
+        s.news.push(name.clone())
+        s.tell_steps()
+    } else { s.redraft([], now) }
+    s.moved = now
+    s.disturb()
+    s.unpin()
+    s.follow_touch()
+    back is .Some(_)
+}
+
+/// Keeps what is being tried, if it is `sure` or no more is coming.
+pub fn Showing.settle_trial(mut s: Showing, a: Args, now: u64, sure: bool) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails {} {
+    let ripe = if s.trial is .Some(t) { sure || s.pull is .None && now >= t.since + COLOR_NANOS } else { false }
+    if !ripe { return }
+    let .Some(t) = s.trial.take() else { return }
+    let _ = s.make(t.name, t.object, t.make, a, now)
+}
+
+/// Undoes the last step, or does it again.
+priv fn Showing.step_back(mut s: Showing, again: bool, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    s.settle_trial(a, now, true)
+    let last = (if again { s.undone.pop()? } else { s.steps.pop()? }) catch { std.NotFound { .. } => return }
+    s.pin(last.make, now)
+    if s.rewrite(if again { "Redo" } else { "Undo" }, last.make, a) is .Some(b) {
+        let other = Step { name: last.name.clone(), object: last.object.clone(), make: move b }
+        if last.mine is .Some(m) {
+            s.keep_mine(move marks_turned(s.mine, m.0, m.1))
+            other.mine = .Some((copied_marks(m.1), copied_marks(m.0)))
+        }
+        s.news.push("${if again { "Redo" } else { "Undo" }} ${last.name}")
+        if again { s.steps.push(move other) } else { s.undone.push(move other) }
+        if s.touch is .Some(t) && t.name != last.object && object_index(s.plain, last.object) is .Some(_) { s.take(last.object) }
+        s.moved = now
+        s.disturb()
+    }
+    s.unpin()
+    s.tell_steps()
+    s.follow_touch()
+}
+
+// ---- Dragging.
+
+/// How exact a place has to be, in digits behind the point: a thousandth of the thing.
+priv fn places_for(extent: math.Vec3) -> u32 {
+    let long = std.f32.max(extent.x, std.f32.max(extent.y, extent.z))
+    std.f32.clamp(std.f32.round(3.0 - std.f32.log10(std.f32.max(long, 1.0e-6))), 1.0, 6.0).to_u32()
+}
+
+/// Whether hands may move, turn and size it in the picture, or why not.
+pub fn Showing.stuck(s: Showing, i: u64) -> Option<str> {
+    if s.scene.objects[i].on is .Some(_) { return .Some("${said(s.world.things[i].name)} goes along with ${said(text(object_of(s.plain, s.world.things[i].name), .Null, "on").replace(".", ", "))}, so it can't be dragged") }
+    .None
+}
+
+/// Takes the thing out of the picture for a moment, to see what is behind it and below it.
+priv fn Showing.look_without(mut s: Showing, i: u64, mut q: Pull) needs { Gpu, std.sys.Fs, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    let bare = s.job.script.at(s.time)
+    for k in 0..bare.objects.len() {
+        // What rides on it goes along with it.
+        let j = k
+        let hops: u64 = 0
+        while j != i && bare.objects[j].on is .Some(h) && hops < 64 {
+            j = h.object
+            hops += 1
+        }
+        if j == i { bare.objects[k].scale = math.Vec3.ZERO }
+    }
+    let w = s.stage.pose(bare)?
+    s.stage.send(w)?
+    s.unsent = true
+    let small = std.f32.min(640.0 / std.num.max(s.width, s.height).to_f32(), 1.0)
+    q.without = w.params(bare, s.view(s.moved).in_shape(s.job.width.to_f32() / s.job.height.to_f32(), s.aspect()), std.num.max((s.width.to_f32() * small).to_u32(), 1), std.num.max((s.height.to_f32() * small).to_u32(), 1))
+    q.seen = look(q.without)?
+    q.low = [t.bounds.min.z for t in w.things]
+    let down = q.p
+    down.flat = 0
+    down.cam_pos = q.foot.add(math.Vec3.Z.scale(q.extent.z * 0.5))
+    down.cam_fwd = math.Vec3.NEG_Z
+    down.cam_right = v3(1.0e-4, 0.0, 0.0)
+    down.cam_up = v3(0.0, 1.0e-4, 0.0)
+    down.width = 1
+    down.height = 1
+    down.across = 1
+    let f = look(down)?[0]
+    // Standing a little in or over it still counts.
+    if f.object != NOTHING && (f.p.z - q.foot.z).abs() < q.extent.z * 0.03 + 0.005 {
+        q.ground = .Some(f.p.z)
+        q.from_ = f.p.z
+    }
+}
+
+/// Finds out what a drag that starts here is about.
+priv fn Showing.grasp(mut s: Showing, e: Deed, now: u64) -> Pull needs { Gpu, Window, std.sys.Fs, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    let p = s.params(s.view(now), s.width, s.height)
+    let q = Pull { how: .Look, x: e.x, y: e.y, p, without: p }
+    if s.playing is .None && (s.grasp_sun(mut q, e.x, e.y) || s.grasp_key(mut q, e.x, e.y, now)?) {
+        s.hide_card()
+        return q
+    }
+    let .Some(i) = s.touched() else { return q }
+    if s.surrounds(i, now) || s.playing is .Some(_) { return q }
+    if s.is_inside() {
+        let whose = if s.poses() { pose_group(s.plain, s.world.things[i].name) } else if drawing_of(s.plain, s.world.things[i].name) is .Some(d) { shape_group(d.0, s.part()) } else { part_group(text(object_of(s.plain, s.world.things[i].name), .Null, "shape"), s.part()) }
+        s.settle_moment(whose, now)?
+        let plain = false
+        if s.has_pieces_out() { return q }
+        if s.has_parts_out() { plain = !s.grasp_chunk(mut q, i, e, now)? && one_piece(s.plain, s.world.things[i].name) } else
+        // Beside all of that, a hand goes around it as everywhere.
+        if s.poses() { let _ = s.grasp_joint(mut q, i, e, now)? } else { let _ = s.grasp_shape(mut q, i, e, now)? }
+        s.hide_card()
+        // A plain shape as a whole goes where a hand takes it, as any other thing.
+        if !plain { return q }
+    }
+    if s.knobs.len() > 0 {
+        for k in 0u64..2 {
+            let (dx, dy) = ((s.knobs[k * 2] - e.x) * s.width.to_f32(), (s.knobs[k * 2 + 1] - e.y) * s.height.to_f32())
+            if std.f32.sqrt(dx * dx + dy * dy) < REACH * s.density { q.how = if k == 0 { .Turn } else { .Size } }
+        }
+    }
+    if q.how == .Look {
+        if s.under(e.x, e.y, now)? != .Some(i) { return q }
+        if s.stuck(i) is .Some(why) {
+            Window.note(std.bytes.of_str(why))
+            return q
+        }
+        if s.grasp_flying(mut q, e.x, e.y, now) {
+            s.hide_card()
+            return q
+        }
+        q.how = .Move
+    }
+    if s.back_to_start(i, now)? {
+        p = s.params(s.view(now), s.width, s.height)
+        q.p = p
+        q.without = p
+    }
+    let b = s.world.things[i].bounds
+    q.name = s.world.things[i].name.clone()
+    q.foot = v3(b.center().x, b.center().y, b.min.z)
+    q.extent = b.size()
+    let at = s.scene.objects[i].position
+    // Most things turn around their own middle. One whose middle is far outside doesn't.
+    q.pivot = if (at.x - q.foot.x).abs() < q.extent.x * 0.3 && (at.y - q.foot.y).abs() < q.extent.y * 0.3 { at } else { q.foot }
+    let .Some(f) = place_of(p, q.foot) else {
+        q.how = .Look
+        return q
+    }
+    q.off_x = f.0 - e.x
+    q.off_y = f.1 - e.y
+    if q.how == .Move { s.look_without(i, mut q)? }
+    if q.how == .Turn && turns_flat(p, s.plain, q.name) { q.last = clock_way(p, e.x, e.y, b.center()) } else if q.how == .Turn && meets(p, e.x, e.y, q.foot, math.Vec3.Z) is .Some(m) { q.last = std.f32.atan2(m.y - q.pivot.y, m.x - q.pivot.x) }
+    s.hide_card()
+    q
+}
+
+/// Where the foot of a thing goes for this pointer.
+priv fn Pull.goal(mut q: Pull, x: f32, y: f32, upright: bool) -> math.Vec3 {
+    let (fx, fy) = (x + q.off_x, y + q.off_y)
+    if q.p.frontal() { return q.goal_in_front(fx, fy, upright) }
+    let now = q.foot.add(q.by)
+    if upright {
+        // Straight up and down, but not through what is below.
+        let facing = v3(q.p.cam_fwd.x, q.p.cam_fwd.y, 0.0).normalize_or_zero()
+        let .Some(m) = meets(q.p, fx, fy, now, if facing.length() > 0.5 { facing } else { q.p.cam_up.normalize_or_zero() }) else { return q.by }
+        let z = m.z - q.foot.z
+        if q.ground is .Some(g) { z = std.f32.max(z, g - q.from_) }
+        return v3(q.by.x, q.by.y, z)
+    }
+    let far = q.foot.sub(q.p.cam_pos).length() * 8.0
+    let standing = q.ground is .Some(g) && (q.by.z - (g - q.from_)).abs() < 1.0e-4
+    if standing && fx >= 0.0 && fx < 1.0 && fy >= 0.0 && fy < 1.0 {
+        let w = q.without
+        let f = q.seen[(fy * w.height.to_f32()).to_u64() * w.width.to_u64() + (fx * w.width.to_f32()).to_u64()]
+        if f.object != NOTHING && f.n.z > 0.7 && meets(q.p, fx, fy, f.p, f.n) is .Some(m) && m.sub(q.p.cam_pos).length() < far {
+            q.ground = .Some(m.z)
+            return v3(m.x - q.foot.x, m.y - q.foot.y, m.z - q.from_)
+        }
+        // At the side of something it stands in front of that, not in it.
+        let side = v3(f.n.x, f.n.y, 0.0).normalize_or_zero()
+        if f.object != NOTHING && f.n.z.abs() <= 0.7 && f.p.sub(q.p.cam_pos).length() < far {
+            let m = f.p.add(side.scale((side.x * q.extent.x).abs() * 0.5 + (side.y * q.extent.y).abs() * 0.5))
+            let z = q.low[f.object.to_u64()]
+            q.ground = .Some(z)
+            return v3(m.x - q.foot.x, m.y - q.foot.y, z - q.from_)
+        }
+    }
+    let level = if standing { q.foot.add(v3(0.0, 0.0, q.by.z)) } else { now }
+    if (way_to(q.p, fx, fy).normalize_or_zero().z).abs() > 0.06 {
+        if meets(q.p, fx, fy, level, math.Vec3.Z) is .Some(m) && m.sub(q.p.cam_pos).length() < far { return v3(m.x - q.foot.x, m.y - q.foot.y, q.by.z) }
+        return q.by
+    }
+    // Seen from the side, there is only left and right.
+    let facing = v3(q.p.cam_fwd.x, q.p.cam_fwd.y, 0.0).normalize_or_zero()
+    let .Some(m) = meets(q.p, fx, fy, now, facing) else { return q.by }
+    v3(m.x - q.foot.x, m.y - q.foot.y, q.by.z)
+}
+
+/// Goes on with a drag, now at `e`.
+priv fn Showing.pull_on(mut s: Showing, mut q: Pull, e: Deed, now: u64) needs { Gpu, Window } fails { GpuError } {
+    let shift = e.held & 1 == 1
+    let places = places_for(q.extent)
+    match q.how {
+        // Straight in front of drawings there is nothing to go around.
+        .Look => s.act(Deed { kind: if shift != q.p.frontal() { SLIDE } else { TURN }, x: q.x, y: q.y, dx: e.dx, dy: e.dy }, now)?
+        .Move => {
+            q.by = q.goal(e.x, e.y, shift)
+            s.try_out("Move ${said(q.name)}", q.name, narrowed(moved_by(s.plain, q.name, q.by, places), s.key_moment()), now)
+        }
+        .Key => s.pull_key(mut q, e, now)
+        .Shape => s.pull_shape(mut q, e, now)
+        .Joint => s.pull_joint(mut q, e, now)
+        .Part => s.pull_chunk(mut q, e, now)
+        .Ink => s.pull_ink(q, e, now)
+        .Sun => s.pull_sun(mut q, e, now)
+        .Turn if turns_flat(q.p, s.plain, q.name) => s.pull_clock(mut q, e, if shift { 15.0 } else { 0.0 }, now)
+        .Turn => {
+            // Around its foot, or by how far the hand went if that is seen from the side.
+            if (way_to(q.p, e.x, e.y).normalize_or_zero().z).abs() > 0.12 && meets(q.p, e.x, e.y, q.foot, math.Vec3.Z) is .Some(m) {
+                let to = std.f32.atan2(m.y - q.pivot.y, m.x - q.pivot.x)
+                let d = (to - q.last) * 180.0 / std.f32.PI
+                q.degrees += d - 360.0 * std.f32.round(d / 360.0)
+                q.last = to
+            } else { q.degrees += e.dx * 180.0 }
+            let make = spun_by(s.plain, q.name, q.degrees.to_f64(), if shift { 15.0 } else { 0.0 })
+            if q.pivot == q.foot {
+                let at = s.scene_place(q.name).sub(q.pivot)
+                let turn = math.Quat.from_rotation_z(q.degrees * std.f32.PI / 180.0)
+                for c in moved_by(s.plain, q.name, turn.mul_vec3(at).sub(at), places) { make.push(c.clone()) }
+            }
+            s.try_out("Turn ${said(q.name)}", q.name, narrowed(move make, s.key_moment()), now)
+        }
+        .Size => {
+            // The knob stays under the hand, unless one looks from above and there is no room for that.
+            let f = place_of(q.p, q.foot) ?? (q.x, q.y + 0.2)
+            let high = std.f32.max(f.1 - q.y, 0.12)
+            s.resize(q.name, std.f32.clamp((high + q.y - e.y) / high, 0.02, 50.0).to_f64(), q.foot, places, now)
+        }
+    }
+}
+
+/// Where the text says a thing is, for things that aren't on others.
+pub fn Showing.scene_place(s: Showing, name: str) -> math.Vec3 {
+    if track_of(s.plain, name, "position") is .Some(_) { return if s.touched() is .Some(i) { s.scene.objects[i].position } else { math.Vec3.ZERO } }
+    vec(object_of(s.plain, name), .Null, "position") ?? math.Vec3.ZERO
+}
+
+/// Makes a thing larger or smaller, while its foot stays where it is.
+priv fn Showing.resize(mut s: Showing, name: str, times: f64, foot: math.Vec3, places: u32, now: u64) {
+    let make = sized_by(s.plain, name, times)
+    let o = object_of(s.plain, name)
+    if text(o, .Null, "anchor") != "bottom" && text(o, .Null, "on").is_empty() {
+        let to = s.scene_place(name).sub(foot).scale(times.to_f32() - 1.0)
+        for c in moved_by(s.plain, name, to, places + 1) { make.push(c.clone()) }
+    }
+    s.try_out("Resize ${said(name)}", name, narrowed(move make, s.key_moment()), now)
+}
+
+// ---- The line around it, and its knobs.
+
+/// For each spot, how far it is from the nearest one that is `in_`. Inside it is 0.
+pub fn distances(in_: [bool], w: u64, h: u64) -> Vec<f32> {
+    let d: Vec<f32> = [if x { 0.0 } else { 1.0e6 } for x in in_]
+    let slant: f32 = 1.4142135
+    for y in 0..h { for x in 0..w {
+        let i = y * w + x
+        let v = d[i]
+        if x > 0 { v = std.f32.min(v, d[i - 1] + 1.0) }
+        if y > 0 {
+            v = std.f32.min(v, d[i - w] + 1.0)
+            if x > 0 { v = std.f32.min(v, d[i - w - 1] + slant) }
+            if x + 1 < w { v = std.f32.min(v, d[i - w + 1] + slant) }
+        }
+        d[i] = v
+    } }
+    for b in 0..w * h {
+        let i = w * h - 1 - b
+        let (x, y) = (i % w, i / w)
+        let v = d[i]
+        if x + 1 < w { v = std.f32.min(v, d[i + 1] + 1.0) }
+        if y + 1 < h {
+            v = std.f32.min(v, d[i + w] + 1.0)
+            if x + 1 < w { v = std.f32.min(v, d[i + w + 1] + slant) }
+            if x > 0 { v = std.f32.min(v, d[i + w - 1] + slant) }
+        }
+        d[i] = v
+    }
+    d
+}
+
+/// Each spot as the average of it and those around it.
+priv fn softened(v: [f32], w: u64, h: u64) -> Vec<f32> {
+    let across: Vec<f32> = v.to_vec()
+    for y in 0..h { for x in 1..std.num.max(w, 1) - 1 { across[y * w + x] = (v[y * w + x - 1] + v[y * w + x] * 2.0 + v[y * w + x + 1]) * 0.25 } }
+    let out = across.clone()
+    for y in 1..std.num.max(h, 1) - 1 { for x in 0..w { out[y * w + x] = (across[y * w - w + x] + across[y * w + x] * 2.0 + across[y * w + w + x]) * 0.25 } }
+    out
+}
+
+/// The part of the picture that a box takes, from 0 to 1. None when some of it is behind the camera.
+priv fn room_of(p: Params, b: Box3) -> Option<(f32, f32, f32, f32)> {
+    let out: (f32, f32, f32, f32) = (1.0e9, 1.0e9, -1.0e9, -1.0e9)
+    for i in 0u64..8 {
+        let .Some(q) = place_of(p, b.corner(i)) else { return .None }
+        out = (std.f32.min(out.0, q.0), std.f32.min(out.1, q.1), std.f32.max(out.2, q.0), std.f32.max(out.3, q.1))
+    }
+    .Some(out)
+}
+
+/// A part of the picture as spots, `per` of them to a pixel.
+@derive(Copy)
+pub struct Grid { x0: f32, y0: f32, x1: f32, y1: f32, w: u32, h: u32, per: f32 }
+
+/// Spots for a line around something that takes `r` of the picture, or none if that isn't in it.
+pub fn Showing.grid_for(s: Showing, r: (f32, f32, f32, f32), well: bool) -> Option<Grid> { s.grid_of(r, if well { 1400.0 } else { 420.0 }) }
+/// The same with at most so many of them along a side.
+pub fn Showing.grid_of(s: Showing, r: (f32, f32, f32, f32), many: f32) -> Option<Grid> {
+    let edge = 13.0 * s.density
+    let (x0, y0) = (std.f32.max(r.0 - edge / s.width.to_f32(), 0.0), std.f32.max(r.1 - edge / s.height.to_f32(), 0.0))
+    let (x1, y1) = (std.f32.min(r.2 + edge / s.width.to_f32(), 1.0), std.f32.min(r.3 + edge / s.height.to_f32(), 1.0))
+    if x1 <= x0 || y1 <= y0 { return .None }
+    let (pw, ph) = ((x1 - x0) * s.width.to_f32(), (y1 - y0) * s.height.to_f32())
+    let k = std.f32.min(many / std.f32.max(pw, ph), 1.0)
+    .Some(Grid { x0, y0, x1, y1, w: std.num.max((pw * k).to_u32(), 1), h: std.num.max((ph * k).to_u32(), 1), per: k })
+}
+
+/// Draws a line around the spots that are `in_`.
+pub fn Showing.draw_outline(s: Showing, in_: [bool], g: Grid, well: bool) needs { Window } {
+    let far = distances(in_, g.w.to_u64(), g.h.to_u64())
+    // Whole spots make steps in a line that isn't quite straight.
+    if well { for _ in 0u64..2 { far = softened(far, g.w.to_u64(), g.h.to_u64()) } }
+    let per = 20.0 / (g.per * s.density)
+    let out: Vec<u8> = [if in_[q] { 255 } else { std.f32.min(far[q] * per, 254.0).to_u8() } for q in 0..far.len()]
+    Window.outline(out, g.w, g.h, g.x0, g.y0, g.x1 - g.x0, g.y1 - g.y0)
+}
+
+/// Draws the line around the touched thing, and its knobs. Quickly while things move, and well once they rest.
+pub fn Showing.mark(mut s: Showing, now: u64, well: bool) needs { Gpu, Window, std.sys.Fs, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    if s.film is .Some(_) {
+        s.mark_title(well)
+        return
+    }
+    let .Some(i) = s.touched() else { return }
+    s.marked = well
+    let p = s.params(s.view(now), s.width, s.height)
+    let b = s.world.things[i].bounds
+    let room = room_of(p, b)
+    if s.surrounds(i, now) || empty_box(b) {
+        s.unmark()
+        s.marked = well
+        return
+    }
+    if s.has_parts_out() && !s.part().is_empty() {
+        s.mark_chunk(p, well)?
+        // The whole of it moves, turns and grows as ever.
+        if one_piece(s.plain, s.world.things[i].name) && s.stuck(i) is .None {
+            s.knobs = s.knobs_of(p, b)
+            Window.knobs(s.knobs)
+        }
+        return
+    }
+    if s.has_pieces_out() && !s.part().is_empty() {
+        s.mark_piece(i, p, room, well)?
+        return
+    }
+    if s.is_inside() && (s.poses() || !s.part().is_empty()) {
+        s.mark_inside(i, p, well)?
+        return
+    }
+    if s.grid_for(room ?? (0.0, 0.0, 1.0, 1.0), well) is .Some(g) {
+        let in_: Vec<bool> = [f.object.to_u64() == i for f in look(p.part_of(g.x0, g.y0, g.x1, g.y1, g.w, g.h))?]
+        s.draw_outline(in_, g, well)
+    } else { Window.outline([], 0, 0, 0.0, 0.0, 0.0, 0.0) }
+    s.show_dots([], [])
+    if s.is_inside() {
+        s.knobs = []
+        Window.knobs([])
+        return
+    }
+    s.knobs = if s.stuck(i) is .Some(_) { [] } else { s.knobs_of(p, b) }
+    Window.knobs(s.knobs)
+}
+
+/// Where the knobs go, for `Window.knobs`: one on the near side of a ring around the foot, one above the thing.
+priv fn Showing.knobs_of(s: Showing, p: Params, b: Box3) -> Vec<f32> {
+    if p.frontal() && s.touch is .Some(t) && turns_flat(p, s.plain, t.name) { return front_knobs(p, b, s.density / s.height.to_f32()) }
+    let foot = v3(b.center().x, b.center().y, b.min.z)
+    let size = b.size()
+    let up = b.center().add(math.Vec3.Z.scale(size.z * 0.5))
+    let .Some(top) = place_of(p, up) else { return [] }
+    let point = s.density / s.height.to_f32()
+    let r = std.f32.sqrt(size.x * size.x + size.y * size.y) * 0.5 * (if size.x > 0.0 && size.y > 0.0 { 1.0 } else { 1.2 })
+    let to = to_eye(p, foot)
+    let toward = std.f32.atan2(to.y, to.x)
+    let arc: Vec<f32> = []
+    let knob: (f32, f32) = (0.0, 0.0)
+    for k in 0u64..41 {
+        let angle = toward + (k.to_f32() / 40.0 - 0.5) * 2.7
+        let .Some(q) = place_of(p, foot.add(v3(std.f32.cos(angle) * r, std.f32.sin(angle) * r, 0.0))) else { return [] }
+        arc.push(q.0)
+        arc.push(q.1)
+        if k == 31 { knob = q }
+    }
+    // Above all of it, also where one looks down on it.
+    let high = if room_of(p, b) is .Some(r) { r.1 } else { top.1 }
+    let out = [knob.0, knob.1, top.0, high - 34.0 * point, top.0, high - 5.0 * point]
+    let all: Vec<f32> = [x for x in out]
+    all.append_copy(arc)
+    all
+}
+
+// ---- The card.
+
+pub fn Showing.put_card(mut s: Showing, now: u64) needs { Window } { if !s.card_out && (s.pencil.held || s.touch is .Some(_) && (!s.detailed || s.is_inside())) { s.show_card(now) } }
+
+/// Fills in the card, and shows it beside the thing.
+pub fn Showing.show_card(mut s: Showing, now: u64) needs { Window } {
+    if s.pencil.held {
+        Window.card(std.bytes.of_str(s.pencil_card()), 0.0, 0.0, 0.0, 0.0)
+        s.card_out = true
+        return
+    }
+    let .Some(i) = s.touched() else { return }
+    // What is inside has to be drawn first to know how it is.
+    if s.is_inside() {
+        s.inner_card = true
+        return
+    }
+    let json = s.card_of(i)
+    let r = room_of(s.params(s.view(now), s.width, s.height), s.world.things[i].bounds) ?? (0.4, 0.4, 0.6, 0.6)
+    if s.surrounds(i, now) { r = (1.0, 0.5, 1.0, 0.5) }
+    // Before the next picture it isn't known yet where the thing will be.
+    s.recard = s.due
+    Window.card(std.bytes.of_str(json), r.0, r.1, r.2 - r.0, r.3 - r.1)
+    s.card_out = true
+}
+
+/// The number of a material's ball. A new one still has to be painted.
+priv fn Showing.ball_of(mut s: Showing, written: str, paint: bool) -> u64 {
+    let k = position_of(s.balls, written) ?? s.balls.len()
+    if k == s.balls.len() {
+        s.balls.push(written.clone())
+    }
+    if paint && !listed(s.painted, k) && !listed(s.unpainted, k) { s.unpainted.push(k) }
+    k
+}
+
+/// What is on the card, as JSON. The window decides how that looks.
+pub fn Showing.card_of(mut s: Showing, i: u64) -> str {
+    let .Some(t) = s.touch.take() else { return "" }
+    let doc = s.plain.clone()
+    let o = object_of(doc, t.name)
+    let mine = text(o, .Null, "material")
+    let materials = child(doc, "materials")
+    let shape = text(o, .Null, "shape")
+    // A model with parts wears several, and has them for itself.
+    let flat = drawing_of(doc, t.name) is .Some(_)
+    let whole = !mine.is_empty() || !flat && !child(child(child(doc, "meshes"), shape), "parts").is_array()
+    let rows = word_rows(doc, t.name)
+    let balls: Vec<str> = []
+    if whole {
+        let names = keys_of(materials)
+        let first: Vec<str> = [n.clone() for n in names[..std.num.min(names.len(), 5)]]
+        if position_of(first, mine) is .None && !mine.is_empty() { first[first.len() - 1] = mine.clone() }
+        for n in names { if position_of(first, n) is .None { first.push(n.clone()) } }
+        let ready = ready_made()
+        let worn: Vec<str> = [child(materials, n).encode() for n in names]
+        for n in keys_of(ready) { if position_of(first, n) is .None && position_of(worn, "{\"like\":${quote(n)}}") is .None { first.push(n.clone()) } }
+        for k in 0..first.len() {
+            let m = child(materials, first[k])
+            if m.is_null() { m = child(ready, first[k]) }
+            let id = s.ball_of(m.encode(), k < 5)
+            balls.push("{\"id\": $id, \"name\": ${quote(said(first[k]))}, \"on\": ${first[k] == mine}}")
+        }
+        t.offers = move first
+    }
+    let moves_paint = false
+    for k in keys_of(child(doc, "animate")) { if k.starts_with("materials.$mine.") { moves_paint = true } }
+    if paintwork(doc, t.name) is .Some(w) && !moves_paint {
+        rows.push("{\"id\": $ROW_COLOR, \"kind\": \"color\", \"name\": ${quote(if w.color_field == "tint" { "Tint" } else if w.glow > 0.0 { "Light" } else { "Colour" })}, \"value\": ${quote(hex_of(w.color))}}")
+        if w.glow > 0.0 { rows.push(slide(ROW_GLOW, "Dim", "Bright", (std.f32.log2(w.glow) + 4.0) / 14.0, number(precise(w.glow.to_f64())))) } else { rows.push(slide(ROW_GLOSS, "Matte", "Glossy", 1.0 - w.roughness, number(tidy(w.roughness.to_f64(), 2)))) }
+    } else if flat_color(doc, t.name) is .Some(c) { rows.push("{\"id\": $ROW_COLOR, \"kind\": \"color\", \"name\": \"Colour\", \"value\": ${quote(hex_of(c.2))}}") }
+    // As long as it is by itself, however it is turned.
+    let q = s.world.things[i].marks
+    // Words that have yet to arrive have no size.
+    let long = if q.len() < 8 { math.Vec3.ZERO } else { v3(q[1].sub(q[0]).length(), q[2].sub(q[0]).length(), q[4].sub(q[0]).length()) }
+    let size = first_size(doc, t.name)
+    rows.push(slide(ROW_SIZE, "Small", "Large", std.f64.log2(size.abs() / std.f64.max(t.size.abs(), 1.0e-9)).to_f32() / 4.0 + 0.5, length_said(std.f32.max(long.x, std.f32.max(long.y, long.z)))))
+    let inner: Vec<(u32, str)> = []
+    if s.has_bones(i) { inner.push((ROW_POSE, "Pose")) }
+    let kind = makeup(doc, t.name)
+    if flat { inner.push((ROW_INNER, "Shapes")) } else if kind == .Parts { inner.push((ROW_INNER, "Parts")) } else if kind == .Plain { inner.push((ROW_INNER, "Reshape")) } else if s.has_pieces(i) { inner.push((ROW_INNER, "Pieces")) }
+    if !s.scene.look.is_drawn() { inner.push((ROW_LIT, "Check Light")) }
+    if inner.len() > 0 { rows.push(button_row("inside", inner)) }
+    let others = joinable(doc, t.name)
+    if others.len() > 0 {
+        let words: Vec<str> = ["Nothing"]
+        for n in others[..std.num.min(others.len(), 40)] { words.push(said(n)) }
+        rows.push(pick_row(ROW_JOIN, "Join To", words, 0))
+    }
+    if can_fall(doc, t.name) {
+        let ways: Vec<str> = [w.clone() for w in WAYS_TO_FALL]
+        let way = way_to_fall(o)
+        rows.push(pick_row(ROW_FALLS, "Physics", ways, way))
+        if way > 0 && way < 4 {
+            let hooks: Vec<str> = ["Nothing", "This Place"]
+            for n in hooks_for(doc, t.name) { hooks.push(said(n)) }
+            rows.push(pick_row(ROW_HANGS, "Hangs From", hooks, hook_of(doc, t.name)))
+        }
+    }
+    let numbers: Vec<str> = []
+    let whats: [(str, str, f64); 3] = [("position", "\"Across x\", \"Along y\", \"Up z\"", 0.0), ("rotation", "\"Turn x\", \"Turn y\", \"Turn z\"", 0.0), ("scale", "\"Width\", \"Depth\", \"Height\"", 1.0)]
+    for k in 0u64..3 {
+        let v = as_list(child(o, whats[k].0), whats[k].2)
+        if v.len() == 1 { v = [v[0], v[0], v[0]] }
+        // Sizes are said in metres, whatever the shape is made of.
+        if k == 2 { v = [precise(long.x.to_f64()), precise(long.y.to_f64()), precise(long.z.to_f64())] }
+        numbers.push("{\"id\": ${ROW_NUMBERS.to_u64() + k * 3}, \"names\": [${whats[k].1}], \"unit\": ${quote(if k == 1 { "°" } else { "m" })}, \"values\": ${listed_text(v)}, \"fixed\": ${track_of(doc, t.name, whats[k].0) is .Some(_)}}")
+    }
+    let lit = if t.lit is .Some(l) && l.0 == s.written { l.1.clone() } else { "" }
+    let note: str = if !lit.is_empty() { lit } else if s.scene.objects[i].on is .Some(_) { "Goes along with ${said(text(o, .Null, "on").replace(".", ", "))}" } else if track_of(doc, t.name, "position") is .Some(_) { if s.key_moment() is .Some(t) { "Only its place at ${number(tidy(t, 2))} s moves when you drag it." } else { "Moves over time. Dragging it moves its whole path. Drag a dot to move one place." } } else { "" }
+    let out = "{\"title\": ${quote(said(t.name))}, \"about\": ${quote(if mine.is_empty() { "" } else { said(mine) })}, \"note\": ${quote(note)}, \"balls\": [${std.text.join(balls, ", ")}], \"rows\": [${std.text.join(rows, ", ")}], \"numbers\": [${std.text.join(numbers, ", ")}], \"open\": ${t.numbers}, \"write\": ${s.to_write}, \"alone\": ${flat && !is_lettering(doc, t.name) && mine.is_empty()}, \"moves\": ${track_of(doc, t.name, "position") is .Some(_)}, \"holds\": ${holds_told(doc, t.name, s.mine)}}"
+    s.touch = .Some(move t)
+    s.to_write = false
+    out
+}
+
+priv fn slide(id: u32, less: str, more: str, at: f32, says: str) -> str { "{\"id\": $id, \"kind\": \"slide\", \"less\": ${quote(less)}, \"more\": ${quote(more)}, \"value\": ${number(short(std.f32.clamp(at, 0.0, 1.0)))}, \"says\": ${quote(says)}}" }
+
+pub fn length_said(metres: f32) -> str {
+    let m = metres.to_f64()
+    if m < 0.01 { "${number(precise(m * 1000.0))} mm" } else if m < 1.0 { "${number(precise(m * 100.0))} cm" } else { "${number(precise(m))} m" }
+}
+
+/// A small sphere in soft light, to show a material on.
+pub fn sample_scene(material: str) -> str {
+    r##"{"render": {"width": 96, "height": 96, "samples": 24, "tonemap": "standard"}, "environment": {"color": "#8d949c", "top_color": "#f4f7fa"}, "materials": {"m": @m},
+    "camera": {"position": [0, -3, 0.6], "look_at": [0, 0, 0], "fov": 5.62}, "objects": [{"name": "a", "shape": "sphere", "material": "m", "scale": 0.3}],
+    "lights": [{"type": "area", "position": [-1.2, -1.6, 1.8], "look_at": [0, 0, 0], "size": [0.9, 0.9], "power": 45}]}"##.replace("@m", material)
+}
+
+/// Paints one of the balls that are still waiting. Gives whether there was one.
+pub fn Showing.paint_ball(mut s: Showing) -> bool needs { Gpu, Window, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    if s.unpainted.len() == 0 { return false }
+    let k = s.unpainted.remove(0) catch { std.NotFound { .. } => return false }
+    s.painted.push(k)
+    let script = try { open_script(parse(sample_scene(s.balls[k]))?, s.dir, mut s.stage.library)? } catch {
+        Invalid { .. } => return true
+        Issue { .. } => return true
+    }
+    let scene = script.at(0.0)
+    let nodes = s.stage.geometry.nodes.len()
+    let w = s.stage.pose(scene)?
+    s.stage.send(w)?
+    // The first ball brings a sphere along, and what goes after the meshes on the graphics card moves up.
+    if s.stage.geometry.nodes.len() != nodes { s.world = s.stage.pose(s.scene)? }
+    // It needs the film, so a picture that isn't finished starts again after this.
+    s.still = .None
+    s.unsent = true
+    let p = w.params(scene, w.view(scene.camera, 1.0, .None), BALL_PIXELS, BALL_PIXELS)
+    p.guides = 1
+    if Gpu.begin(BALL_PIXELS, BALL_PIXELS) != 0 { fail GpuError { message: "out of GPU memory" } }
+    let e = effort(BALL_PIXELS, BALL_PIXELS)
+    e.even(scene.render.samples)
+    let _ = trace(p, e.units(0, 1), mut e)?
+    e.settle()
+    let err: [u8; 512] = [0; 512]
+    if Gpu.count(e.done) != 0 || Gpu.denoise(OWN_WAY, mut err) < 0 { fail GpuError { message: message(err) } }
+    Window.ball(k.to_u32(), developed(p, 1.0, 0)?, BALL_PIXELS, BALL_PIXELS)
+    if s.unpainted.len() == 0 && s.finished { let _ = Gpu.begin(8, 8) }
+    true
+}
+
+/// Does what someone set on the card.
+priv fn Showing.set_row(mut s: Showing, e: Deed, a: Args, now: u64) needs { Gpu, Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    if s.pencil.held {
+        s.set_pencil(e, now)
+        return
+    }
+    let .Some(i) = s.touched() else { return }
+    if e.held == ROW_INNER || e.held == ROW_POSE {
+        s.settle_trial(a, now, true)
+        s.step_inside(true, e.held == ROW_POSE)
+        if s.has_parts_out() { s.first_part() }
+        return
+    }
+    if e.held == ROW_LIT {
+        let known = s.touch is .Some(t) && t.lit is .Some(l) && l.0 == s.written
+        if !known { s.light_told(i, now)? } else if s.touch.take() is .Some(t) {
+            let t = move t
+            t.lit = .None
+            s.touch = .Some(move t)
+        }
+        s.show_card(now)
+        return
+    }
+    if e.held == ROW_JOIN {
+        let all = joinable(s.plain, s.world.things[i].name)
+        let k = e.x.to_u64()
+        if k > 0 && k <= all.len() { s.join_to(i, all[k - 1], a, now)? }
+        return
+    }
+    if (e.held == ROW_FALLS || e.held == ROW_HANGS) && !s.is_inside() {
+        let name = s.world.things[i].name.clone()
+        let k = e.x.to_u64()
+        let _ = s.make("Physics of ${said(name)}", name, if e.held == ROW_FALLS { falling_so(s.plain, name, k) } else { hung_from(s.plain, name, k) }, a, now)
+        return
+    }
+    if s.has_parts_out() {
+        s.set_chunk(e, a, now)?
+        return
+    }
+    if s.has_pieces_out() {
+        s.set_piece(e, a, now)
+        return
+    }
+    if s.is_inside() {
+        if s.poses() { s.set_joint(e, a, now) } else { s.set_shape(e, a, now)? }
+        return
+    }
+    let name = s.world.things[i].name.clone()
+    let nice = said(name)
+    if s.set_letters(name, e, a, now) { return }
+    let made = try {
+        if e.held == ROW_SIZE {
+            let b = s.world.things[i].bounds
+            let was = first_size(s.plain, name)
+            let size = if s.touch is .Some(t) { t.size } else { was }
+            let foot = if s.trial is .Some(_) && s.pull is .Some(q) { q.foot } else { v3(b.center().x, b.center().y, b.min.z) }
+            s.resize(name, std.f64.exp2((e.x.to_f64() - 0.5) * 4.0) * size / was, foot, places_for(b.size()), now)
+            true
+        } else if e.held >= ROW_NUMBERS && e.held < ROW_NUMBERS + 9 {
+            let k = (e.held - ROW_NUMBERS).to_u64()
+            let what = (["position", "rotation", "scale"])[k / 3]
+            let to = tidy(e.x.to_f64(), 5)
+            if k >= 6 {
+                let q = s.world.things[i].marks
+                if q.len() < 8 { return }
+                let long = q[if k == 6 { 1 } else if k == 7 { 2 } else { 4 }].sub(q[0]).length().to_f64()
+                if long < 1.0e-6 || to <= 0.0 { return }
+                let was = as_list(child(object_of(s.plain, name), "scale"), 1.0)
+                to = precise((if was.len() == 1 { was[0] } else { was[k - 6] }) * to / long)
+            }
+            s.try_out("${(["Move", "Turn", "Resize"])[k / 3]} $nice", name, number_set(s.plain, name, what, k % 3, to), now)
+            true
+        } else if e.held == ROW_COLOR && flat_color(s.plain, name) is .Some(c) {
+            s.try_out("Colour $nice", name, shape_set(s.written, s.plain, name, c.0, [(c.1.clone(), quote(hex_of(v3(e.x, e.y, e.dx))))]), now)
+            true
+        } else if paintwork(s.plain, name) is .Some(w) {
+            let fields: Vec<(str, str)> = if e.held == ROW_COLOR { [(w.color_field.clone(), quote(hex_of(v3(e.x, e.y, e.dx))))] } else if e.held == ROW_GLOSS { [(w.roughness_field.clone(), number(tidy(((1.0 - e.x) / std.f32.max(w.per, 1.0e-3)).to_f64(), 3)))] } else { [("emission_strength", number(precise(std.f64.exp2(e.x.to_f64() * 14.0 - 4.0))))] }
+            s.try_out(if e.held == ROW_COLOR { "Colour $nice" } else if e.held == ROW_GLOSS { "Polish $nice" } else { "Light $nice" }, name, painted(s.written, s.plain, name, fields)?, now)
+            true
+        } else { false }
+    } catch { Issue { .. } => false }
+    if made && e.dy > 0.5 { s.settle_trial(a, now, true) }
+}
+
+/// Has the spot under a hand ready to paste, and says what it is on.
+priv fn Showing.tell_spot(mut s: Showing, x: f32, y: f32, now: u64) needs { Gpu, Window, std.sys.Fs, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    let .Some(f) = s.hit(x, y, now)? else {
+        Window.note("There is nothing at this spot")
+        return
+    }
+    let i = f.object.to_u64()
+    let at = spot(f.p)
+    let name = s.world.things[i].name.clone()
+    let own = spot(s.stage.seen_on(s.scene, i, f.p)?)
+    Window.copy(std.bytes.of_str(at))
+    Window.note(std.bytes.of_str("Copied $at, on ${said(name)}${if own == at { "" } else { ", where it is $own from its own place" }}"))
+}
+
+/// Everything that hands can do, one at a time.
+pub fn Showing.handle(mut s: Showing, e: Deed, a: Args, now: u64) needs { Gpu, Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    if e.kind == VIEW {
+        s.light = std.num.min(e.held, VIEW_FILM)
+        s.stage.forget()
+        // Each has its own size that is quick enough.
+        s.resized = s.shown
+        s.pace = 0.0
+        s.moved = now
+        s.disturb()
+        return
+    }
+    if e.kind == FLY {
+        s.steer(e.held, now)
+        return
+    }
+    if s.width == 0 && e.kind != SIZE && e.kind != SEEN && e.kind != CLOSED { return }
+    let words = if e.kind > COMPUTER { words_said() } else { "" }
+    // Looking for what is under a hand needs the scene, and the last thing on the graphics card may have been a ball.
+    if s.unsent {
+        s.stage.send(s.world)?
+        s.unsent = false
+        s.interrupt_before()
+    }
+    if e.kind != SEEN && e.kind != SIZE { s.unpeek(a, now) }
+    if e.kind == SPOT {
+        s.press = .None
+        s.tell_spot(e.x, e.y, now)?
+        return
+    }
+    if s.film is .Some(_) && s.handle_film(e, words, a, now) { return }
+    if s.circling && e.kind <= BACK && s.draw_circle(e, now)? { return }
+    if e.kind > COMPUTER {
+        s.attend_panels(e, words, a, now)?
+        return
+    }
+    if e.kind != SET && e.kind != SEEN && e.kind != SIZE { if s.pull is .None { s.settle_trial(a, now, true) } }
+    if s.pencil.held && s.write_with(e, a, now)? { return }
+    if e.kind == PRESS { s.press = .Some(e) } else if e.kind == DRAG {
+        if s.pull is .None {
+            let at = s.press ?? e
+            s.pull = .Some(s.grasp(at, now)?)
+        }
+        if s.pull.take() is .Some(q) {
+            let q = move q
+            s.pull_on(mut q, e, now)?
+            s.pull = .Some(move q)
+        }
+    } else if e.kind == RELEASE {
+        s.pull = .None
+        s.press = .None
+        s.settle_trial(a, now, true)
+    } else if e.kind == TAP {
+        s.press = .None
+        if s.is_inside() && s.playing is .None && s.tap_inside(e, a, now)? { return }
+        let i = s.under(e.x, e.y, now)?
+        if s.touched() != i && s.tap_way(e, false, a, now)? { return }
+        let .Some(i) = i else {
+            s.let_go()
+            return
+        }
+        if s.touched() == .Some(i) {
+            // Once more, and one gets at what it is made of. For anything else it is about its place at this moment.
+            let bones = s.has_bones(i)
+            if s.is_inside() { return }
+            let kind = makeup(s.plain, s.world.things[i].name)
+            if !bones && kind != .Shapes && (s.tap_way(e, true, a, now)? || kind != .Parts && kind != .Plain && !s.has_pieces(i)) { return }
+            s.step_inside(true, bones)
+            if s.has_parts_out() { s.first_part() }
+            if !bones { let _ = s.tap_inside(e, a, now)? }
+            s.show_card(now)
+            return
+        }
+        // The ground is there to click away on, but nothing else is touched it can be touched itself.
+        if s.surrounds(i, now) && s.touch is .Some(_) {
+            s.let_go()
+            return
+        }
+        if s.playing is .Some(_) { s.act(Deed { kind: PLAY }, now)? }
+        s.take(s.world.things[i].name.clone())
+    } else if e.kind == BACK {
+        if s.six is .Some(_) { s.leave_six() } else if s.pull is .Some(_) || s.trial is .Some(_) {
+            s.pull = .None
+            s.press = .None
+            s.drop_trial(now)
+        } else if !s.course.picked.is_empty() { s.drop_key(now) } else if s.is_inside() {
+            // One step out at a time.
+            let point = if s.touch is .Some(t) { t.knot is .Some(_) } else { false }
+            if point { s.pick_part(s.part(), .None) } else if !s.part().is_empty() && !(s.has_parts_out() && one_piece(s.plain, s.hand_object())) { s.pick_part("", .None) } else { s.step_inside(false, false) }
+            s.show_card(now)
+        } else if s.touch is .Some(_) { s.let_go() } else if s.dial is .Some(_) { s.close_dial() } else if s.drop_sound() {} else { s.act(Deed { kind: HOME }, now)? }
+    } else if e.kind == SET { s.set_row(e, a, now)? } else if e.kind == UNDO { s.step_back(false, a, now) } else if e.kind == REDO { s.step_back(true, a, now) } else if e.kind == NUMBERS {
+        if s.touch.take() is .Some(t) {
+            let t = move t
+            t.numbers = !t.numbers
+            s.digits = t.numbers
+            s.touch = .Some(move t)
+            s.show_card(now)
+        }
+    } else if e.kind == MORE {
+        if s.touch is .Some(t) {
+            let ready = ready_made()
+            let wanted: Vec<str> = [if child(s.plain, "materials").get_view(n) is .Some(m) { m.encode() } else { child(ready, n).encode() } for n in t.offers]
+            for m in wanted { if position_of(s.balls, m) is .Some(k) && !listed(s.unpainted, k) && !listed(s.painted, k) { s.unpainted.push(k) } }
+        }
+    } else if e.kind == DELETE && e.held == 0 && s.delete_key(a, now) {
+    } else if e.kind == DELETE && s.delete_sound(a, now) {
+    } else if e.kind == DELETE && s.is_inside() && s.delete_inside(a, now)? {
+    } else if e.kind == DUPLICATE && !s.part().is_empty() && !s.poses() { s.copy_shape(a, now)? } else if e.kind == GO_TO && e.held == 0 && s.is_inside() && s.turn_knot(e, a, now)? {
+    } else if e.kind == BALL || e.kind == DUPLICATE || e.kind == DELETE {
+        let .Some(i) = s.touched() else { return }
+        let name = s.world.things[i].name.clone()
+        if e.kind == BALL { s.wear(name, e.held.to_u64(), a, now) } else if e.kind == DELETE {
+            if s.make("Delete ${said(name)}", name, removed_from(s.written, s.plain, name), a, now) { s.let_go() }
+        } else {
+            let b = s.world.things[i].bounds.size()
+            // Beside it, to the right as one sees it.
+            let right = s.params(s.view(now), 8, 8).cam_right
+            let step = if right.x.abs() > right.y.abs() { v3((if right.x > 0.0 { b.x } else { -b.x }) * 1.15, 0.0, 0.0) } else { v3(0.0, (if right.y > 0.0 { b.y } else { -b.y }) * 1.15, 0.0) }
+            let (new, make) = copied(s.written, s.plain, name, step, places_for(b)) catch { Issue { .. } => return }
+            if s.make("Duplicate ${said(name)}", new, make, a, now) { s.take(new) }
+        }
+    } else if (e.kind == TURN || e.kind == SLIDE) && s.params(s.view(now), 8, 8).frontal() {
+        // Straight in front of drawings one slides, and only goes around with shift.
+        s.act(Deed { kind: if e.kind == TURN { SLIDE } else { TURN }, x: e.x, y: e.y, dx: e.dx, dy: e.dy }, now)?
+    } else { s.act(e, now)? }
+}
+
+/// Puts another material on a thing.
+priv fn Showing.wear(mut s: Showing, name: str, which: u64, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let .Some(t) = s.touch else { return }
+    if which >= t.offers.len() { return }
+    let new = t.offers[which].clone()
+    let old = t.tried.clone()
+    if text(object_of(s.plain, name), .Null, "material") == new { return }
+    let make = dressed_in(s.plain, name, new)
+    let added = make.len() > 1
+    for c in (redressed(s.written, s.plain, name, new) catch { Issue { .. } => [] }) { make.push(c.clone()) }
+    // Trying one after the other shouldn't leave all of them in the file.
+    if old is .Some(o) && o != new && others_with(s.plain, o, name) == 0 { make.push(Change { path: ["materials", o.clone()], text: .None }) }
+    if !s.make("Paint ${said(name)}", name, make, a, now) { return }
+    if s.touch.take() is .Some(t) {
+        let t = move t
+        t.tried = if added { .Some(new) } else { .None }
+        s.touch = .Some(move t)
+    }
+}

@@ -1,0 +1,484 @@
+/// What the window opens for more than the card has room for: every detail of what is touched, and six versions of it to
+/// choose from. What there is to set and to choose comes from `details.blood` and `six.blood`.
+namespace kiln
+
+/// The setting that was typed in, dragged, left out, or copied as a command, by `held` of a `FIELD`.
+const TYPED: u32 = 0
+const NUDGED: u32 = 1
+const LEFT_OUT: u32 = 2
+const AS_COMMAND: u32 = 3
+const OVER_TIME: u32 = 4
+/// And what is wanted from the six, by `held` of a `SIX`.
+const SHOW_SIX: u32 = 0
+const OTHER_SIX: u32 = 1
+const SIX_NEAR: u32 = 2
+const USE_ONE: u32 = 3
+const LEAVE_SIX: u32 = 4
+const SHOW_LOOKS: u32 = 5
+
+/// How long the details may be behind while something moves.
+const BEHIND_NANOS: u64 = 80_000_000
+/// Samples for each round of the six. The first is of half the size, to have something to look at right away.
+const ROUNDS: [u32; 3] = [6, 14, 48]
+/// More pixels than this take too long for six pictures.
+const MOST_TILE: f32 = 700_000.0
+/// The part of a picture that a thing has to fill, or the six show it from nearer.
+const FILLS: f32 = 0.5
+
+/// The six that are shown.
+pub struct Choice {
+    name: str
+    /// Whether they are looks for all of the picture, rather than versions of a thing.
+    whole: bool = false
+    stature: Stature
+    versions: Vec<Version>
+    docs: Vec<std.json.Value>
+    view: View
+    width: u32
+    height: u32
+    /// How many pictures were made so far.
+    painted: u64 = 0
+    /// The one that is being painted.
+    still: Option<Still> = .None
+    scene: Option<Scene> = .None
+    /// Counts what they are close to, so that the next ones are others.
+    turn: u64 = 0
+}
+
+// ---- Every detail.
+
+/// The part of the scene that the details are about.
+priv fn Showing.about(mut s: Showing) -> Vec<str> {
+    if s.film is .Some(_) {
+        let there = if s.subject.len() == 2 { if s.subject[0] == "shots" { shot_index(s.plain, s.subject[1]) is .Some(_) } else if s.subject[0] == "titles" { s.title_in_hand() is .Some(_) } else { s.subject[0] == "sounds" && !sound_of(s.plain, s.subject[1]).is_null() } } else { false }
+        if !there { s.subject = ["render"] }
+        return s.subject.clone()
+    }
+    if s.touch is .Some(t) { s.subject = ["objects", t.name.clone()] } else if s.subject.is_empty() || s.subject[0] == "objects" || s.subject[0] == "lights" && light_of_name(s.plain, s.subject[1]).is_null() || s.subject[0] == "sounds" && sound_of(s.plain, s.subject[1]).is_null() { s.subject = ["render"] }
+    s.subject.clone()
+}
+
+/// The scene as it shows, with what is only tried out.
+pub fn Showing.as_shown(s: Showing) -> std.json.Value {
+    let .Some(t) = s.trial else { return s.plain.clone() }
+    let patches: Vec<Patch> = [Patch { path: c.path.clone(), text: if c.text is .Some(x) { x.clone() } else { "null" } } for c in t.make]
+    patched(s.plain, patches) catch { Issue { .. } => s.plain.clone() }
+}
+
+/// What the model of the touched thing can do.
+priv fn Showing.abilities(s: Showing) -> Abilities {
+    let .Some(i) = s.touched() else { return Abilities {} }
+    let .File { index } = s.scene.objects[i].shape else { return Abilities {} }
+    let .Some(k) = s.scene.files[index].model else { return Abilities {} }
+    if k >= s.stage.library.models.len() { return Abilities {} }
+    let joints = s.stage.library.models[k].has_joints()
+    Abilities { clips: [c.name.clone() for c in s.stage.library.models[k].clips], morphs: s.stage.library.models[k].morph_names(), bones: [b.name.clone() for b in s.stage.library.models[k].bones if !b.name.is_empty() && (b.joint || !joints)] }
+}
+
+priv fn key_of(path: [str]) -> str { "[${std.text.join([quote(k) for k in path], ",")}]" }
+
+priv fn path_in(key: str) -> Vec<str> {
+    let v = parse(key) catch { Issue { .. } => return [] }
+    [if v.at_view(i) is .Some(k) { k.as_str() ?? "" } else { "" } for i in 0..v.len()]
+}
+
+priv fn thing_row(path: [str], subject: [str], doc: std.json.Value, about: str, sign: str) -> str {
+    "{\"key\": ${quote(key_of(path))}, \"name\": ${quote(subject_name(path, doc))}, \"about\": ${quote(about)}, \"sign\": ${quote(sign)}, \"on\": ${key_of(path) == key_of(subject)}}"
+}
+
+/// Everything in the scene, to pick from: the things first, in their order.
+priv fn rows_of(doc: std.json.Value, subject: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let shots = child(doc, "shots")
+    for i in 0..shots.len() {
+        let file = text(child_at(shots, i), .Null, "scene")
+        out.push(thing_row(["shots", shot_key(doc, i)], subject, doc, if child(child_at(shots, i), "scene").is_null() { "Black" } else if file.is_empty() { "Scene" } else { said(scene_name(file)) }, "shot"))
+    }
+    let titles = child(doc, "titles")
+    for i in 0..titles.len() { out.push(thing_row(["titles", title_key(doc, i)], subject, doc, "At ${number(tidy(time_at(doc, child_at(titles, i), "at", "titles[$i].at") ?? 0.0, 2))} s", "title")) }
+    let all = child(doc, "objects")
+    for i in 0..all.len() {
+        let .Some(o) = all.at_view(i) else { continue }
+        let material = text(o, .Null, "material")
+        out.push(thing_row(["objects", text(o, .Null, "name")], subject, doc, said(if material.is_empty() { text(o, .Null, "shape") } else { material }), "thing"))
+    }
+    let lights = child(doc, "lights")
+    for i in 0..lights.len() {
+        let .Some(l) = lights.at_view(i) else { continue }
+        let name = text(l, .Null, "name")
+        let kind = text(l, .Null, "type")
+        out.push(thing_row(["lights", if name.is_empty() { "$i" } else { name }], subject, doc, if kind == "sun" { "Daylight" } else { "Light" }, if kind == "sun" { "sun" } else { "light" }))
+    }
+    for x in sound_list(doc) { out.push(thing_row(["sounds", text(x, .Null, "name")], subject, doc, sound_about(x), "sound")) }
+    let r = part(parse(SCHEMA) catch { Issue { .. } => .Null }, "render")
+    if shots.len() > 0 {
+        out.push(thing_row(["render"], subject, doc, "All shots", "picture"))
+        return out
+    }
+    out.push(thing_row(["camera"], subject, doc, if child(child(doc, "camera"), "flat").as_bool() == .Some(true) { "Flat" } else { "${number(child(child(doc, "camera"), "fov").as_f64() ?? 35.0)}° wide" }, "camera"))
+    let sky = child(doc, "environment")
+    out.push(thing_row(["environment"], subject, doc, if child(sky, "sky").is_object() { "With a sun" } else if child(sky, "image").as_str() is .Some(_) { "From a picture" } else { "Plain light" }, "sky"))
+    out.push(thing_row(["look"], subject, doc, said(read_look(child(doc, "look")).style), "look"))
+    out.push(thing_row(["render"], subject, doc, "${whole(child(doc, "render"), r, "width")} × ${whole(child(doc, "render"), r, "height")}", "picture"))
+    out
+}
+
+/// Tells the window all there is to know, if something changed.
+pub fn Showing.tell_details(mut s: Showing, now: u64) needs { Window } {
+    if !s.detailed || !s.stale || now < s.told + BEHIND_NANOS { return }
+    s.stale = false
+    s.told = now
+    let doc = s.as_shown()
+    let subject = s.about()
+    if s.format.is_null() { s.format = if s.film is .Some(_) { film_format() } else { parse(SCHEMA) catch { Issue { .. } => .Null } } }
+    let chapters = details_of(doc, s.format, subject, s.abilities())
+    if s.key_moment() is .Some(_) { put_key(mut chapters, doc, s.course.track, s.course.picked) }
+    let held: Vec<str> = []
+    for c in chapters { for d in c.all { for m in s.mine { if is_within(d.path, m) || is_within(m, d.path) { put_once(mut held, key_of(d.path)) } } } }
+    let json = "{\"title\": ${quote(subject_name(subject, doc))}, \"held\": [${std.text.join([quote(k) for k in held], ", ")}], \"key\": ${quote(key_of(subject))}, \"things\": [${std.text.join(rows_of(doc, subject), ", ")}], \"chapters\": [${std.text.join([c.told() for c in chapters], ", ")}]}"
+    if json == s.told_text { return }
+    Window.details(std.bytes.of_str(json))
+    s.told_text = json
+    s.sighted = false
+}
+
+/// Says where each thing is in the picture, so that the list can show it. Four numbers each, and all 0 for what isn't
+/// in sight.
+pub fn Showing.tell_sights(mut s: Showing, now: u64) needs { Window } {
+    if !s.detailed || s.sighted || s.told_text.is_empty() || !s.finished && s.samples < 8 { return }
+    s.sighted = true
+    // The list of a film has its shots, and not what is in this one.
+    if s.film is .Some(_) {
+        Window.sights([])
+        return
+    }
+    let p = s.params(s.view(now), s.width, s.height)
+    let out: Vec<f32> = []
+    for i in 0..s.world.things.len() {
+        let b = s.world.things[i].bounds
+        let r: (f32, f32, f32, f32) = if s.surrounds(i, now) || empty_box(b) { (0.0, 0.0, 0.0, 0.0) } else { room_of(p, b) ?? (0.0, 0.0, 0.0, 0.0) }
+        let seen = r.2 > 0.0 && r.3 > 0.0 && r.0 < 1.0 && r.1 < 1.0 && r.2 > r.0
+        if !seen { r = (0.0, 0.0, 0.0, 0.0) }
+        for x in [r.0, r.1, r.2 - r.0, r.3 - r.1] { out.push(x) }
+    }
+    Window.sights(out)
+}
+
+/// Something may have changed that the details show.
+pub fn Showing.stir(mut s: Showing) {
+    s.stale = true
+    s.course.stale = true
+    if s.dial.take() is .Some(d) {
+        let d = move d
+        d.stale = true
+        s.dial = .Some(move d)
+    }
+}
+
+/// Does what someone typed, dragged or chose among the details.
+priv fn Showing.set_detail(mut s: Showing, e: Deed, words: str, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let cut = words.find("\n") catch { _ => return }
+    let path = path_in(words[..cut].clone())
+    let typed: str = words[cut + 1..].clone()
+    if path.is_empty() { return }
+    let subject = s.about()
+    if s.format.is_null() { s.format = if s.film is .Some(_) { film_format() } else { parse(SCHEMA) catch { Issue { .. } => .Null } } }
+    // Whatever is tried out starts from the scene as it is saved.
+    for c in details_of(s.plain, s.format, subject, s.abilities()) { for d in c.all {
+        if d.path != path { continue }
+        if e.held == AS_COMMAND {
+            if command_for(if a.words[1] == "-" { "scene.json" } else { a.words[1].clone() }, d) is .Some(t) {
+                Window.copy(std.bytes.of_str(t))
+                Window.note(std.bytes.of_str("Copied the command for ${d.name}"))
+            } else { Window.note(std.bytes.of_str("${d.name} can't be set by a command, because of a dot in a name")) }
+            return
+        }
+        let whose = if path[0] == "objects" || path[0] == "lights" || path[0] == "sounds" || path[0] == subject[0] || path[0] == "animate" { subject_name(subject, s.plain) } else if path.len() > 1 { said(path[1]) } else { subject_name(path[..1], s.plain) }
+        let name = "${d.name} of $whose"
+        try {
+            if e.held == OVER_TIME {
+                // Both keys are what it is now. The last one is picked, so it can be changed right there.
+                let .Some(v) = written_for(d, d.value)? else { return }
+                let end = if s.job.script.moves { s.job.script.duration } else { 2.0 }
+                let make = set_going(s.plain, path, v, v, 0.0, end)
+                let track = if make[0].path.len() > 1 { make[0].path[1].clone() } else { "" }
+                if s.make("Change $name Over Time", if subject[0] == "objects" { subject[1] } else { "" }, make, a, now) {
+                    s.tell_time()
+                    s.pick_key(track, moment_text(end), now)
+                }
+                s.told_text = ""
+                s.stir()
+                return
+            }
+            let new: Option<str> = if e.held == LEFT_OUT { .None } else { written_for(d, if e.held == NUDGED { nudged(d, e.x.to_f64()) } else { typed })? }
+            let make = set_to(s.written, s.plain, subject, d, new)?
+            if e.dy < 0.5 { s.try_out(name, if subject[0] == "objects" { subject[1] } else { "" }, move make, now) } else {
+                s.trial = .None
+                let copied_it = make.len() == 2 && path[0] == "materials"
+                let called_as = plain_text(new ?? "\"\"")
+                let called = if path.len() == 3 && path[0] == "objects" && path[2] == "name" { plain_text(new ?? "\"\"") } else { "" }
+                if s.make(name, if subject[0] == "objects" { subject[1] } else { "" }, make, a, now) {
+                    if path[0] == "sounds" && path.len() == 3 && path[2] == "name" { s.subject = ["sounds", plain_text(new ?? "\"\"")] }
+                    if path.len() == 3 && (path[0] == "titles" || path[0] == "shots") && path[2] == "name" {
+                        // Without a name it goes by its number.
+                        let list = child(s.plain, path[0])
+                        for i in 0..list.len() { if text(child_at(list, i), .Null, "name") == called_as { s.subject = [path[0].clone(), if called_as.is_empty() { "$i" } else { called_as.clone() }] } }
+                    }
+                    if copied_it { Window.note(std.bytes.of_str("Only ${subject_name(subject, s.plain)} changed: it has a ${said(path[1])} of its own now")) }
+                    if !called.is_empty() && object_index(s.plain, called) is .Some(_) { s.take(called) }
+                }
+            }
+        } catch { Issue { path, message, suggestion } => {
+            Window.note(std.bytes.of_str(Issue { path, message, suggestion }.text()))
+            s.drop_trial(now)
+        } }
+        // Also when nothing came of it: the window has to show what is there.
+        s.told_text = ""
+        s.stir()
+        return
+    } }
+}
+
+/// Goes on to another part of the scene.
+priv fn Showing.turn_to(mut s: Showing, subject: Vec<str>, now: u64) needs { Gpu, Window, std.sys.Fs, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    if subject.len() == 0 { return }
+    if subject[0] == "objects" && subject.len() > 1 {
+        if object_index(s.plain, subject[1]) is .None { return }
+        if s.playing is .Some(_) { s.act(Deed { kind: PLAY }, now)? }
+        s.take(subject[1])
+        // Its line should be there right away.
+        s.mark(now, true)?
+        s.draw_way(now)
+    } else {
+        s.let_go()
+        if s.film is .Some(_) {
+            let _ = s.drop_shot()
+            if subject[0] == "shots" && subject.len() == 2 && shot_index(s.plain, subject[1]) is .Some(k) {
+                s.pick_shot(k, now)
+                return
+            }
+            if subject[0] == "titles" && subject.len() == 2 && title_index(s.plain, subject[1]) is .Some(k) {
+                s.pick_title(k, now)
+                return
+            }
+        }
+        s.subject = [k.clone() for k in subject]
+        // What one changes about the camera has to be seen through it.
+        if subject[0] == "camera" { s.act(Deed { kind: HOME }, now)? }
+    }
+    s.stir()
+}
+
+// ---- Six to choose from.
+
+/// Whether something stands on a thing: its foot is where the top of that is.
+pub fn Showing.carries(s: Showing, i: u64) -> bool {
+    let b = s.world.things[i].bounds
+    for k in 0..s.world.things.len() {
+        let o = s.world.things[k].bounds
+        if k == i || s.world.things[k].is_plane || empty_box(o) { continue }
+        let c = o.center()
+        if (o.min.z - b.max.z).abs() < 0.05 * o.size().z && c.x > b.min.x && c.x < b.max.x && c.y > b.min.y && c.y < b.max.y { return true }
+    }
+    false
+}
+
+priv fn Showing.stature_of(s: Showing, i: u64, now: u64) -> Stature {
+    let b = s.world.things[i].bounds
+    Stature { above: s.scene.objects[i].position.z - b.min.z, size: b.size(), ground: s.surrounds(i, now), carries: s.carries(i) }
+}
+
+/// From where the six show a thing: from here, but near enough to see it well.
+priv fn Showing.close_look(s: Showing, i: u64, w: u32, h: u32, now: u64) -> View {
+    let v = s.view(now)
+    let b = s.world.things[i].bounds
+    // What a lamp is like shows on the things around it.
+    if s.surrounds(i, now) || empty_box(b) || is_lamp(s.plain, s.world.things[i].name) { return v }
+    let r = room_of(s.params(v, w, h), b) ?? (0.0, 0.0, 1.0, 1.0)
+    let wide = std.f32.min(r.2, 1.0) - std.f32.max(r.0, 0.0)
+    let tall = std.f32.min(r.3, 1.0) - std.f32.max(r.1, 0.0)
+    if wide > 0.0 && tall > 0.0 && std.f32.max(wide, tall) >= FILLS { return v }
+    let near = v.onto(b, w.to_f32() / h.to_f32())
+    near.nearer(near.look_at, 1.45)
+}
+
+pub fn Showing.leave_six(mut s: Showing) needs { Window } {
+    if s.six is .None { return }
+    s.six = .None
+    Window.six([])
+    s.disturb()
+}
+
+/// Shows these versions.
+priv fn Showing.offer(mut s: Showing, move c: Choice, a: Args) needs { Window } {
+    let c = move c
+    c.painted = 0
+    c.still = .None
+    c.docs = []
+    for v in c.versions {
+        c.docs.push(try {
+            let doc = parse(edited(s.written, v.make)?.0)?
+            for x in first_sets(a) { doc = assign(doc, x)? }
+            doc
+        } catch { Issue { .. } => s.plain.clone() })
+    }
+    let names: Vec<str> = [quote(v.name) for v in c.versions]
+    Window.six(std.bytes.of_str("{\"name\": ${quote(if c.whole { "Six looks" } else { "Six versions of ${said(c.name)}" })}, \"names\": [${std.text.join(names, ", ")}], \"near\": ${c.turn > 0}}"))
+    s.six = .Some(move c)
+}
+
+/// Does what someone wants from the six.
+priv fn Showing.choose(mut s: Showing, e: Deed, a: Args, now: u64) needs { Gpu, Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { GpuError } {
+    if e.held == LEAVE_SIX {
+        s.leave_six()
+        return
+    }
+    let about_look = e.held == SHOW_LOOKS || (if s.six is .Some(c) { c.whole } else { false })
+    // The same button also puts them away.
+    if e.held == SHOW_LOOKS && s.six is .Some(_) {
+        s.leave_six()
+        return
+    }
+    let touched = s.touched()
+    if !about_look && touched is .None {
+        s.leave_six()
+        return
+    }
+    let i = touched ?? 0
+    let name = if about_look { "look" } else { s.world.things[i].name.clone() }
+    try {
+        if e.held == SHOW_SIX || e.held == SHOW_LOOKS {
+            if s.playing is .Some(_) { s.act(Deed { kind: PLAY }, now) catch { GpuError { .. } => {} } }
+            let k = std.f32.min(std.f32.sqrt(MOST_TILE / std.f32.max(e.x * e.y, 1.0)), 1.0)
+            let (w, h) = (std.num.max((e.x * k / 8.0).to_u32(), 8) * 8, std.num.max((e.y * k / 8.0).to_u32(), 8) * 8)
+            if about_look {
+                s.hide_card()
+                s.looks = 0
+                s.offer(Choice { name, whole: true, stature: Stature {}, versions: looks_of(s.plain, 0), docs: [], view: s.view(now), width: w, height: h }, a)
+                return
+            }
+            let stature = s.stature_of(i, now)
+            s.hide_card()
+            s.offer(Choice { name: name.clone(), stature, versions: six_of(s.written, name, stature, s.rolls)?, docs: [], view: s.close_look(i, w, h, now), width: w, height: h }, a)
+            return
+        }
+        let .Some(c) = s.six.take() else { return }
+        let c = move c
+        let which = std.num.min(e.x.to_u64(), std.num.max(c.versions.len(), 1) - 1)
+        if e.held == USE_ONE {
+            let v = Version { name: c.versions[which].name.clone(), make: c.versions[which].make.clone() }
+            s.six = .Some(move c)
+            s.leave_six()
+            if about_look {
+                if v.make.len() > 0 { let _ = s.make("${v.name} Look", "", v.make, a, now) }
+                return
+            }
+            let _ = s.make("${v.name} for ${said(name)}", name, v.make, a, now)
+            return
+        }
+        s.rolls += 1
+        if e.held == SIX_NEAR {
+            c.turn += 1
+            c.versions = if about_look { looks_near(s.plain, c.versions[which], c.turn) } else { six_near(s.written, name, c.versions[which], c.stature, c.turn)? }
+        } else {
+            c.turn = 0
+            s.looks += 1
+            c.versions = if about_look { looks_of(s.plain, s.looks) } else { six_of(s.written, name, c.stature, s.rolls)? }
+        }
+        s.offer(move c, a)
+    } catch { Issue { path, message, suggestion } => {
+        Window.note(std.bytes.of_str("No other versions of ${said(name)}: ${Issue { path, message, suggestion }.text()}"))
+        s.leave_six()
+    } }
+}
+
+/// Whether some of the six still have to be painted.
+pub fn Showing.painting(s: Showing) -> bool { if s.six is .Some(c) { c.painted < c.docs.len() * ROUNDS.len() } else { false } }
+
+/// Gets the graphics card ready for the next of the six.
+priv fn Showing.start_version(mut s: Showing, c: Choice) -> Option<(Still, Scene)> needs { Gpu, std.sys.Fs, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    let script = try { open_script(c.docs[c.painted % c.docs.len()], s.dir, mut s.stage.library)? } catch { Invalid { .. } => return .None }
+    let scene = script.at(s.time)
+    let nodes = s.stage.geometry.nodes.len()
+    let world = s.stage.pose(scene)?
+    s.stage.send(world)?
+    // A new shape moves whatever comes after the meshes on the graphics card.
+    if s.stage.geometry.nodes.len() != nodes { s.world = s.stage.pose(s.scene)? }
+    s.still = .None
+    let first = c.painted < c.docs.len()
+    let (w, h) = if first { (c.width / 16 * 8, c.height / 16 * 8) } else { (c.width, c.height) }
+    let (w, h) = s.made_size(scene.look, w, h)
+    let p = world.params(scene, c.view.in_shape(s.job.width.to_f32() / s.job.height.to_f32(), w.to_f32() / h.to_f32()), w, h)
+    p.guides = 1
+    if Gpu.begin(w, h) != 0 { fail GpuError { message: "out of GPU memory" } }
+    let e = effort(w, h)
+    if scene.look.is_drawn() { return .Some((Still { p, effort: move e }, move scene)) }
+    e.even(std.num.min(ROUNDS[c.painted / c.docs.len()], std.num.max(s.scene.render.samples, ROUNDS[0])))
+    .Some((Still { p, units: e.units(0, 1), effort: move e }, move scene))
+}
+
+/// Goes on painting the six, a bite at a time so that neither hands nor the rest of the screen have to wait.
+pub fn Showing.paint_version(mut s: Showing) needs { Gpu, Window, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    if !s.painting() { return }
+    let .Some(c) = s.six.take() else { return }
+    let c = move c
+    let k = if c.still.take() is .Some(k) { k } else if s.start_version(c)? is .Some(k) {
+        c.scene = .Some(move k.1)
+        k.0
+    } else {
+        c.painted += 1
+        s.six = .Some(move c)
+        return
+    }
+    let k = move k
+    if k.units.len() > 0 {
+        let stop = std.num.min(k.at + k.batch, k.units.len())
+        let took = trace(k.p, k.units[k.at..stop], mut k.effort)?
+        k.batch = std.num.clamp((stop - k.at) * BITE_NANOS / took, 32, k.batch * 4)
+        k.at = stop
+        if stop < k.units.len() {
+            c.still = .Some(move k)
+            s.six = .Some(move c)
+            return
+        }
+        k.effort.settle()
+        let err: [u8; 512] = [0; 512]
+        if Gpu.count(k.effort.done) != 0 || Gpu.denoise(OWN_WAY, mut err) < 0 { fail GpuError { message: message(err) } }
+    }
+    let scene = c.scene.take()
+    if scene is .Some(x) {
+        let none: Option<Vec<math.Vec3>> = .None
+        let px = pixels_of(x, s.time, k.p, s.job.stops ?? s.stops ?? x.render.exposure, false, 8, mut none)?
+        let (w, h) = (k.p.width, k.p.height)
+        let n = if x.look.pixel > 1 { std.num.max(c.width / w, 1) } else { 1 }
+        Window.tile((c.painted % c.docs.len()).to_u32(), if n > 1 { enlarged(px, w, h, w * n, h * n) } else { px }, w * n, h * n)
+    }
+    c.painted += 1
+    Window.progress(c.painted.to_f32() / (c.docs.len() * ROUNDS.len()).to_f32())
+    s.six = .Some(move c)
+    if !s.painting() { let _ = Gpu.begin(8, 8) }
+}
+
+/// Everything of these panels that hands can do.
+pub fn Showing.attend_panels(mut s: Showing, e: Deed, words: str, a: Args, now: u64) needs { Gpu, Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    if e.kind == PENCIL {
+        s.settle_trial(a, now, true)
+        let _ = s.close_corners(false, a, now)?
+        if e.held == 0 { s.pick_up(!s.pencil.held, now) }
+    } else if e.kind == SIX {
+        s.settle_trial(a, now, true)
+        s.choose(e, a, now)?
+    } else if e.kind == KEY { s.attend_keys(e, a, now)? } else if e.kind == SUN { s.attend_sun(e, a, now) } else if e.kind == WORDS { s.write_words(e, words, a, now) } else if e.kind == FIELD { s.set_detail(e, words, a, now) } else if e.kind == SUBJECT {
+        s.settle_trial(a, now, true)
+        s.turn_to(path_in(words), now)?
+    } else if e.kind == DETAILS {
+        s.detailed = e.x > 0.5
+        s.told_text = ""
+        s.stir()
+        if s.detailed { s.hide_card() }
+    } else if e.kind == SET_CAMERA {
+        if s.own is .None { return }
+        s.settle_trial(a, now, true)
+        if s.view(now).as_camera(s.plain) is .Some(make) { if s.make("Move Camera", "camera", make, a, now) { s.fly(.None, now) } } else { Window.note(std.bytes.of_str("This camera moves over time. Its keys are in Details, under Camera.")) }
+    } else if e.kind == SOUND { s.attend_sounds(e, words, a, now) } else if e.kind == HOLD { s.set_hold(e, words, now) } else if e.kind == COMPARE { s.attend_compare(e, a, now) } else if e.kind == CIRCLE { s.set_circling(!s.circling && s.circle is .None) }
+}

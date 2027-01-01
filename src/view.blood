@@ -1,0 +1,456 @@
+/// Cameras: turning options into the vectors the GPU uses, and fitting things in frame.
+namespace kiln
+
+@derive(Copy)
+pub struct View { position: math.Vec3, look_at: math.Vec3, up: math.Vec3, fov: f32, aperture: f32 = 0.0, focus: f32 = 0.0
+    /// Without perspective, the metres from the bottom of the picture to the top. 0 has perspective.
+    tall: f32 = 0.0
+}
+
+/// The metres from the bottom of the picture to the top, as far away as `at`.
+pub fn View.tall_at(v: View, at: math.Vec3) -> f32 {
+    if v.tall > 0.0 { v.tall } else { 2.0 * std.f32.tan(v.fov * std.f32.PI / 360.0) * std.f32.max(at.sub(v.position).dot(axes(v).fwd), 0.0) }
+}
+
+@derive(Copy)
+priv struct Axes { right: math.Vec3, up: math.Vec3, fwd: math.Vec3 }
+
+priv fn axes(v: View) -> Axes {
+    let fwd = v.look_at.sub(v.position).normalize_or_zero()
+    let right = fwd.cross(v.up)
+    // Looking straight along `up` leaves the roll undefined, so pick one.
+    if right.length() < 1.0e-4 { right = fwd.cross(if v.up.y.abs() < 0.9 { math.Vec3.Y } else { math.Vec3.X }) }
+    right = right.normalize_or_zero()
+    Axes { right, up: right.cross(fwd), fwd }
+}
+
+/// How far to step back from `c` along `dir` until every corner of `b` fits with a small margin.
+pub fn distance_to_fit(b: Box3, c: math.Vec3, dir: math.Vec3, up: math.Vec3, fov: f32, aspect: f32) -> f32 {
+    let a = axes(View { position: c.add(dir), look_at: c, up, fov })
+    let ty = std.f32.tan(fov * std.f32.PI / 360.0) * 0.88
+    let tx = ty * aspect
+    let far: f32 = 0.001
+    for i in 0u64..8 {
+        let q = b.corner(i).sub(c)
+        far = std.f32.max(far, std.f32.max(q.dot(a.right).abs() / tx, q.dot(a.up).abs() / ty) - q.dot(a.fwd))
+    }
+    far
+}
+
+/// The same without perspective: how far to step back, and how many metres to show. Far enough that nothing which sticks
+/// out towards the camera is cut off.
+pub fn flat_fit(b: Box3, c: math.Vec3, dir: math.Vec3, up: math.Vec3, aspect: f32) -> (f32, f32) {
+    let a = axes(View { position: c.add(dir), look_at: c, up, fov: 35.0 })
+    let tall: f32 = 0.001
+    let near: f32 = 0.0
+    for i in 0u64..8 {
+        let q = b.corner(i).sub(c)
+        tall = std.f32.max(tall, std.f32.max(q.dot(a.right).abs() / aspect, q.dot(a.up).abs()) * 2.0 / 0.88)
+        near = std.f32.max(near, -q.dot(a.fwd))
+    }
+    (near + tall * 2.0, tall)
+}
+
+priv fn listed(all: [u64], i: u64) -> bool {
+    for k in all { if k == i { return true } }
+    false
+}
+
+pub fn World.subject(w: World, frame: [u64]) -> Box3 {
+    let b = Box3 {}
+    let solid = false
+    for t in w.things { if !t.is_plane { solid = true } }
+    for i in 0..w.things.len() {
+        let t = w.things[i]
+        let wanted = if frame.len() > 0 { listed(frame, i) } else { !(t.is_plane && solid) }
+        if wanted { b = b.join(t.bounds) }
+    }
+    if b.min.x > b.max.x { Box3 { min: v3(-1.0, -1.0, -1.0), max: math.Vec3.ONE } } else { b }
+}
+
+priv fn turned(v: math.Vec3, axis: math.Vec3, degrees: f32) -> math.Vec3 { math.Quat.from_axis_angle(axis, degrees * std.f32.PI / 180.0).mul_vec3(v) }
+
+/// Swings a direction around `up`, then raises it, stopping just short of straight up or down.
+priv fn swung(dir: math.Vec3, up: math.Vec3, orbit: (f32, f32)) -> math.Vec3 {
+    let d = turned(dir, up, orbit.0)
+    if orbit.1 == 0.0 { return d }
+    let flat = d.sub(up.scale(d.dot(up)))
+    if flat.length() < 1.0e-5 { return d }
+    let now = std.f32.asin(std.f32.clamp(d.dot(up), -1.0, 1.0)) * 180.0 / std.f32.PI
+    let goal = std.f32.clamp(now + orbit.1, -89.9, 89.9) * std.f32.PI / 180.0
+    flat.normalize_or_zero().scale(std.f32.cos(goal)).add(up.scale(std.f32.sin(goal)))
+}
+
+/// Where an automatic camera aims and how far back it stands. Fixed for a whole animation, so that it
+/// neither drifts nor zooms by itself.
+@derive(Copy)
+pub struct Framing { center: math.Vec3, distance: f32, tall: f32 = 0.0 }
+
+/// The direction from the subject to an automatic camera.
+pub fn CameraOptions.side(c: CameraOptions) -> math.Vec3 { swung(c.from_, c.up, c.orbit) }
+
+pub fn World.view(w: World, c: CameraOptions, aspect: f32, how: Option<Framing>) -> View {
+    let b = w.subject(c.frame)
+    let center = if how is .Some(h) { h.center } else { b.center() }
+    let target: Option<math.Vec3> = if c.target is .Some(i) { .Some(w.things[i].bounds.center()) } else { c.look_at }
+    let v = if c.position is .Some(p) {
+        let at = target ?? center
+        let away = p.sub(at)
+        View { position: at.add(swung(away.normalize_or_zero(), c.up, c.orbit).scale(away.length())), look_at: at, up: c.up, fov: c.fov }
+    } else {
+        let dir = c.side()
+        let (far, tall) = if how is .Some(h) { (h.distance, h.tall) } else if c.flat { flat_fit(b, center, dir, c.up, aspect) } else { (distance_to_fit(b, center, dir, c.up, c.fov, aspect), 0.0f32) }
+        let away = far
+        let f = View { position: center.add(dir.scale(away)), look_at: center, up: c.up, fov: c.fov, tall }
+        // An explicit target pans the fitted camera without moving it closer. Without perspective, it is the side that
+        // was asked for which counts, so the camera moves along.
+        if target is .Some(t) {
+            f.look_at = t
+            if c.flat { f.position = t.add(dir.scale(away)) }
+        }
+        f
+    }
+    let away = v.position.sub(v.look_at)
+    // Seen from straight above, going around means turning the picture.
+    if away.normalize_or_zero().cross(v.up).length() < 1.0e-4 { v.up = turned(axes(v).up, c.up, c.orbit.0) }
+    if c.flat { v.tall = (c.tall ?? (if v.tall > 0.0 { v.tall } else { 2.0 * std.f32.tan(v.fov * std.f32.PI / 360.0) * away.length() })) / c.zoom } else { v.position = v.look_at.add(away.scale(1.0 / c.zoom)) }
+    let a = axes(v)
+    let tall = v.tall_at(v.look_at)
+    let slide = a.right.scale(c.pan.0 * tall * aspect).add(a.up.scale(c.pan.1 * tall))
+    v.position = v.position.add(slide)
+    v.look_at = v.look_at.add(slide)
+    if c.roll != 0.0 { v.up = turned(a.up, a.fwd, c.roll) }
+    v.aperture = c.aperture
+    v.focus = c.focus ?? v.look_at.sub(v.position).length()
+    v
+}
+
+pub fn World.params(w: World, s: Scene, v: View, width: u32, height: u32) -> Params {
+    let a = axes(v)
+    let flat = v.tall > 0.0
+    // The filter mixes neighbours, which would blur large pixels.
+    let t = if flat { v.tall * 0.5 } else { std.f32.tan(v.fov * std.f32.PI / 360.0) }
+    let p = Params {
+        across: effort(width, height).across.to_u32()
+        width, height, max_bounces: s.render.max_bounces, seed: s.render.seed, root: w.root, light_count: w.lights.len().to_u32()
+        cam_pos: v.position, cam_fwd: a.fwd, cam_right: a.right.scale(t * width.to_f32() / height.to_f32()), cam_up: a.up.scale(t)
+        flat: if flat { 1 } else { 0 }, clear: if s.render.transparent { 1 } else { 0 }
+        lens_radius: if flat { 0.0 } else { v.aperture }, focus: v.focus, clamp_indirect: s.render.clamp_indirect, tent: if s.render.tent && s.look.pixel == 0 { 1 } else { 0 }
+        env_bottom: s.env_bottom, env_top: s.env_top
+    }
+    for l in s.lights {
+        if l is .Sun { direction, irradiance, angle } && luminance(irradiance) > 0.0 {
+            // 1 - cos, written so that it stays accurate for a sun half a degree wide.
+            let half = std.f32.sin(angle * std.f32.PI / 720.0)
+            let cap = 2.0 * half * half
+            p.sun_pick = 1.0 / (1.0 + (if w.lights.len() > 0 { 1.0 } else { 0.0 }) + (if w.sky is .Some(_) { 1.0 } else { 0.0 }))
+            p.sun_dir = direction.neg()
+            p.sun_cos_max = 1.0 - cap
+            p.sun_radiance = irradiance.scale(1.0 / (std.f32.PI * cap * (2.0 - cap)))
+        }
+    }
+    if w.sky is .Some(k) {
+        p.sky = k.sheet
+        p.sky_tint = k.tint
+        p.sky_turn = k.turn
+        p.sky_wide = k.wide
+        p.sky_tall = k.tall
+        p.sky_pick = if p.sun_pick > 0.0 { p.sun_pick } else if w.lights.len() > 0 { 0.5 } else { 1.0 }
+    }
+    if s.backdrop is .Some(c) {
+        p.backdrop = c
+        p.has_backdrop = 1
+    }
+    if s.fog is .Some(f) && !s.look.is_drawn() {
+        p.mist = f.color
+        // 95 % of what is that far away is hidden.
+        p.mist_amount = 3.0 / f.distance
+        p.mist_from = f.start
+        p.mist_high = f.height
+        p.mist_ground = f.ground
+    }
+    if !s.look.is_drawn() { p.glow = s.render.glow }
+    // The lamp that gives the most to what the camera looks at, if that is more than the sun gives.
+    let spot = v.position.add(a.fwd.scale(v.focus))
+    let most = if p.sun_pick > 0.0 { luminance(p.sun_radiance) * 2.0 * std.f32.PI * (1.0 - p.sun_cos_max) } else { 0.0 }
+    for i in 0..std.num.min(s.lights.len(), w.lamps.len()) {
+        let (at, area, face, power, beam) = match s.lights[i] {
+            .Sun { .. } => { continue }
+            .Area { position, look_at, width, height, power, beam } => (position, width * height, look_at.sub(position).normalize_or_zero(), power.scale(1.0 / (std.f32.PI * width * height)), beam)
+            .Sphere { position, radius, power } => (position, std.f32.PI * radius * radius, math.Vec3.ZERO, power.scale(1.0 / (4.0 * std.f32.PI * std.f32.PI * radius * radius)), Beam {})
+        }
+        let to = spot.sub(at)
+        let far = std.f32.max(to.length(), 0.01)
+        let seen = if face.length() > 0.0 { std.f32.max(to.dot(face) / far, 0.0) * beam.sends(to.dot(face) / far) } else { 1.0 }
+        let gives = luminance(power) * area * seen / (far * far)
+        if gives > most {
+            most = gives
+            p.key = at
+            p.key_area = area
+            p.key_face = face
+            p.key_radiance = power
+            p.key_who = A_LAMP | w.lamps[i]
+        }
+    }
+    if w.light_total > 0.0 { p.light_pdf = (1.0 - p.sun_pick - p.sky_pick) / w.light_total }
+    p
+}
+
+/// Where pictures of shadows go: each is a part of a large square one, and there are up to eight of those.
+priv struct Shelves {
+    layers: u32
+    /// How many small ones, and how many sixes of them, the last square with such ones has.
+    singles: (u32, u32)
+    sixes: (u32, u32)
+}
+const SMALL_SHADE: u32 = 512
+const LARGE_SHADE: u32 = 2048
+/// One for each side of a lamp, three by two of them.
+const SIXTH_SHADE: u32 = 640
+const ALL_WAYS: u32 = 1 << 24
+const MELTS: u32 = 1 << 25
+
+priv fn Shelves.layer(mut h: Shelves) -> Option<u32> {
+    if h.layers >= 8 { return .None }
+    h.layers += 1
+    .Some(h.layers - 1)
+}
+
+/// Finds a place for the shadows of `b`, which has none if they are all taken.
+priv fn Shelves.put(mut h: Shelves, b: Bulb, side: u32, ways: bool) -> Bulb {
+    let b = b
+    let flag: u32 = if ways { ALL_WAYS } else { 0 }
+    let whole = side > SMALL_SHADE
+    let (last, used) = if whole { (0u32, 0u32) } else if ways { h.sixes } else { h.singles }
+    let most: u32 = if whole { 0 } else if ways { 2 } else { 16 }
+    let (at, k) = if used < most { (last, used) } else if h.layer() is .Some(n) { (n, 0u32) } else { return b }
+    if !whole { if ways { h.sixes = (at, k + 1) } else { h.singles = (at, k + 1) } }
+    let step = side / 64
+    let (x, y) = if ways { (0u32, k * 2 * step) } else { ((k % 4) * step, (k / 4) * step) }
+    b.side = side
+    b.tile = at | x << 8 | y << 16 | flag
+    b
+}
+
+/// Gives it a camera for its shadows, which sees `reach` to each side for each metre ahead.
+priv fn Bulb.facing(b: Bulb, at: math.Vec3, way: math.Vec3, reach: f32) -> Bulb {
+    let b = b
+    let a = axes(View { position: at, look_at: at.add(way), up: if way.z.abs() > 0.99 { math.Vec3.Y } else { math.Vec3.Z }, fov: 90.0 })
+    b.at = at
+    b.shade_right = a.right.scale(1.0 / reach)
+    b.shade_up = a.up.scale(1.0 / reach)
+    b.shade_fwd = a.fwd
+    b
+}
+
+/// The same lamp with a camera for the shadows of no more than what is `near` to a spot, if that is much finer.
+priv fn Bulb.finer(b: Bulb, spot: math.Vec3, near: f32) -> Option<Bulb> {
+    // Goes along in steps, like the picture of a sun.
+    let near = std.f32.exp2(std.f32.ceil(std.f32.log2(std.f32.max(near, 1.0e-4)) * 2.0) * 0.5)
+    let step = near / 8.0
+    let v = spot.sub(b.at)
+    let ahead = v.dot(b.shade_fwd)
+    let was = ahead / b.shade_right.length()
+    if ahead <= 0.0 || near * 1.4 > was * LARGE_SHADE.to_f32() / b.side.to_f32() { return .None }
+    let (right, up) = (b.shade_right.normalize_or_zero(), b.shade_up.normalize_or_zero())
+    let (x, y, z) = (std.f32.round(v.dot(right) / step) * step, std.f32.round(v.dot(up) / step) * step, std.f32.max(std.f32.round(ahead / step), 1.0) * step)
+    if b.kind == 0 { return .Some(b.facing(b.at.add(right.scale(x)).add(up.scale(y)), b.shade_fwd, near / ahead)) }
+    let way = right.scale(x).add(up.scale(y)).add(b.shade_fwd.scale(z))
+    .Some(b.facing(b.at, way.normalize_or_zero(), near / way.length()))
+}
+
+/// Something flat that shines ahead.
+priv fn panel(at: math.Vec3, face: math.Vec3, right: math.Vec3, wide: f32, up: math.Vec3, tall: f32, light: math.Vec3, spot: math.Vec3) -> Bulb {
+    let little = std.f32.max(wide, tall) * 2.0 < std.f32.max(spot.sub(at).length(), 0.01) * 0.25
+    Bulb { at, kind: if little { 3 } else { 2 }, right, wide, up, tall, face, area: wide * tall * 4.0, light, soft: if little { 1.0 } else { 0.6 } }.facing(at, face, 1.8)
+}
+
+/// How many things that glow are lamps in quick pictures, the brightest ones.
+const GLOWING: u64 = 16
+/// What share of the light of all lamps a thing that glows has to add before it counts as one.
+priv const FAINT: f32 = 0.005
+
+/// Lamps in place of something that glows: one for each side if it is flat, and otherwise a ball of the same surface.
+priv fn lamps_of(tris: [LightTri], spot: math.Vec3) -> Vec<Bulb> {
+    let out: Vec<Bulb> = []
+    let area: f32 = 0.0
+    let best: f32 = 0.0
+    let (middle, light) = (math.Vec3.ZERO, math.Vec3.ZERO)
+    let (ahead, right) = (math.Vec3.Z, math.Vec3.X)
+    for t in tris {
+        let n = t.e1.cross(t.e2)
+        let a = n.length() * 0.5
+        area += a
+        middle = middle.add(t.v0.add(t.e1.add(t.e2).scale(1.0 / 3.0)).scale(a))
+        light = light.add(t.radiance.scale(a))
+        if a > best * 1.001 {
+            best = a
+            ahead = n.normalize_or_zero()
+            // Of a rectangle's half, the two sides that aren't its diagonal.
+            let e3 = t.e2.sub(t.e1)
+            let (p, q, r) = (t.e1.dot(t.e2).abs(), t.e1.dot(e3).abs(), t.e2.dot(e3).abs())
+            right = (if p <= q && p <= r { t.e1 } else { e3 }).normalize_or_zero()
+        }
+    }
+    if area <= 0.0 { return move out }
+    middle = middle.scale(1.0 / area)
+    light = light.scale(1.0 / area)
+    let up = ahead.cross(right)
+    let (low, high) = (math.Vec3.splat(1.0e30), math.Vec3.splat(-1.0e30))
+    let front: f32 = 0.0
+    let back: f32 = 0.0
+    let reach: f32 = 0.0
+    for t in tris {
+        let n = t.e1.cross(t.e2).scale(0.5).dot(ahead)
+        if n > 0.0 { front += n } else { back -= n }
+        for v in [t.v0, t.v0.add(t.e1), t.v0.add(t.e2)] {
+            let d = v.sub(middle)
+            let x = v3(d.dot(right), d.dot(up), d.dot(ahead))
+            low = low.min(x)
+            high = high.max(x)
+            reach = std.f32.max(reach, std.f32.max(d.x.abs(), std.f32.max(d.y.abs(), d.z.abs())))
+        }
+    }
+    let size = high.sub(low)
+    if size.z < 0.3 * std.f32.min(size.x, size.y) {
+        let at = middle.add(right.scale((low.x + high.x) * 0.5)).add(up.scale((low.y + high.y) * 0.5))
+        let all = size.x * size.y
+        for (a, way, end) in [(front, 1.0f32, high.z), (back, -1.0f32, low.z)] {
+            if a > area * 0.05 { out.push(panel(at.add(ahead.scale(end)), ahead.scale(way), right, size.x * 0.5, up, size.y * 0.5, light.scale(a / all), spot)) }
+        }
+    } else { out.push(Bulb { at: middle, kind: 1, area: area * 0.25, light, near: reach }) }
+    move out
+}
+
+/// The scene's lamps for pictures without rays, with places for their shadows, which look at what is around `spot`, `far` from
+/// the camera, which sees `sight` to each side there. Things that glow come last, and then finer shadows for what is in the middle.
+pub fn Scene.bulbs(s: Scene, w: World, g: Geometry, spot: math.Vec3, far: f32, sight: f32) -> Vec<Bulb> needs { std.tasks.Tasks } {
+    let out: Vec<Bulb> = []
+    let shelves = Shelves { layers: 0, singles: (0, 16), sixes: (0, 2) }
+    for l in s.lights {
+        out.push(match l {
+            .Sun { direction, irradiance, angle } => {
+                let half = std.f32.sin(angle * std.f32.PI / 720.0)
+                let cap = 2.0 * half * half
+                // It goes along in steps, so that most frames can keep the picture and edges don't crawl.
+                let wide = std.f32.exp2(std.f32.ceil(std.f32.log2(std.f32.max(far, 1.0e-4) * 2.5) * 2.0) * 0.5)
+                let a = axes(View { position: math.Vec3.ZERO, look_at: direction, up: if direction.z.abs() > 0.99 { math.Vec3.Y } else { math.Vec3.Z }, fov: 90.0 })
+                let step = wide / 8.0
+                let spot = a.right.scale(std.f32.round(spot.dot(a.right) / step) * step).add(a.up.scale(std.f32.round(spot.dot(a.up) / step) * step)).add(a.fwd.scale(std.f32.round(spot.dot(a.fwd) / step) * step))
+                shelves.put(Bulb { at: spot, kind: 0, face: direction, area: cap, light: irradiance.scale(1.0 / (std.f32.PI * cap * (2.0 - cap))) }.facing(spot.sub(direction.scale(wide * 40.0)), direction, 1.0 / 40.0), LARGE_SHADE, false)
+            }
+            .Area { position, look_at, width, height, power, beam } => {
+                let face = look_at.sub(position).normalize_or_zero()
+                let a = axes(View { position, look_at, up: if face.z.abs() > 0.999 { math.Vec3.Y } else { math.Vec3.Z }, fov: 90.0 })
+                let b = panel(position, face, a.right, width * 0.5, a.up, height * 0.5, power.scale(1.0 / (std.f32.PI * width * height)), spot)
+                b.edge = beam.edge
+                b.full = beam.full
+                shelves.put(b, if b.kind == 3 { LARGE_SHADE } else { SMALL_SHADE }, false)
+            }
+            .Sphere { position, radius, power } => shelves.put(Bulb { at: position, kind: 1, area: std.f32.PI * radius * radius, light: power.scale(1.0 / (4.0 * std.f32.PI * std.f32.PI * radius * radius)) }, SIXTH_SHADE, true)
+        })
+    }
+    // Of what glows, only what can be told from the lamps somewhere in sight: a lit window far away lights nothing here.
+    let least: f32 = 0.0
+    for b in out { least += b.at_spot(spot) * FAINT }
+    let glows: Vec<(f32, u64, f32)> = []
+    let shines: Vec<Shine> = [x for x in w.shines if !x.lamp]
+    // How much of the light of each gets here, and the lamps that stand for it.
+    let known = std.tasks.par_map_dynamic(shines, 1) { x =>
+        let tris = x.tris(g)
+        (reach_of(tris, spot, far), lamps_of(tris, spot))
+    }
+    for i in 0..known.len() {
+        let much = known[i].0
+        if much > least { glows.push((-much, i, if least > 0.0 { std.f32.min(much / least - 1.0, 1.0) } else { 1.0 })) }
+    }
+    glows.sort()
+    glows.truncate(GLOWING)
+    for (_, i, there) in glows {
+        for b in known[i].1 {
+            let b = b
+            b.light = b.light.scale(there)
+            out.push(shelves.put(b, SMALL_SHADE, b.kind == 1))
+        }
+    }
+    // Shadows that melt away take a while, so only suns and balls that matter have them.
+    let all: f32 = 0.0
+    for b in out { all += b.at_spot(spot) }
+    for i in 0..out.len() { if out[i].kind < 2 && out[i].at_spot(spot) > all * 0.2 { out[i].tile |= MELTS } }
+    for i in 0..s.lights.len() {
+        let b = out[i]
+        if b.side == 0 || b.kind == 1 || b.at_spot(spot) < all * 0.05 || out.len() >= 40 { continue }
+        if b.finer(spot, sight * 1.3) is .Some(c) {
+            let c = shelves.put(c, LARGE_SHADE, false)
+            if c.side == 0 { continue }
+            c.tile |= MELTS
+            c.closer = FINER
+            out[i].closer = out.len().to_u32()
+            out.push(c)
+        }
+    }
+    // What is so far from a small lamp that its light is lost in that of the others needs no shadow from it, and drawing all of a scene
+    // for each side of each takes longer than the picture. In steps, so that most frames can keep theirs.
+    for i in 0..out.len() {
+        if out[i].kind != 1 { continue }
+        let far = std.f32.sqrt(luminance(out[i].light) * out[i].area / std.f32.max(all * LOST, 1.0e-20))
+        out[i].wide = std.f32.exp2(std.f32.ceil(std.f32.log2(std.f32.max(far, 1.0e-6)) * 2.0) * 0.5)
+    }
+    move out
+}
+/// What share of all light is too little to miss.
+priv const LOST: f32 = 0.004
+
+/// About how much of its light gets to a spot if nothing is in the way.
+priv fn Bulb.at_spot(b: Bulb, spot: math.Vec3) -> f32 {
+    if b.kind == 0 { return luminance(b.light) * b.area * 2.0 * std.f32.PI }
+    let away = spot.sub(b.at)
+    luminance(b.light) * b.area / std.f32.max(away.dot(away), b.area)
+}
+
+/// About how much light of a thing that glows gets to where it does most, within `far` of a spot.
+priv fn reach_of(tris: [LightTri], spot: math.Vec3, far: f32) -> f32 {
+    let mid = math.Vec3.ZERO
+    let all: f32 = 0.0
+    for t in tris {
+        let area = t.e1.cross(t.e2).length() * 0.5
+        mid = mid.add(t.v0.add(t.e1.add(t.e2).scale(1.0 / 3.0)).scale(area))
+        all += area
+    }
+    if all <= 0.0 { return 0.0 }
+    let away = std.f32.max(mid.scale(1.0 / all).sub(spot).length() - far, 0.0)
+    // Half of it is on the far side, and what is close sees no more than all around it.
+    sum_of(tris) * 0.25 / std.f32.max(away * away, all * 0.25)
+}
+
+/// How bright they are in all.
+priv fn sum_of(tris: [LightTri]) -> f32 {
+    let sum: f32 = 0.0
+    for t in tris { sum += luminance(t.radiance) * t.e1.cross(t.e2).length() }
+    sum
+}
+
+/// The same camera, for only a part of its picture. Places go from 0 to 1.
+pub fn Params.part_of(p: Params, x0: f32, y0: f32, x1: f32, y1: f32, width: u32, height: u32) -> Params {
+    let q = p
+    let aside = p.cam_right.scale(x0 + x1 - 1.0).add(p.cam_up.scale(1.0 - y0 - y1))
+    if p.flat != 0 { q.cam_pos = p.cam_pos.add(aside) } else { q.cam_fwd = p.cam_fwd.add(aside) }
+    // A single spot still needs a direction for up and right.
+    q.cam_right = p.cam_right.scale(std.f32.max(x1 - x0, 1.0e-5))
+    q.cam_up = p.cam_up.scale(std.f32.max(y1 - y0, 1.0e-5))
+    q.width = width
+    q.height = height
+    q.across = effort(width, height).across.to_u32()
+    q
+}
+
+/// Pixel coordinates of a world point, or none when it is behind the camera.
+pub fn project(p: Params, at: math.Vec3) -> Option<(f32, f32)> {
+    let d = at.sub(p.cam_pos)
+    let z = d.dot(p.cam_fwd)
+    if z <= 1.0e-6 { return .None }
+    if p.flat != 0 { z = 1.0 }
+    let x = d.dot(p.cam_right) / (p.cam_right.dot(p.cam_right) * z)
+    let y = d.dot(p.cam_up) / (p.cam_up.dot(p.cam_up) * z)
+    .Some(((x * 0.5 + 0.5) * p.width.to_f32(), (0.5 - y * 0.5) * p.height.to_f32()))
+}

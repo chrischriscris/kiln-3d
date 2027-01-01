@@ -1,0 +1,112 @@
+namespace kiln
+
+const FROM: View = View { position: v3(3.0, -6.0, 2.0), look_at: v3(0.0, 0.0, 0.5), up: v3(0.0, 0.0, 1.0), fov: 40.0, focus: 6.0 }
+
+/// Where a point is in the picture, from 0 to 1.
+priv fn seen_at(v: View, p: math.Vec3) -> (f32, f32) {
+    let a = axes(v)
+    let t = std.f32.tan(v.fov * std.f32.PI / 360.0)
+    let q = Params { width: 1, height: 1, cam_pos: v.position, cam_fwd: a.fwd, cam_right: a.right.scale(t), cam_up: a.up.scale(t) }
+    project(q, p) ?? (-9.0, -9.0)
+}
+
+priv fn close(a: (f32, f32), b: (f32, f32)) -> bool { (a.0 - b.0).abs() < 1.0e-3 && (a.1 - b.1).abs() < 1.0e-3 }
+
+test "eye: what the hands hold stays under them" {
+    let up = math.Vec3.Z
+    let held = v3(0.7, 0.4, 0.9)
+    let was = seen_at(FROM, held)
+    let v = FROM
+    for _ in 0u64..12 { v = v.around(held, up, 17.0, -6.0) }
+    assert close(seen_at(v, held), was)
+    assert (v.position.sub(held).length() - FROM.position.sub(held).length()).abs() < 1.0e-3
+    // The horizon stays level.
+    assert axes(v).right.z.abs() < 1.0e-4
+    let near = v.nearer(held, 0.25)
+    assert close(seen_at(near, held), was)
+    assert (near.position.sub(held).length() - v.position.sub(held).length() * 0.25).abs() < 1.0e-3
+    let there = seen_at(near.slid(held, 0.2, -0.1), held)
+    assert close(there, (was.0 + 0.2, was.1 - 0.1))
+}
+
+test "eye: nobody goes over the top, and who starts there comes back" {
+    let up = math.Vec3.Z
+    let v = FROM
+    for _ in 0u64..50 { v = v.around(v.look_at, up, 0.0, -20.0) }
+    assert (v.tilt(up) + 89.0).abs() < 0.05
+    let top = View { position: v3(0.0, 0.0, 5.0), look_at: math.Vec3.ZERO, up: math.Vec3.Y, fov: 40.0, focus: 5.0 }
+    assert (top.around(math.Vec3.ZERO, up, 0.0, -10.0).tilt(up) + 90.0).abs() < 0.1
+    assert (top.around(math.Vec3.ZERO, up, 0.0, 30.0).tilt(up) + 60.0).abs() < 0.1
+}
+
+test "eye: flying begins and ends where it should, and goes around, not through" {
+    let to = View { position: v3(-3.0, 6.0, 2.0), look_at: v3(0.0, 0.0, 0.5), up: math.Vec3.Z, fov: 30.0, focus: 6.0 }
+    assert near_to(FROM.toward(to, 0.0).position, FROM.position, 1.0e-4)
+    assert near_to(FROM.toward(to, 1.0).position, to.position, 1.0e-4)
+    for i in 0u64..11 { assert (FROM.toward(to, i.to_f32() / 10.0).position.sub(to.look_at).length() - 6.87).abs() < 0.05 }
+}
+
+test "eye: another shape of picture never shows less" {
+    let wide = FROM.in_shape(1.5, 3.0)
+    assert wide.fov == FROM.fov
+    let tall = FROM.in_shape(1.5, 0.75)
+    // Half as wide for its height, so it has to see twice as high to be as wide as before.
+    assert (std.f32.tan(tall.fov * std.f32.PI / 360.0) - 2.0 * std.f32.tan(FROM.fov * std.f32.PI / 360.0)).abs() < 1.0e-4
+}
+
+test "eye: a copied camera fits into a scene" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let l = Library {}
+        let c = open_script(parse("{\"materials\": {\"m\": {}}, \"objects\": [{\"name\": \"b\", \"shape\": \"box\", \"material\": \"m\"}], ${FROM.told()}}")?, ".", mut l)?.at(0.0).camera
+        assert near_to(c.position ?? math.Vec3.ZERO, FROM.position, 1.0e-3) && near_to(c.look_at ?? math.Vec3.ZERO, FROM.look_at, 1.0e-3) && c.fov == FROM.fov
+    }
+}
+
+test "eye: flying forwards is level, wherever one looks, and looking around goes nowhere" {
+    let up = math.Vec3.Z
+    let down = FROM.looked(up, 0.0, 0.4)
+    assert near_to(down.position, FROM.position, 1.0e-4) && (FROM.tilt(up) - down.tilt(up) - 48.0).abs() < 0.05
+    // Fingers that go to the right look to the right.
+    assert axes(FROM.looked(up, 0.1, 0.0)).fwd.dot(axes(FROM).right) > 0.1
+    let there = down.flown(up, v3(0.0, 2.0, 0.0))
+    let by = there.position.sub(FROM.position)
+    assert by.z.abs() < 1.0e-4 && (by.length() - 2.0).abs() < 1.0e-3 && by.dot(axes(FROM).fwd) > 1.8
+    assert near_to(axes(there).fwd, axes(down).fwd, 1.0e-4)
+    assert near_to(FROM.flown(up, v3(0.0, 0.0, 1.5)).position, FROM.position.add(v3(0.0, 0.0, 1.5)), 1.0e-4)
+    // Past what was in focus, something still is.
+    assert there.flown(up, v3(0.0, 40.0, 0.0)).focus > 1.0
+}
+
+/// How far one gets in two seconds, one of them with keys down, when each picture takes that long.
+priv fn way_in(keys: u32, step: u64) -> math.Vec3 {
+    let w = Wings {}
+    w.press(keys, 5_000_000_000)
+    let at = math.Vec3.ZERO
+    let now: u64 = 5_000_000_000
+    let up = false
+    while now < 7_000_000_000 {
+        now += step
+        if now > 6_000_000_000 && !up {
+            w.press(0, now)
+            up = true
+        }
+        at = at.add(w.beat(now).0)
+    }
+    assert !w.going()
+    at
+}
+
+test "eye: keys fly just as far when pictures take longer, and stop soon after" {
+    let quick = way_in(KEY_FORWARDS, 8_000_000)
+    let slow = way_in(KEY_FORWARDS, 50_000_000)
+    assert (quick.y - 1.0).abs() < 0.03 && (slow.y - 1.0).abs() < 0.08 && quick.x == 0.0 && quick.z == 0.0
+    assert (way_in(KEY_LEFT | KEY_FAST, 8_000_000).x + 3.0).abs() < 0.08
+    // To the side as well isn't faster.
+    assert (way_in(KEY_FORWARDS | KEY_RIGHT, 8_000_000).length() - 1.0).abs() < 0.03
+    assert way_in(KEY_FORWARDS | KEY_BACK, 8_000_000).length() == 0.0
+    // A key that was up again before there was a picture still did something.
+    let w = Wings {}
+    w.press(KEY_UP, 1_000_000_000)
+    w.press(0, 1_004_000_000)
+    assert w.going() && w.beat(1_015_000_000).0.z > 0.0
+}

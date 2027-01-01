@@ -1,0 +1,21 @@
+/// Kiln: a small GPU path tracer built to be driven by agents.
+Package {
+    name: "kiln"
+    version: "0.1.0"
+    entry: "kiln.main"
+    deps: [Dep { name: "math", source: .Blood }, Dep { name: "image", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["kiln_gpu_*", "kiln_movie_*", "kiln_photo_*", "kiln_sound_*", "kiln_window_*"]
+        macos: Link {
+            c_sources: ["native/metal.m", "native/movie.m", "native/photo.m", "native/clips.m", "native/sound.m", "native/window.m", "native/touch.m", "native/details.m", "native/six.m", "native/strip.m", "native/sun.m", "native/home.m", "native/talk.m", "native/chat.m", "native/message.m", "native/jobs.m", "native/question.m", "native/compare.m", "native/controls.m"]
+            include_dirs: ["native"]
+            c_flags: ["-std=c23", "-fobjc-arc"]
+            frameworks: ["Metal", "Foundation", "AVFoundation", "AudioToolbox", "CoreMedia", "CoreVideo", "AppKit", "QuartzCore", "IOSurface", "Accelerate", "CoreImage", "UniformTypeIdentifiers", "Vision", "ImageIO"]
+        }
+        linux: Link {
+            c_sources: ["native/vulkan.c", "native/ffmpeg.c", "native/no_photo.c", "native/sound.c", "native/no_window.c", "native/gnome/stubs.c", "native/gnome/base.c", "native/gnome/window.c", "native/gnome/touch.c", "native/gnome/details.c", "native/gnome/six.c", "native/gnome/strip.c", "native/gnome/sun.c", "native/gnome/home.c", "native/gnome/talk.c", "native/gnome/chat.c", "native/gnome/message.c", "native/gnome/jobs.c", "native/gnome/question.c", "native/gnome/compare.c", "native/gnome/controls.c"]
+            include_dirs: ["native", "native/gnome/sys"]
+            c_flags: ["-std=gnu11"]
+        }
+    }
+}

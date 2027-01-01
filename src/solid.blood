@@ -1,0 +1,597 @@
+/// Models made of parts. Each part knows how far any point is from its surface, below 0 inside.
+/// Joining, cutting and melting parts together are then sums on distances.
+///
+/// Nothing here may change faster than 1 per metre: the mesher skips empty space by trusting that.
+namespace kiln
+
+@derive(Copy)
+pub enum Body {
+    Box { half: math.Vec3, round: f32 }
+    Ball { half: math.Vec3 }
+    /// A cylinder, or a cone when `top` isn't 1. `top` is how wide the top is next to the bottom.
+    Drum { rx: f32, ry: f32, half: f32, top: f32, round: f32 }
+    Ring { major: f32, minor: f32 }
+    /// Runs of `spans`.
+    Path { first: u64, count: u64 }
+    /// An outline from `chains`, pushed up and down.
+    Sheet { first: u64, count: u64, half: f32, round: f32, top: f32, twist: f32, slow: f32 }
+    /// An outline of radius and height, spun around z.
+    Spun { first: u64, count: u64 }
+    /// Another model: a run of `leaves`.
+    Group { first: u64, count: u64 }
+}
+
+@derive(Copy, Eq)
+pub enum Op { Add, Cut, Keep, Paint }
+
+/// One copy of a part.
+pub struct Leaf {
+    op: Op
+    blend: f32
+    body: Body
+    /// From the model to the part, which is `scale` times smaller.
+    back: math.Transform
+    scale: f32
+    shell: f32
+    bump: f32
+    bump_size: f32
+    /// Whether its distance is never less than the distance to `bounds`.
+    true_: bool
+    /// Which part of the outermost model it is.
+    part: u32
+    /// `NOTHING` when the object decides.
+    material: u32
+    /// What it can reach, in the model.
+    bounds: Box3
+    /// The bone it was put on, or `NOTHING`.
+    bone: u32
+    /// How thin its thinnest bit is, and how thick it is as a whole.
+    slim: f32
+    girth: f32
+}
+
+@derive(Copy)
+priv struct Seg {
+    a: math.Vec3, b: math.Vec3, ra: f32, rb: f32
+    /// Which way it goes, how far, and how its side slopes. `cos` is 0 when one ball is inside the other.
+    dir: math.Vec3, length: f32, sin: f32, cos: f32
+}
+
+pub fn seg_of(a: math.Vec3, b: math.Vec3, ra: f32, rb: f32) -> Seg {
+    let ab = b.sub(a)
+    let l = ab.length()
+    let rr = ra - rb
+    let a2 = l * l - rr * rr
+    if a2 <= 1.0e-12 { return Seg { a, b, ra, rb, dir: math.Vec3.ZERO, length: l, sin: 0.0, cos: 0.0 } }
+    Seg { a, b, ra, rb, dir: ab.scale(1.0 / l), length: l, sin: rr / l, cos: std.f32.sqrt(a2) / l }
+}
+/// A few segments, and a ball around them.
+@derive(Copy)
+priv struct Span { center: math.Vec3, radius: f32, first: u64, count: u64 }
+@derive(Copy)
+priv struct Edge { x0: f32, y0: f32, x1: f32, y1: f32, axis: bool }
+/// A few edges in a row, the box around them, and the heights they start and end at.
+@derive(Copy)
+priv struct Chain { x0: f32, y0: f32, x1: f32, y1: f32, from_: f32, to: f32, first: u64, count: u64, groups: [Edges; 2] }
+
+/// Four edges measured together. Empty places don't cross a line or count for distance.
+@derive(Copy)
+priv struct Edges {
+    x: simd<f32, 4>, y: simd<f32, 4>, end: simd<f32, 4>
+    dx: simd<f32, 4>, dy: simd<f32, 4>, length2: simd<f32, 4>, counts: simd<bool, 4>
+}
+
+priv fn edges_of(edges: [Edge]) -> Edges {
+    let x: [f32; 4] = [0.0; 4]
+    let y: [f32; 4] = [0.0; 4]
+    let end: [f32; 4] = [0.0; 4]
+    let dx: [f32; 4] = [0.0; 4]
+    let dy: [f32; 4] = [0.0; 4]
+    let length2: [f32; 4] = [1.0; 4]
+    let counts: [bool; 4] = [false; 4]
+    for i in 0..edges.len() {
+        let e = edges[i]
+        x[i] = e.x0
+        y[i] = e.y0
+        end[i] = e.y1
+        dx[i] = e.x1 - e.x0
+        dy[i] = e.y1 - e.y0
+        length2[i] = dx[i] * dx[i] + dy[i] * dy[i]
+        counts[i] = !e.axis
+    }
+    Edges { x: std.simd.f32x4.from_array(x), y: std.simd.f32x4.from_array(y), end: std.simd.f32x4.from_array(end),
+        dx: std.simd.f32x4.from_array(dx), dy: std.simd.f32x4.from_array(dy), length2: std.simd.f32x4.from_array(length2), counts: std.simd.boolx4.from_array(counts) }
+}
+
+/// A model ready to be measured. The outermost one is the last run of `leaves`.
+pub struct Solid {
+    leaves: Vec<Leaf> = []
+    first: u64 = 0
+    segs: Vec<Seg> = []
+    spans: Vec<Span> = []
+    outlines: Vec<Edge> = []
+    chains: Vec<Chain> = []
+    parts: Vec<str> = []
+    sticks: Vec<Stick> = []
+    /// Where the surface has to bend, and so needs enough corners.
+    joints: Vec<math.Vec3> = []
+    /// Where it will change, and how wide a cell may be there.
+    busy: Vec<(Box3, f32)> = []
+    /// Thinnest thing in it, and whose it is.
+    thin: f32 = 1.0e18
+    thin_part: u32 = 0
+    /// Metres, or 0 to choose.
+    detail: f32 = 0.0
+    materials: u64 = 0
+}
+
+/// What is at a point.
+@derive(Copy)
+pub struct Spot { d: f32, part: u32, material: u32, paint: u32 = 0xffff_ffff }
+
+const FAR: f32 = 1.0e18
+
+@inline(always)
+priv fn least(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline(always)
+priv fn most(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline(always)
+priv fn length2(x: f32, y: f32) -> f32 { std.f32.sqrt(x * x + y * y) }
+
+/// Exact distance to an ellipsoid, or an ellipse when `flat`, by Newton's method. It starts where the
+/// curve is steepest and only ever moves one way, so it can't miss. It looks for where 1/length(u) is 1 instead of
+/// where length(u) is, because that is almost a straight line, and so takes 3 steps instead of 6.
+priv fn oval(p: math.Vec3, r: math.Vec3, flat: bool) -> f32 {
+    let m = if flat { least(r.x, r.y) } else { least(r.x, least(r.y, r.z)) }
+    if r.x == r.y && (flat || r.y == r.z) { return (if flat { length2(p.x, p.y) } else { p.length() }) - r.x }
+    // Work in units of the smallest radius. Exactly on a middle plane the closest point isn't unique, so step off it.
+    let a = v3(r.x / m, r.y / m, if flat { 1.0 } else { r.z / m })
+    let y = v3(most(p.x.abs() / m, 1.0e-5), most(p.y.abs() / m, 1.0e-5), if flat { 0.0 } else { most(p.z.abs() / m, 1.0e-5) })
+    let e = v3(a.x * a.x - 1.0, a.y * a.y - 1.0, a.z * a.z - 1.0)
+    let g = v3(a.x * y.x, a.y * y.y, a.z * y.z)
+    let s = most(g.x - e.x, g.y - e.y)
+    if !flat { s = most(s, g.z - e.z) }
+    for _ in 0u64..12 {
+        let u = v3(g.x / (s + e.x), g.y / (s + e.y), if flat { 0.0 } else { g.z / (s + e.z) })
+        let f = u.x * u.x + u.y * u.y + u.z * u.z
+        let k = u.x * u.x / (s + e.x) + u.y * u.y / (s + e.y) + (if flat { 0.0 } else { u.z * u.z / (s + e.z) })
+        let step = f * (std.f32.sqrt(f) - 1.0) / k
+        s += step
+        // The next one would be about the square of this.
+        if step <= s * 3.0e-4 { break }
+    }
+    let x = v3(a.x * g.x / (s + e.x), a.y * g.y / (s + e.y), if flat { 0.0 } else { a.z * g.z / (s + e.z) })
+    let d = x.sub(y).length() * m
+    if s < 1.0 { -d } else { d }
+}
+
+/// Distance to something with a flat top and bottom, from the distance to its outline.
+@inline(always)
+priv fn upright_prism(d2: f32, z: f32, half: f32, round: f32) -> f32 {
+    let x = d2 + round
+    let y = z.abs() - half + round
+    least(most(x, y), 0.0) + length2(most(x, 0.0), most(y, 0.0)) - round
+}
+
+priv fn cone(q: f32, z: f32, low: f32, high: f32, half: f32) -> f32 {
+    let ax = q - least(q, if z < 0.0 { low } else { high })
+    let ay = z.abs() - half
+    let kx = high - low
+    let ky = 2.0 * half
+    let t = std.f32.clamp(((high - q) * kx + (half - z) * ky) / (kx * kx + ky * ky), 0.0, 1.0)
+    let bx = q - high + kx * t
+    let by = z - half + ky * t
+    let d = std.f32.sqrt(least(ax * ax + ay * ay, bx * bx + by * by))
+    if bx < 0.0 && ay < 0.0 { -d } else { d }
+}
+
+/// Distance to two balls and the cone that wraps them.
+priv fn round_cone(p: math.Vec3, s: Seg) -> f32 {
+    let pa = p.sub(s.a)
+    if s.cos == 0.0 { return least(pa.length() - s.ra, p.sub(s.b).length() - s.rb) }
+    // Along the axis and away from it, then against the slope.
+    let y = pa.dot(s.dir)
+    // Not from the lengths, which are nearly the same far along a thin one.
+    let x = pa.sub(s.dir.scale(y)).length()
+    let t = y * s.cos - x * s.sin
+    if t < 0.0 { return pa.length() - s.ra }
+    if t > s.length * s.cos { return p.sub(s.b).length() - s.rb }
+    x * s.cos + y * s.sin - s.ra
+}
+
+/// Signed distance to a closed outline. Edges along the axis of a spun shape are inside it, so they only count for the sign.
+priv fn Solid.outline(g: Solid, first: u64, count: u64, x: f32, y: f32) -> f32 {
+    let d: f32 = 1.0e30
+    let inside = false
+    let xx = std.simd.f32x4.splat(x)
+    let yy = std.simd.f32x4.splat(y)
+    let zero = std.simd.f32x4.splat(0.0)
+    let crossings = std.simd.boolx4.splat(false)
+    for i in first..first + count {
+        let c = g.chains[i]
+        let gx = most(most(c.x0 - x, x - c.x1), 0.0)
+        let gy = most(most(c.y0 - y, y - c.y1), 0.0)
+        let close = gx * gx + gy * gy < d
+        // Clear of it on one side, where it starts and ends says how often a line through the point crosses it.
+        if !close && (gy > 0.0 || gx > 0.0) {
+            if x < c.x0 && (y >= c.from_) != (y >= c.to) { inside = !inside }
+            continue
+        }
+        let best = std.simd.f32x4.splat(d)
+        for k in 0u64..2 {
+            if k == 1 && c.count <= 4 { break }
+            let e = c.groups[k]
+            let wx = xx - e.x
+            let wy = yy - e.y
+            let straddles = (yy >= e.y) ^ (yy >= e.end)
+            let right = (e.dx * wy - e.dy * wx > zero) == (e.dy > zero)
+            crossings ^= straddles & right
+            let t = std.simd.f32x4.clamp((wx * e.dx + wy * e.dy) / e.length2, 0.0, 1.0)
+            let bx = wx - e.dx * t
+            let by = wy - e.dy * t
+            best = std.simd.f32x4.select(e.counts, std.simd.f32x4.min(best, bx * bx + by * by), best)
+        }
+        d = std.simd.f32x4.reduce_min(best)
+    }
+    if std.simd.boolx4.bitmask(crossings).popcount() & 1 != 0 { inside = !inside }
+    d = std.f32.sqrt(d)
+    if inside { -d } else { d }
+}
+
+priv fn scramble(x: i64, y: i64, z: i64) -> f32 {
+    let h: u64 = ((x + 32768) & 0xffff).to_u64() * 73856093 + ((y + 32768) & 0xffff).to_u64() * 19349663 + ((z + 32768) & 0xffff).to_u64() * 83492791
+    h = ((h ^ (h >> 13)) & 0xffff_ffff) * 1274126177
+    h = ((h ^ (h >> 16)) & 0xffff_ffff) * 668265263
+    ((h >> 11) & 0xffff).to_f32() / 32767.5 - 1.0
+}
+
+/// Smooth random hills between -1 and 1, one unit apart.
+priv fn hills(p: math.Vec3) -> f32 {
+    let fx = std.f32.floor(p.x)
+    let fy = std.f32.floor(p.y)
+    let fz = std.f32.floor(p.z)
+    let u = p.x - fx
+    let v = p.y - fy
+    let w = p.z - fz
+    u = u * u * (3.0 - 2.0 * u)
+    v = v * v * (3.0 - 2.0 * v)
+    w = w * w * (3.0 - 2.0 * w)
+    let x = fx.to_i64()
+    let y = fy.to_i64()
+    let z = fz.to_i64()
+    let out: f32 = 0.0
+    for i in 0i64..8 {
+        let a = i & 1
+        let b = (i >> 1) & 1
+        let c = i >> 2
+        out += scramble(x + a, y + b, z + c) * (if a == 1 { u } else { 1.0 - u }) * (if b == 1 { v } else { 1.0 - v }) * (if c == 1 { w } else { 1.0 - w })
+    }
+    out
+}
+
+/// How fast `hills`, with its second layer, can change per unit.
+const HILL_SLOPE: f32 = 4.0
+
+pub fn Box3.away(b: Box3, p: math.Vec3) -> f32 { v3(most(most(b.min.x - p.x, p.x - b.max.x), 0.0), most(most(b.min.y - p.y, p.y - b.max.y), 0.0), most(most(b.min.z - p.z, p.z - b.max.z), 0.0)).length() }
+
+/// Whether a leaf is so far from `p` that joining it to `acc` changes nothing, going by its bounds alone. Within them there is no telling.
+@inline(always)
+pub fn Leaf.idle(l: Leaf, p: math.Vec3, acc: f32) -> bool { l.op != .Keep && l.beyond(p, l.blend + (if l.op == .Add { acc } else { -acc })) }
+
+/// Whether `p` is certainly outside of a leaf, and at least `room` away from it.
+@inline(always)
+pub fn Leaf.beyond(l: Leaf, p: math.Vec3, room: f32) -> bool {
+    if !l.true_ { return false }
+    let x = most(most(l.bounds.min.x - p.x, p.x - l.bounds.max.x), 0.0)
+    let y = most(most(l.bounds.min.y - p.y, p.y - l.bounds.max.y), 0.0)
+    let z = most(most(l.bounds.min.z - p.z, p.z - l.bounds.max.z), 0.0)
+    let d2 = (x * x + y * y + z * z) * 0.9999
+    d2 > 0.0 && (room <= 0.0 || d2 >= room * room)
+}
+
+/// Distance from `p` to one copy of a part, before it is joined to anything.
+pub fn Solid.leaf(g: Solid, l: Leaf, at: math.Vec3) -> f32 {
+    let p = l.back.transform_point3(at)
+    let d = match l.body {
+        .Box { half, round } => {
+            let q = v3(p.x.abs() - half.x + round, p.y.abs() - half.y + round, p.z.abs() - half.z + round)
+            least(most(q.x, most(q.y, q.z)), 0.0) + v3(most(q.x, 0.0), most(q.y, 0.0), most(q.z, 0.0)).length() - round
+        }
+        .Ball { half } => oval(p, half, false)
+        .Drum { rx, ry, half, top, round } => if top == 1.0 { upright_prism(oval(p, v3(rx, ry, 1.0), true), p.z, half, round) } else {
+            let r = least(rx, ry)
+            // Squeezing an oval cone into a round one only ever brings things closer.
+            let q = length2(p.x * r / rx, p.y * r / ry)
+            cone(q, p.z, most(r - round, 0.0), most(r * top - round, 0.0), half - round) - round
+        }
+        .Ring { major, minor } => length2(length2(p.x, p.y) - major, p.z) - minor
+        .Path { first, count } => {
+            let best = FAR
+            for i in first..first + count {
+                let s = g.spans[i]
+                let q = p.sub(s.center)
+                let room = best + s.radius
+                if room <= 0.0 || q.dot(q) >= room * room { continue }
+                for k in s.first..s.first + s.count { best = least(best, round_cone(p, g.segs[k])) }
+            }
+            best
+        }
+        .Sheet { first, count, half, round, top, twist, slow } => {
+            if slow == 1.0 { upright_prism(g.outline(first, count, p.x, p.y), p.z, half, round) } else {
+                let u = std.f32.clamp((p.z + half) / (2.0 * half), 0.0, 1.0)
+                let k = most(1.0 + (top - 1.0) * u, 0.001)
+                let (s, c) = std.f32.sin_cos(twist * u)
+                upright_prism(g.outline(first, count, (p.x * c + p.y * s) / k, (p.y * c - p.x * s) / k) * k, p.z, half, round) * slow
+            }
+        }
+        .Spun { first, count } => g.outline(first, count, length2(p.x, p.y), p.z)
+        .Group { first, count } => {
+            let acc = FAR
+            for i in first..first + count {
+                let k = g.leaves[i]
+                if k.op == .Paint || k.idle(p, acc) { continue }
+                acc = joined(acc, g.leaf(k, p), k.op, k.blend)
+            }
+            acc
+        }
+    }
+    if l.shell > 0.0 { d = (d + l.shell * 0.5).abs() - l.shell * 0.5 }
+    if l.bump > 0.0 {
+        let q = p.scale(1.0 / l.bump_size)
+        let h = (hills(q) + 0.5 * hills(v3(q.x * 2.0 + 17.3, q.y * 2.0 + 5.1, q.z * 2.0 + 31.7))) / 1.5
+        d = (d - l.bump * h) / (1.0 + HILL_SLOPE * l.bump / l.bump_size)
+    }
+    d * l.scale
+}
+
+/// The smaller of two distances, eased over where they are within `k` of each other.
+@inline(always)
+priv fn melt(a: f32, b: f32, k: f32) -> f32 {
+    let h = k - (a - b).abs()
+    if h <= 0.0 { least(a, b) } else { least(a, b) - h * h / (4.0 * k) }
+}
+
+@inline(always)
+priv fn joined(acc: f32, d: f32, op: Op, k: f32) -> f32 {
+    match op {
+        .Add => melt(acc, d, k)
+        .Cut => -melt(-acc, d, k)
+        .Keep => -melt(-acc, -d, k)
+        .Paint => acc
+    }
+}
+
+/// Distance to the model, looking only at the leaves in `live`.
+pub fn Solid.value(g: Solid, p: math.Vec3, live: [u32]) -> f32 {
+    let acc = FAR
+    for i in live {
+        let l = g.leaves[i.to_u64()]
+        if l.op != .Paint && !l.idle(p, acc) { acc = joined(acc, g.leaf(l, p), l.op, l.blend) }
+    }
+    acc
+}
+
+pub fn Solid.normal(g: Solid, p: math.Vec3, live: [u32], e: f32) -> math.Vec3 {
+    let a = g.value(v3(p.x + e, p.y - e, p.z - e), live)
+    let b = g.value(v3(p.x - e, p.y - e, p.z + e), live)
+    let c = g.value(v3(p.x - e, p.y + e, p.z - e), live)
+    let d = g.value(v3(p.x + e, p.y + e, p.z + e), live)
+    v3(a - b - c + d, c - a - b + d, b - a - c + d).normalize_or_zero()
+}
+
+/// The leaves that matter within `reach` of `c`, and the distance at `c`.
+///
+/// A leaf that can't win anywhere in there changes nothing, to the last bit, so neighbours with
+/// different lists still agree on what they share.
+pub fn Solid.near(g: Solid, c: math.Vec3, reach: f32, live: [u32]) -> (Vec<u32>, f32) {
+    let out: Vec<u32> = []
+    let far: Vec<f32> = []
+    let acc = FAR
+    let lo = FAR
+    let hi = FAR
+    let blend: f32 = 0.0
+    for i in live {
+        let l = g.leaves[i.to_u64()]
+        if l.op != .Keep && l.beyond(c, reach + (match l.op { .Paint => 0.0, .Add => hi + l.blend, _ => l.blend - lo })) { continue }
+        let d = g.leaf(l, c)
+        match l.op {
+            .Paint => { if d > reach { continue } }
+            .Add => {
+                if d - reach > hi + l.blend { continue }
+                if d + reach + l.blend < lo {
+                    out.clear()
+                    far.clear()
+                }
+                acc = joined(acc, d, l.op, l.blend)
+                lo = least(lo, d - reach) - l.blend * 0.25
+                hi = least(hi, d + reach)
+            }
+            _ => {
+                let e = if l.op == .Cut { -d } else { d }
+                if e + reach < lo - l.blend { continue }
+                acc = joined(acc, d, l.op, l.blend)
+                lo = most(lo, e - reach)
+                hi = most(hi, e + reach) + l.blend * 0.25
+            }
+        }
+        blend = most(blend, l.blend)
+        out.push(i)
+        far.push(d)
+    }
+    if out.len() < 4 { return (move out, acc) }
+    // Once more from the end: what comes later can also put earlier things out of reach.
+    let kept: Vec<u32> = []
+    let ceiling = FAR
+    let k = out.len()
+    while k > 0 {
+        k -= 1
+        let l = g.leaves[out[k].to_u64()]
+        if l.op == .Add {
+            if far[k] - reach - blend * 4.0 > ceiling { continue }
+            ceiling = least(ceiling, far[k] + reach + l.blend)
+        }
+        kept.push(out[k])
+    }
+    kept.reverse()
+    (move kept, acc)
+}
+
+/// What is at a point: which part made the surface there, and its material.
+priv fn Solid.look_at(g: Solid, p: math.Vec3, i: u64, mut s: Spot) {
+    let l = g.leaves[i]
+    if if l.op == .Paint { l.beyond(p, 0.0) } else { l.idle(p, s.d) } { return }
+    let d = g.leaf(l, p)
+    if l.op == .Paint {
+        if d < 0.0 {
+            s.material = l.material
+            s.paint = l.part
+        }
+        return
+    }
+    let wins = match l.op { .Add => d < s.d, .Cut => -d > s.d, _ => d > s.d }
+    if wins {
+        s.part = l.part
+        s.paint = NOTHING
+        if l.op == .Add || l.material != NOTHING {
+            s.material = l.material
+            if l.material == NOTHING && l.body is .Group { first, count } {
+                let inner = Spot { d: FAR, part: 0, material: NOTHING }
+                let q = l.back.transform_point3(p)
+                for k in first..first + count { g.look_at(q, k, mut inner) }
+                s.material = inner.material
+            }
+        }
+    }
+    s.d = joined(s.d, d, l.op, l.blend)
+}
+
+pub fn Solid.spot(g: Solid, p: math.Vec3, live: [u32]) -> Spot {
+    let s = Spot { d: FAR, part: 0, material: NOTHING }
+    for i in live { g.look_at(p, i.to_u64(), mut s) }
+    s
+}
+
+/// The leaf that made the surface at a point.
+pub fn Solid.made_by(g: Solid, p: math.Vec3, live: [u32]) -> u64 {
+    let out = g.first
+    let acc = FAR
+    for i in live {
+        let l = g.leaves[i.to_u64()]
+        if l.op == .Paint || l.idle(p, acc) { continue }
+        let d = g.leaf(l, p)
+        if match l.op { .Add => d < acc, .Cut => -d > acc, _ => d > acc } { out = i.to_u64() }
+        acc = joined(acc, d, l.op, l.blend)
+    }
+    out
+}
+
+/// Which body a leaf is part of: a hinge has one of its own, and all the rest is one.
+pub fn Solid.body_of(g: Solid, l: Leaf) -> u32 { if l.bone != NOTHING && !g.sticks[l.bone.to_u64()].bends { l.bone } else { NOTHING } }
+
+/// One body by itself.
+pub fn Solid.on(g: Solid, body: u32) -> Solid { g.some([i < g.first || g.body_of(g.leaves[i]) == body for i in 0..g.leaves.len()], body) }
+
+/// Some of the leaves of a body.
+pub fn Solid.some(g: Solid, keep: Vec<bool>, body: u32) -> Solid {
+    let out = Solid { first: g.first, segs: g.segs.clone(), spans: g.spans.clone(), outlines: g.outlines.clone(), chains: g.chains.clone(), parts: g.parts.clone(), sticks: g.sticks.clone(), detail: g.detail, materials: g.materials }
+    for i in 0..g.leaves.len() { if keep[i] { out.leaves.push(g.leaves[i].clone()) } }
+    for i in g.first..out.leaves.len() {
+        if out.leaves[i].slim >= out.thin { continue }
+        out.thin = out.leaves[i].slim
+        out.thin_part = out.leaves[i].part
+    }
+    if body == NOTHING { out.joints = [s.at for s in g.sticks if s.bends] }
+    move out
+}
+
+/// Whether a cell is too wide to bend well. Near a joint the skin needs corners even where it is flat.
+pub fn Solid.crowded(g: Solid, low: math.Vec3, side: f32) -> bool {
+    let c = low.add(math.Vec3.splat(side * 0.5))
+    for j in g.joints { if side > c.sub(j).length() * 0.3 { return true } }
+    for b in g.busy { if side > b.1 && b.0.away(c) < side { return true } }
+    false
+}
+
+pub fn Solid.bounds(g: Solid) -> Box3 { g.room_of(g.first, g.leaves.len()) }
+
+/// Room for a run of leaves that are joined together.
+pub fn Solid.room_of(g: Solid, from_: u64, to: u64) -> Box3 {
+    let b = Box3 {}
+    let blend: f32 = 0.0
+    let melted: u64 = 0
+    for i in from_..to {
+        if g.leaves[i].op != .Add { continue }
+        b = b.join(g.leaves[i].bounds)
+        blend = most(blend, g.leaves[i].blend)
+        if g.leaves[i].blend > 0.0 { melted += 1 }
+    }
+    // Melting swells. Two things by a quarter of the blend at most, and any number of them never by more than all of it.
+    let swell = if melted > 1 { blend } else { blend * 0.25 }
+    if swell == 0.0 || b.min.x > b.max.x { return b }
+    b = Box3 { min: b.min.sub(math.Vec3.splat(swell)), max: b.max.add(math.Vec3.splat(swell)) }
+    // Mostly it is far less, so take off what is empty. Next to nothing isn't worth a look.
+    if swell < b.size().length() * 1.0e-4 { return b }
+    let all: Vec<u32> = [i.to_u32() for i in from_..to]
+    for side in 0u64..6 {
+        for share in [1.0f32, 0.75, 0.5, 0.25] {
+            let slab = b
+            let less = b
+            let cut = swell * share
+            match side {
+                0 => {
+                    less.min.x += cut
+                    slab.max.x = less.min.x
+                }
+                1 => {
+                    less.min.y += cut
+                    slab.max.y = less.min.y
+                }
+                2 => {
+                    less.min.z += cut
+                    slab.max.z = less.min.z
+                }
+                3 => {
+                    less.max.x -= cut
+                    slab.min.x = less.max.x
+                }
+                4 => {
+                    less.max.y -= cut
+                    slab.min.y = less.max.y
+                }
+                _ => {
+                    less.max.z -= cut
+                    slab.min.z = less.max.z
+                }
+            }
+            if g.vacant(slab, all, swell * 0.1) {
+                b = less
+                break
+            }
+        }
+    }
+    b
+}
+
+/// Whether there is certainly nothing in a box.
+priv fn Solid.vacant(g: Solid, b: Box3, live: [u32], least_size: f32) -> bool {
+    let s = b.size()
+    let reach = s.length() * 0.5
+    let (near, d) = g.near(b.center(), reach, live)
+    if d > reach { return true }
+    let long = most(s.x, most(s.y, s.z))
+    if d <= 0.0 || long < least_size { return false }
+    let c = b.center()
+    let low = b
+    let high = b
+    if s.x == long {
+        low.max.x = c.x
+        high.min.x = c.x
+    } else if s.y == long {
+        low.max.y = c.y
+        high.min.y = c.y
+    } else {
+        low.max.z = c.z
+        high.min.z = c.z
+    }
+    g.vacant(low, near, least_size) && g.vacant(high, near, least_size)
+}

@@ -1,0 +1,209 @@
+/// Films that keep what looks as it did.
+namespace kiln
+
+const YARD: str = r##"{"render": {"width": 64, "height": 48, "fps": 8, "samples": 1}, "environment": {"color": [0.4, 0.5, 0.6], "strength": 1}, "materials": {"m": {"color": "#ff0000"}},
+  "objects": [{"name": "box", "shape": "box", "material": "m", "position": [0, 0, 1]}, {"name": "ball", "shape": "sphere", "material": "m", "scale": 0.3}],
+  "camera": {"position": [0, -5, 1], "look_at": [0, 0, 1], "fov": 40},
+  "animate": {"objects.box.position": {"0s": [0, 0, 1], "8s": [0.5, 0, 1]}, "objects.ball.position": {"0s": [1, 0, 0.5], "3s": [1, 0, 0.5], "3.4s": [9, 0, 0.5], "3.8s": [1, 0, 0.5], "8s": [1, 0, 0.5]}}}"##
+
+/// The hash of each stretch, as if none had light around that goes on.
+priv fn keys_of_film(shots: str, rest: str) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, std.sys.IoError } { keys_of_traced(shots, rest, 0)? }
+
+/// The same for a film whose stretches go by this many frames before them.
+priv fn keys_of_traced(shots: str, rest: str, leans: u64) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, std.sys.IoError } {
+    let (st, r) = cut_from(shots, rest, "/s")?
+    let st = move st
+    let a = Again { on: true, folder: "/kept", now: "/kept/now", film: "me", leans, traced: leans > 0 }
+    a.lay(r)
+    for n in 0..a.all.len() { st.look_up(mut a, r, n)? }
+    [s.key.clone() for s in a.all]
+}
+
+/// Which of them aren't the same.
+priv fn others(a: [str], b: [str]) -> Vec<u64> { [i for i in 0..a.len() if i >= b.len() || a[i] != b[i]] }
+
+test "again: only the seconds that show a change are others" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/s")?
+        std.sys.Fs.write("/s/a.json", std.bytes.of_str(YARD))?
+        let shots = "{\"scene\": \"a.json\", \"length\": 8}, {\"scene\": \"a.json\", \"length\": 3, \"fade\": 1.5}"
+        let was = keys_of_film(shots, "")?
+        // The first second of the second shot has all of its fade.
+        assert was.len() == 8 + 3 && others(was, keys_of_film(shots, "")?).is_empty()
+
+        std.sys.Fs.write("/s/a.json", std.bytes.of_str(YARD.replace("[9, 0, 0.5]", "[8, 0, 0.5]")))?
+        assert others(was, keys_of_film(shots, "")?) == [3u64]
+        // A key that is added where nothing moves changes nothing, and one that comes later is no news before that.
+        std.sys.Fs.write("/s/a.json", std.bytes.of_str(YARD.replace("\"3s\": [1, 0, 0.5]", "\"2s\": [1, 0, 0.5], \"3.1s\": [1, 0, 0.5]")))?
+        assert others(was, keys_of_film(shots, "")?) == [3u64]
+        std.sys.Fs.write("/s/a.json", std.bytes.of_str(YARD.replace("\"8s\": [0.5, 0, 1]", "\"8s\": [0.6, 0, 1]")))?
+        assert others(was, keys_of_film(shots, "")?).len() == 11
+        std.sys.Fs.write("/s/a.json", std.bytes.of_str(YARD.replace("#ff0000", "#fe0000")))?
+        assert others(was, keys_of_film(shots, "")?).len() == 11
+        std.sys.Fs.write("/s/a.json", std.bytes.of_str(YARD))?
+
+        // A title belongs to the seconds that it is seen in, wherever those are in the film.
+        let titled = keys_of_film(shots, ", \"titles\": [{\"text\": \"Hi\", \"at\": 5.2, \"length\": 1.5}]")?
+        assert others(was, titled) == [5u64, 6]
+        assert others(titled, keys_of_film(shots, ", \"titles\": [{\"text\": \"Ho\", \"at\": 5.2, \"length\": 1.5}]")?) == [5u64, 6]
+
+        // One that comes before moves the others, and they stay as they are. What has no fade isn't what has one.
+        let sized = ", \"render\": {\"width\": 64, \"height\": 48, \"fps\": 8}"
+        let more = keys_of_film("{\"length\": 2}, $shots", sized)?
+        assert more.len() == 13 && others(more[2..], keys_of_film(shots, sized)?).is_empty()
+        let cutless = keys_of_film("{\"scene\": \"a.json\", \"length\": 8}, {\"scene\": \"a.json\", \"length\": 3}", "")?
+        assert others(was[..8], cutless[..8]).is_empty() && cutless[8] != was[8]
+    }
+}
+
+test "again: with smoothing over time, a second also goes by the frames before it" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/s")?
+        std.sys.Fs.write("/s/a.json", std.bytes.of_str(YARD))?
+        let shots = "{\"scene\": \"a.json\", \"length\": 8}, {\"scene\": \"a.json\", \"length\": 3}"
+        let was = keys_of_traced(shots, "", 6)?
+        std.sys.Fs.write("/s/a.json", std.bytes.of_str(YARD.replace("[9, 0, 0.5]", "[8, 0, 0.5]")))?
+        // The ball lies still again before the fifth second, but not six frames before that.
+        assert others(was, keys_of_traced(shots, "", 6)?) == [3u64, 4]
+
+        let (_, plain) = cut_from(shots, "", "/s")?
+        assert plain.run_up_to(20, 6) == 14 && plain.run_up_to(3, 6) == 0 && plain.run_up_to(20, 0) == 20
+        // Nothing before a cut is of any use, but for one that fades.
+        assert plain.run_up_to(64, 6) == 64 && plain.run_up_to(66, 6) == 64
+        let (_, faded) = cut_from(shots.replace("\"length\": 3", "\"length\": 3, \"fade\": 1"), "", "/s")?
+        assert faded.run_up_to(64, 6) == 58 && faded.run_up_to(66, 6) == 64
+    }
+}
+
+test "again: another voice makes only the seconds anew where something happens at another time" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let words = "[{\"word\": \"go\", \"start\": 3.4, \"end\": 3.6}, {\"word\": \"done\", \"start\": 6, \"end\": 6.5}]"
+        std.sys.Fs.make_dir_all("/s")?
+        std.sys.Fs.write("/s/w.json", std.bytes.of_str(words))?
+        std.sys.Fs.write("/s/a.json", std.bytes.of_str(YARD.replace("\"objects\":", "\"voice\": {\"words\": \"w.json\"}, \"objects\":").replace("\"3.4s\"", "\"@go\"")))?
+        let shots = "{\"scene\": \"a.json\", \"length\": 8}"
+        let was = keys_of_film(shots, "")?
+        std.sys.Fs.write("/s/w.json", std.bytes.of_str(words.replace("done", "finished").replace("6.5", "6.75")))?
+        assert others(was, keys_of_film(shots, "")?).is_empty()
+        std.sys.Fs.write("/s/w.json", std.bytes.of_str(words.replace("3.4", "3.5")))?
+        assert others(was, keys_of_film(shots, "")?) == [3u64]
+    }
+}
+
+test "again: a scene that moves along with its words stays as it is" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/s")?
+        let was: Vec<str> = []
+        // A sentence and the shot below it are cut out before them, 5.2 seconds in all.
+        for x in [(8.2f64, 246u64, "{\"word\": \"Well.\", \"start\": 3.5, \"end\": 3.9}, "), (3.0, 90, "")] {
+            std.sys.Fs.write("/s/w.json", std.bytes.of_str("[{\"word\": \"Oh.\", \"start\": 0.5, \"end\": 0.9}, ${x.2}{\"word\": \"go\", \"start\": ${(x.1 + 102).to_f64() / 30.0}, \"end\": ${(x.1 + 111).to_f64() / 30.0}}, {\"word\": \"on.\", \"start\": ${(x.1 + 111).to_f64() / 30.0}, \"end\": ${(x.1 + 125).to_f64() / 30.0}}]"))?
+            let voice = "\"voice\": {\"words\": \"w.json\", \"from\": ${x.0}}, \"objects\":"
+            std.sys.Fs.write("/s/a.json", std.bytes.of_str(YARD.replace("\"objects\":", voice).replace("\"3.4s\"", "\"@go\"")))?
+            // Lengths are often rounded, here to thousandths. That isn't seen.
+            let now = keys_of_film("{\"length\": ${if x.0 > 5.0 { "2.667}, {\"length\": 5.533" } else { "3" }}}, {\"scene\": \"a.json\", \"length\": 8}", ", \"render\": {\"width\": 64, \"height\": 48, \"fps\": 30}, \"voice\": {\"words\": \"w.json\"}, \"captions\": true")?
+            let last = [k.clone() for k in now[now.len() - 8..]]
+            if was.is_empty() { was = move last } else { assert others(was, last).is_empty() }
+        }
+    }
+}
+
+test "again: a file that a job brought along is as new as the job" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><rect width=\"5\" height=\"5\"/></svg>"
+        let name = stored_name("p.svg", std.bytes.of_str(svg))
+        std.sys.Fs.make_dir_all("/s/Files")?
+        std.sys.Fs.write("/s/Files/$name", std.bytes.of_str(svg))?
+        std.sys.Fs.write("/s/a.json", std.bytes.of_str(YARD.replace("\"objects\":", "\"meshes\": {\"sign\": {\"file\": \"Files/$name\"}}, \"objects\":").replace("\"shape\": \"sphere\"", "\"shape\": \"sign\"")))?
+        let shots = "{\"scene\": \"a.json\", \"length\": 2}"
+        let was = keys_of_film(shots, "")?
+        std.sys.Fs.remove("/s/Files/$name")?
+        std.sys.Fs.write("/s/Files/$name", std.bytes.of_str(svg))?
+        assert others(was, keys_of_film(shots, "")?).is_empty()
+    }
+}
+
+test "again: a file that isn't the same makes all that shows it anew" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/s")?
+        std.sys.Fs.write("/s/p.svg", std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><rect width=\"5\" height=\"5\"/></svg>"))?
+        std.sys.Fs.write("/s/b.json", std.bytes.of_str(YARD.replace("\"objects\":", "\"meshes\": {\"sign\": {\"file\": \"p.svg\"}}, \"objects\":").replace("\"shape\": \"sphere\"", "\"shape\": \"sign\"")))?
+        std.sys.Fs.write("/s/a.json", std.bytes.of_str(YARD))?
+        let shots = "{\"scene\": \"a.json\", \"length\": 2}, {\"scene\": \"b.json\", \"length\": 2}"
+        let was = keys_of_film(shots, "")?
+        std.sys.Fs.write("/s/p.svg", std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><rect width=\"15\" height=\"5\"/></svg>"))?
+        assert others(was, keys_of_film(shots, "")?) == [2u64, 3]
+    }
+}
+
+test "again: a film that is made again after a change is the same as a new one" {
+    provide { std.sys.Host, std.os.Libc, Gpu, Movie, Ears, std.tasks.PoolTasks } {
+        open_gpu()?
+        if !(std.os.target() is .MacOs) { return }
+        let t = std.r#test.TempDir.with_prefix("kiln-again")?
+        defer t.close()?
+        let dir = t.path()
+        let make = "{\"shots\": [{\"scene\": \"a.json\", \"length\": 5}, {\"scene\": \"a.json\", \"from\": 5, \"length\": 3, \"fade\": 0.5}]}"
+        std.sys.Fs.write("$dir/a.json", std.bytes.of_str(YARD))?
+        let again: Vec<MovieReport> = []
+        for step in 0u64..4 {
+            if step == 2 { std.sys.Fs.write("$dir/a.json", std.bytes.of_str(YARD.replace("[9, 0, 0.5]", "[1, 0, 0.6]")))? }
+            let d = Desk { stage: Stage { library: Library { shelf: "$dir/Kept/Models\nme" } }, doc: parse(make)?, dir: dir.clone(), out: "$dir/$step.mp4", t0: std.sys.Clock.now() }
+            again.push(film(mut d, Args { quality: .Fast, afresh: step == 3 }, false)?)
+        }
+        assert [r.kept ?? 0.0 for r in again] == [0.0f64, 8.0, 7.0, 0.0]
+        // The ball no longer leaves the picture, and the report of the kept seconds goes with that.
+        let said: Vec<str> = [std.json.encode(r.events) for r in again]
+        assert said[0] == said[1] && said[1] != said[2] && said[2] == said[3]
+        for r in again { assert r.frames == 64 && r.samples == 1 && r.denoiser == "own" }
+        // Nothing is left of the work itself.
+        for e in std.sys.Fs.list("$dir/Kept/Films")? { assert e.name.ends_with(".mp4") || e.name.ends_with(".json") }
+        assert !std.sys.Fs.exists("$dir/2.mp4.silent.mp4")?
+    }
+}
+
+test "again: a shot may end in a stretch of a few frames" {
+    provide { std.sys.Host, std.os.Libc, Gpu, Movie, Ears, std.tasks.PoolTasks } {
+        open_gpu()?
+        if !(std.os.target() is .MacOs) { return }
+        let t = std.r#test.TempDir.with_prefix("kiln-again")?
+        defer t.close()?
+        let dir = t.path()
+        std.sys.Fs.write("$dir/a.json", std.bytes.of_str(YARD))?
+        // Eight frames to a stretch, and then one, two or three. The encoder puts fewer of so few in another order.
+        for few in 1u64..4 {
+            let make = "{\"shots\": [{\"scene\": \"a.json\", \"length\": ${3.0 + few.to_f64() / 8.0}}, {\"scene\": \"a.json\", \"from\": 5, \"length\": 3}]}"
+            let d = Desk { stage: Stage { library: Library { shelf: "$dir/Kept/Models\nme" } }, doc: parse(make)?, dir: dir.clone(), out: "$dir/$few.mp4", t0: std.sys.Clock.now() }
+            assert film(mut d, Args { quality: .Fast }, false)?.frames == 48 + few
+            assert std.sys.Fs.exists("$dir/$few.mp4")?
+        }
+    }
+}
+
+test "again: a finished film goes on in the middle, also for the background Kiln" {
+    provide { std.sys.Host, std.os.Libc, Gpu, Movie, Ears, std.tasks.PoolTasks } {
+        open_gpu()?
+        if !(std.os.target() is .MacOs) { return }
+        let t = std.r#test.TempDir.with_prefix("kiln-again")?
+        defer t.close()?
+        let dir = t.path()
+        for step in 0u64..3 {
+            let job = "$dir/job$step"
+            std.sys.Fs.make_dir_all(job)?
+            let doc = YARD.replace("\"8s\"", "\"5s\"").replace("[9, 0, 0.5]", if step == 2 { "[2, 0, 0.6]" } else { "[9, 0, 0.5]" })
+            let d = Desk { stage: Stage { library: Library { shelf: "$dir/Kept/Models\nme" } }, doc: parse(doc)?, dir: dir.clone(), out: "$dir/$step.mp4", t0: std.sys.Clock.now(), folder: job.clone() }
+            let r = film(mut d, Args { quality: .Final }, false)?
+            assert r.frames == 40 && (r.kept ?? 0.0) == ([0.0f64, 5.0, 3.0])[step]
+            assert std.sys.Fs.exists("$dir/$step.mp4")? && std.sys.Fs.list(job)?.len() == 0
+        }
+        for e in std.sys.Fs.list("$dir/Kept/Films")? { assert e.name.ends_with(".mp4") || e.name.ends_with(".json") }
+    }
+}
+
+test "again: what is kept about a stretch comes back as it was" {
+    let g = Glow { id: "a", eye: "b", made: 0.1, last: 7.0 / 30.0, focus: (4.7f32).to_bits() }
+    let s = Slip { frames: 30, bytes: 12345, samples: 1, denoiser: "own", glow: .Some(move g), told: [Told { frame: 3, seen: [Turned { which: 1, plane: false, name: "x", status: "hidden", hidden_by: .Some("y"), direction: .None }], sinks: [Sink { object: 1, floor: 2, depth: 0.1 }], misses: [Missed { which: 0, bone: "arm", by: 0.3 }] }] }
+    let b: Slip = std.json.decode(std.json.encode(s))?
+    assert std.json.encode(b) == std.json.encode(s)
+    if b.glow is .Some(q) { assert q.last == 7.0 / 30.0 && q.focus == (4.7f32).to_bits() } else { assert false }
+    assert b.told[0].sinks[0].depth == 0.1f32
+}

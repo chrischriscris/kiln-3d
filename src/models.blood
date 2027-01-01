@@ -1,0 +1,199 @@
+/// Which models an agent can think with, and how hard. Their own programs are asked for that, so new models are there as
+/// soon as those programs know them.
+namespace kiln
+
+/// How hard a model can think, from the least, and how one says that. Agents have more, such as handing work on to others,
+/// which nobody can do here.
+const EFFORTS: [(str, str); 6] = [("minimal", "Minimal"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra High"), ("max", "Max")]
+/// How long a list is good for.
+const ROSTER_NANOS: i64 = 3_600_000_000_000
+/// How long an agent's program may take to tell.
+const TELL_NANOS: u64 = 20_000_000_000
+
+@derive(std.Json)
+pub struct Brain {
+    /// What the agent's program calls it.
+    id: str
+    name: str
+    about: str = ""
+    /// There is a newer one like it.
+    older: bool = false
+    efforts: Vec<str> = []
+    /// How hard it thinks if nobody says so, as far as that is known.
+    usual: str = ""
+    /// The one that is taken if nobody says so.
+    first: bool = false
+}
+
+/// The models of each of `AGENTS`.
+@derive(std.Json)
+pub struct Roster { models: Vec<Vec<Brain>> = [[], []] }
+
+/// What the person chose for one of `AGENTS`. Empty is whatever that agent does by itself.
+@derive(std.Json)
+pub struct Chosen { model: str = "", effort: str = "" }
+
+// ---- What their programs tell.
+
+priv fn known_efforts(v: std.json.Value) -> Vec<str> {
+    let all: Vec<str> = []
+    for i in 0..v.len() {
+        let x = child_at(v, i)
+        all.push(x.as_str() ?? words_in(child(x, "effort")))
+    }
+    [e.0.clone() for e in EFFORTS if position_of(all, e.0) is .Some(_)]
+}
+
+/// From the answers of Claude Code to "initialize" and "get_settings".
+pub fn claude_models(told: str) -> Vec<Brain> {
+    let out: Vec<Brain> = []
+    let (now, effort) = ("", "")
+    for l in told.lines() {
+        if !l.contains("control_response") { continue }
+        let r = child(child(parse(l) catch { Issue { .. } => continue }, "response"), "response")
+        let applied = child(r, "applied")
+        if applied.is_object() {
+            now = words_in(child(applied, "model"))
+            effort = words_in(child(applied, "effort"))
+        }
+        let all = child(r, "models")
+        for i in 0..all.len() {
+            let m = child_at(all, i)
+            let id = words_in(child(m, "value"))
+            // That is another name for one of the others.
+            if id.is_empty() || id == "default" { continue }
+            out.push(Brain { id, name: words_in(child(m, "displayName")), about: words_in(child(m, "description")), older: child(m, "overflow").as_bool() == .Some(true), efforts: known_efforts(child(m, "supportedEffortLevels")), usual: words_in(child(m, "resolvedModel")) })
+        }
+    }
+    // Its real name was kept in `usual` until here.
+    for i in 0..out.len() {
+        out[i].first = out[i].usual == now || out[i].id == now
+        out[i].usual = if out[i].first { effort.clone() } else { "" }
+    }
+    out
+}
+
+/// From the catalog of Codex. It takes the first one if nobody says so.
+pub fn codex_models(told: str) -> Vec<Brain> {
+    let out: Vec<Brain> = []
+    let all = child(parse(told) catch { Issue { .. } => return [] }, "models")
+    for i in 0..all.len() {
+        let m = child_at(all, i)
+        if words_in(child(m, "visibility")) != "list" { continue }
+        let about = words_in(child(m, "description"))
+        out.push(Brain { id: words_in(child(m, "slug")), name: words_in(child(m, "display_name")), about, older: about.starts_with("Previous") || about.starts_with("Legacy"), efforts: known_efforts(child(m, "supported_reasoning_levels")), usual: words_in(child(m, "default_reasoning_level")), first: out.is_empty() })
+    }
+    out
+}
+
+/// Asks a program one thing, and gives all it says to that. Nothing if it can't, or takes too long.
+priv fn answer_of(who: u64, args: [str], input: str, folder: str) -> str needs { std.sys.Host } {
+    let program = program_of(AGENTS[who].1)
+    if program.is_empty() { program = asked_shell(AGENTS[who].1) }
+    if program.is_empty() { return "" }
+    let c = agent_command(program, folder)
+    for x in args { std.sys.arg(mut c, x) }
+    let started: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(p) = move started else { return "" }
+    let p = move p
+    std.sys.IoChild.write_all(mut p, std.bytes.of_str(input)) catch { std.sys.IoError { .. } => {} }
+    std.sys.IoChild.close_stdin(mut p)
+    let out = std.bytes.Bytes.new()
+    let end = std.sys.Clock.now() + TELL_NANOS
+    loop {
+        let ended = try { std.sys.IoChild.read_stdout_within(mut p, mut out, 200_000_000)? == 0 } catch { std.sys.IoError { kind, .. } => !(kind is .TimedOut) }
+        if ended || std.sys.Clock.now() > end { break }
+    }
+    std.sys.IoChild.abort(move p)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn roster_file(memory: str) -> str { std.path.join(memory, "Models.json") }
+priv fn choice_file(memory: str) -> str { std.path.join(memory, "Chosen.json") }
+
+/// `kiln models`: what the agents on this computer can think with. The app asks for it too, and reads it from the file.
+priv fn cmd_models() needs { std.sys.Host } fails { std.sys.IoError } {
+    let memory = memory_folder()
+    let desk = std.path.join(memory, "Desk")
+    std.sys.Fs.make_dir_all(desk)?
+    // With the same settings as when it works on a scene. Nothing is sent to a model.
+    let ask = "{\"type\": \"control_request\", \"request_id\": \"1\", \"request\": {\"subtype\": \"initialize\"}}\n{\"type\": \"control_request\", \"request_id\": \"2\", \"request\": {\"subtype\": \"get_settings\"}}\n"
+    let claude = answer_of(0, ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands", "--no-chrome", "--no-session-persistence"], ask, desk)
+    let r = Roster { models: [claude_models(claude), codex_models(answer_of(1, ["debug", "models"], "", desk))] }
+    let all = std.json.encode(r)
+    // What was known before is better than nothing.
+    if r.models[0].len() + r.models[1].len() > 0 { std.sys.Fs.write_atomic(roster_file(memory), std.bytes.of_str(all))? }
+    say("$all\n")?
+}
+
+// ---- Choosing.
+
+/// The one that is meant: the chosen one, or what the agent takes by itself. Nothing if its models aren't known.
+pub fn Roster.model(r: Roster, who: u64, c: Chosen) -> Option<Brain> {
+    let first: Option<Brain> = .None
+    for m in r.models[who] {
+        if m.id == c.model { return .Some(m.clone()) }
+        if m.first { first = .Some(m.clone()) }
+    }
+    first
+}
+
+/// How hard it is going to think, or "" if it can't be told.
+pub fn Roster.effort(r: Roster, who: u64, c: Chosen) -> str {
+    let .Some(m) = r.model(who, c) else { return "" }
+    let first = r.model(who, Chosen {})
+    for e in [c.effort.clone(), m.usual.clone(), if first is .Some(f) { f.usual.clone() } else { "" }] { if position_of(m.efforts, e) is .Some(_) { return e.clone() } }
+    ""
+}
+
+/// What to tell its program. What the window shows is what it gets, also where that is what it would do by itself: a
+/// conversation that goes on could remember something else.
+pub fn Roster.told(r: Roster, who: u64, c: Chosen) -> Chosen {
+    if r.model(who, c) is .Some(m) { Chosen { model: m.id.clone(), effort: r.effort(who, c) } } else { c.clone() }
+}
+
+priv fn effort_name(e: str) -> str {
+    for x in EFFORTS { if x.0 == e { return x.1.clone() } }
+    e.clone()
+}
+
+/// For the window: what is chosen, and what else there is.
+pub fn Roster.shown(r: Roster, who: u64, c: Chosen) -> str {
+    let .Some(now) = r.model(who, c) else { return "{\"title\": \"\", \"models\": [], \"efforts\": []}" }
+    let e = r.effort(who, c)
+    let models: Vec<str> = ["{\"id\": ${quote(m.id)}, \"name\": ${quote(m.name)}, \"about\": ${quote(m.about)}, \"older\": ${m.older}, \"on\": ${m.id == now.id}}" for m in r.models[who]]
+    let efforts: Vec<str> = ["{\"id\": ${quote(x)}, \"name\": ${quote(effort_name(x))}, \"on\": ${x == e}}" for x in now.efforts]
+    "{\"title\": ${quote(if e.is_empty() { now.name.clone() } else { "${now.name}, ${effort_name(e)}" })}, \"models\": [${std.text.join(models, ", ")}], \"efforts\": [${std.text.join(efforts, ", ")}]}"
+}
+
+/// Reads what was chosen before, and what there was to choose from.
+pub fn Home.find_models(mut d: Home) needs { std.sys.Fs } {
+    d.choices = try {
+        let c: Vec<Chosen> = std.json.decode(std.text.from_utf8_lossy(std.sys.Fs.read(choice_file(d.memory))?))?
+        if c.len() == 2 { move c } else { [Chosen {}, Chosen {}] }
+    } catch { _ => [Chosen {}, Chosen {}] }
+    let _ = d.read_roster()
+}
+
+/// Whether there is another list than before.
+pub fn Home.read_roster(mut d: Home) -> bool needs { std.sys.Fs } {
+    let f = source(roster_file(d.memory))
+    if !f.there || f.modified == d.roster_at { return false }
+    d.roster_at = f.modified
+    try {
+        let r: Roster = std.json.decode(std.text.from_utf8_lossy(std.sys.Fs.read(roster_file(d.memory))?))?
+        if r.models.len() != 2 { return false }
+        d.roster = move r
+        true
+    } catch { _ => false }
+}
+
+/// Whether the list should be asked for again.
+pub fn Home.roster_is_old(d: Home) -> bool needs { std.sys.Fs, std.sys.Clock } { d.roster_at == 0 || std.sys.Clock.wall().ns - d.roster_at > ROSTER_NANOS }
+
+/// They want another model, or that it thinks more or less.
+pub fn Home.choose(mut d: Home, kind: u32, id: str) needs { std.sys.Fs } {
+    let who = std.num.min(d.talk.who, 1)
+    if kind == MODEL { d.choices[who].model = id.clone() } else { d.choices[who].effort = id.clone() }
+    std.sys.Fs.write(choice_file(d.memory), std.bytes.of_str(std.json.encode(d.choices))) catch { std.sys.IoError { .. } => {} }
+}

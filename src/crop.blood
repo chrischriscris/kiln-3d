@@ -1,0 +1,180 @@
+/// A part of a picture by itself, also from closer up: the same camera, but no light is spent on the rest.
+namespace kiln
+
+/// Pixels all around the part that are made along with it, as the denoiser looks at neighbours.
+const HALO: u32 = 16
+/// Looks are drawn whole and then cut, so that lines and patterns are what they are in the whole picture. No larger than this.
+const MOST_DRAWN: f32 = 8000.0
+const MOST_CLOSER: f32 = 64.0
+
+/// In pixels of the whole picture. `closer` is how many pixels there are for one of those, each way.
+@derive(Copy)
+pub struct Crop { x0: u32, y0: u32, x1: u32, y1: u32, closer: f32 = 1.0 }
+
+/// Which part someone wants.
+pub enum Wanted {
+    /// Left, top, right and bottom, as `screen` has it in reports.
+    Box { at: [f64; 4] }
+    /// Wherever this object is.
+    Around { name: str }
+}
+
+pub fn read_region(text: str) -> Wanted fails { Usage } {
+    let bare = text.trim().replace("[", "").replace("]", "")
+    let n: Vec<f64> = []
+    let parts: Vec<str> = [x.trim() for x in bare.split(",")]
+    for x in parts {
+        let v = std.num.parse_f64(x.trim()) ?? std.f64.NAN
+        if v == v { n.push(v) }
+    }
+    if n.len() != 4 || parts.len() != 4 {
+        if text.contains(",") && n.len() > 0 { fail Usage { message: "--crop takes four numbers, left,top,right,bottom, or the name of an object, not ${quote(text)}" } }
+        return .Around { name: text.trim() }
+    }
+    if n[0] < 0.0 || n[1] < 0.0 || n[2] <= n[0] || n[3] <= n[1] { fail Usage { message: "--crop $bare is no part of a picture: it goes left,top,right,bottom, in pixels" } }
+    .Box { at: [n[0], n[1], n[2], n[3]] }
+}
+
+/// 0 stands for as close as fills the size of the whole picture.
+pub fn read_closer(text: str) -> f32 fails { Usage } {
+    if text == "max" { return 0.0 }
+    let k = (std.num.parse_f64(text) ?? 0.0).to_f32()
+    if !(k >= 1.0 && k <= MOST_CLOSER) { fail Usage { message: "--closer takes a number from 1 to 64, or max" } }
+    k
+}
+
+pub fn Crop.size(c: Crop) -> (u32, u32) { (scaled(c.x1 - c.x0, c.closer), scaled(c.y1 - c.y0, c.closer)) }
+
+priv fn scaled(n: u32, by: f32) -> u32 { std.num.max((n.to_f32() * by + 0.5).to_u32(), 1) }
+
+/// The camera of the whole picture, which is `width` by `height` before anything comes closer, for this part of it with
+/// `more` pixels all around.
+pub fn Crop.seen(c: Crop, whole: Params, width: u32, height: u32, more: u32) -> Params {
+    let (w, h) = c.size()
+    let (kx, ky) = (width.to_f32() * c.closer, height.to_f32() * c.closer)
+    let (x, y, m) = (c.x0.to_f32() * c.closer, c.y0.to_f32() * c.closer, more.to_f32())
+    whole.part_of((x - m) / kx, (y - m) / ky, (x + w.to_f32() + m) / kx, (y + h.to_f32() + m) / ky, w + more * 2, h + more * 2)
+}
+
+/// The size of the picture that `take` hands out.
+pub fn Job.size(j: Job) -> (u32, u32) { if j.crop is .Some(c) { c.size() } else { (j.width, j.height) } }
+/// The size of all of it, if there were no crop.
+pub fn Job.whole(j: Job) -> (u32, u32) { if j.crop is .Some(c) { (scaled(j.width, c.closer), scaled(j.height, c.closer)) } else { (j.width, j.height) } }
+/// What part of the whole picture this is: left, top, right and bottom.
+pub fn Job.cropped(j: Job) -> Vec<u32> { if j.crop is .Some(c) { [c.x0, c.y0, c.x1 - 1, c.y1 - 1] } else { [] } }
+/// Whether only the part is made, and not all of it to be cut.
+pub fn Job.parted(j: Job, l: Look) -> bool { j.crop is .Some(_) && (l.is_plain() || j.quality == .Solid || (j.quality == .Fast && l.is_plain_paint())) }
+
+/// `wide` by `tall` items out of rows of `across`, `n` numbers for each.
+priv fn cut_out<T: Clone>(px: [T], across: u32, x: u32, y: u32, wide: u32, tall: u32, n: u64) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(wide.to_u64() * tall.to_u64() * n)
+    for r in y.to_u64()..(y + tall).to_u64() {
+        let at = (r * across.to_u64() + x.to_u64()) * n
+        for i in at..at + wide.to_u64() * n { out.push(px[i].clone()) }
+    }
+    move out
+}
+
+/// Takes away what is beside the part that was asked for.
+pub fn Job.trim(j: Job, mut p: Picture) {
+    let .Some(c) = j.crop else { return }
+    let (w, h) = c.size()
+    let (all, tall) = j.whole()
+    let parted = j.parted(p.scene.look)
+    let across = if parted { w + HALO * 2 } else { all }
+    let x = if parted { HALO } else { std.num.min(scaled(c.x0, c.closer), all - std.num.min(w, all)) }
+    let y = if parted { HALO } else { std.num.min(scaled(c.y0, c.closer), tall - std.num.min(h, tall)) }
+    p.pixels = cut_out(p.pixels, across, x, y, w, h, 4)
+    if parted && p.film.len() > 0 { p.film = cut_out(p.film, across, x, y, w, h, 4) }
+}
+
+/// Where a box is in the picture, in pixels, or all of the picture if some of it is behind the camera.
+priv fn seen_box(p: Params, b: Box3) -> (f32, f32, f32, f32) {
+    let (w, h) = (p.width.to_f32(), p.height.to_f32())
+    let out = (w, h, 0.0f32, 0.0f32)
+    for i in 0u64..8 {
+        let .Some(q) = project(p, b.corner(i)) else { return (0.0, 0.0, w, h) }
+        out = (std.f32.min(out.0, q.0), std.f32.min(out.1, q.1), std.f32.max(out.2, q.0), std.f32.max(out.3, q.1))
+    }
+    out
+}
+
+/// Finds the part for a job. An object gets some room around it, and if it moves, all the room it takes at `times`.
+pub fn Stage.crop_of(mut st: Stage, j: Job, r: Wanted, closer: f32, times: [f64]) -> Crop needs { std.sys.Fs, std.tasks.Tasks } fails { Usage, BadMesh, std.sys.IoError } {
+    let (w, h) = (j.width.to_f32(), j.height.to_f32())
+    let box = match r {
+        .Box { at } => {
+            if at[0] >= w.to_f64() || at[1] >= h.to_f64() { fail Usage { message: "the picture is ${j.width}x${j.height}, so there is nothing at --crop ${number(at[0])},${number(at[1])}" } }
+            (at[0].to_f32(), at[1].to_f32(), at[2].to_f32(), at[3].to_f32())
+        }
+        .Around { name } => {
+            let all: Option<(f32, f32, f32, f32)> = .None
+            let away = ""
+            for t in times {
+                let (s, world, v) = st.moment(j, t)?
+                let names: Vec<str> = [x.name.clone() for x in world.things]
+                let .Some(i) = position_of(names, name) else { fail Usage { message: "there is no object called ${quote(name)} to crop to${if suggest(name, names).is_empty() { "" } else { "; did you mean ${suggest(name, names)}?" }}" } }
+                let p = world.params(s, v, j.width, j.height)
+                let b = world.things[i].bounds
+                if b.min.x > b.max.x { continue }
+                if direction(p, b) is .Some(d) {
+                    away = d
+                    continue
+                }
+                let q = seen_box(p, b)
+                all = .Some(if all is .Some(a) { (std.f32.min(a.0, q.0), std.f32.min(a.1, q.1), std.f32.max(a.2, q.2), std.f32.max(a.3, q.3)) } else { q })
+            }
+            let .Some(a) = all else { fail Usage { message: "${quote(name)} isn't in the picture${if away.is_empty() { "" } else { " ($away)" }}" } }
+            let room = std.f32.max(std.f32.max(a.2 - a.0, a.3 - a.1) * 0.08, 3.0)
+            (a.0 - room, a.1 - room, a.2 + room, a.3 + room)
+        }
+    }
+    let x0 = std.f32.floor(std.f32.clamp(box.0, 0.0, w - 1.0))
+    let y0 = std.f32.floor(std.f32.clamp(box.1, 0.0, h - 1.0))
+    let x1 = std.f32.ceil(std.f32.clamp(box.2, x0 + 1.0, w))
+    let y1 = std.f32.ceil(std.f32.clamp(box.3, y0 + 1.0, h))
+    let k = if closer > 0.0 { closer } else { std.f32.clamp(std.f32.min(w / (x1 - x0), h / (y1 - y0)), 1.0, MOST_CLOSER) }
+    if j.quality != .Solid && !j.script.at(0.0).look.is_plain() { k = std.f32.min(k, std.f32.max(MOST_DRAWN / std.f32.max(w, h), 1.0)) }
+    Crop { x0: x0.to_u32(), y0: y0.to_u32(), x1: x1.to_u32(), y1: y1.to_u32(), closer: k }
+}
+
+/// The part of the picture that has anything in it with `room` pixels around that, if it is plain paint, which looks the same made by itself.
+pub fn Stage.paint_in(mut st: Stage, j: Job, time: f64, room: f32) -> Option<Crop> needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    if j.quality != .Fast { return .None }
+    let (s, world, v) = st.moment(j, time)?
+    if !s.look.is_plain_paint() { return .None }
+    let p = world.params(s, v, j.width, j.height)
+    let (w, h) = (j.width.to_f32(), j.height.to_f32())
+    let all = (w, h, 0.0f32, 0.0f32)
+    for t in world.things {
+        if t.bounds.min.x > t.bounds.max.x { continue }
+        let q = seen_box(p, t.bounds)
+        all = (std.f32.min(all.0, q.0), std.f32.min(all.1, q.1), std.f32.max(all.2, q.2), std.f32.max(all.3, q.3))
+    }
+    let (x0, y0) = (std.f32.floor(std.f32.max(all.0 - room, 0.0)), std.f32.floor(std.f32.max(all.1 - room, 0.0)))
+    let (x1, y1) = (std.f32.ceil(std.f32.min(all.2 + room, w)), std.f32.ceil(std.f32.min(all.3 + room, h)))
+    if x1 <= x0 || y1 <= y0 { return .None }
+    .Some(Crop { x0: x0.to_u32(), y0: y0.to_u32(), x1: x1.to_u32(), y1: y1.to_u32() })
+}
+
+/// Crops a job if the command line says so. The part is as bright as in the whole picture, which takes a quick look at that.
+pub fn Stage.crop(mut st: Stage, mut j: Job, a: Args, times: [f64]) needs { Gpu, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Usage, GpuError, BadMesh, std.sys.IoError } {
+    let .Some(r) = a.crop else { return }
+    j.crop = .None
+    let c = st.crop_of(j, r, a.closer, times)?
+    st.settle_part(mut j, times[0])?
+    j.crop = .Some(c)
+}
+
+/// Fixes the exposure and the few colours of one moment by a look at the whole picture.
+pub fn Stage.settle_part(mut st: Stage, mut j: Job, time: f64) needs { Gpu, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    let s = j.script.at(time)
+    if j.quality == .Solid || j.stops is .Some(_) || !s.render.auto_exposure || s.look.is_drawn() || !s.look.is_plain() { return }
+    st.settle_quickly(mut j, time)?
+}
+/// Finds how bright a picture will be shown, by a small one of all of it.
+pub fn Stage.settle_quickly(mut st: Stage, mut j: Job, time: f64) needs { Gpu, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    let quick = Job { script: j.script.twin(), framing: j.framing, width: std.num.max(j.width / 4, 1), height: std.num.max(j.height / 4, 1), quality: .Draft, view: j.view }
+    if j.script.fall is .Some(f) { quick.script.fall = .Some(f.twin()) }
+    j.stops = .Some(st.take(quick, time)?.stops)
+}

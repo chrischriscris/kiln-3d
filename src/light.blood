@@ -1,0 +1,353 @@
+/// `kiln light`: where the light comes from that a pixel, an object or the whole picture shows, and what keeps the rest
+/// away. So whoever wonders why something is too dark or too bright knows what to change.
+namespace kiln
+
+/// Paths that are followed for one answer.
+const PATHS: u64 = 65536
+/// What the GPU gives back at a time, in shares.
+const MOST_GLINTS: u64 = 1 << 20
+/// After that many bounces nothing is left to tell.
+const MOST_TOLD: u32 = 64
+
+// What `kind` of a `Glint` is, as in the kernel.
+const OVER: u32 = 0
+const OWN: u32 = 1
+const STRAIGHT: u32 = 2
+const BOUNCED: u32 = 3
+const BLOCKED: u32 = 4
+const AWAY: u32 = 5
+const ELSEWHERE: u32 = 6
+const COLOUR: u32 = 7
+
+/// What someone wants to know about.
+pub enum Lit { Whole, Pixel { x: u32, y: u32 }, Thing { name: str } }
+
+/// What one light does, summed over all paths, as brightness.
+@derive(Copy)
+priv struct Giver {
+    who: u32
+    own: f64 = 0.0, straight: f64 = 0.0, bounced: f64 = 0.0, blocked: f64 = 0.0
+    /// How often it was looked for from what is seen, and how often that has its back to it, or it to that.
+    looks: u64 = 0, away: u64 = 0, elsewhere: u64 = 0
+}
+priv fn Giver.all(g: Giver) -> f64 { g.own + g.straight + g.bounced }
+/// How much of what would come straight from it something keeps away.
+priv fn Giver.kept(g: Giver) -> f64 { if g.blocked <= 0.0 { 0.0 } else { g.blocked / (g.blocked + g.straight) } }
+
+pub struct Account {
+    paths: u64 = 0
+    given: Vec<Giver> = []
+    /// What light came off last, and how much. Then what keeps how much of whose light away.
+    off: Vec<(u32, f64)> = []
+    ways: Vec<(u32, u32, f64)> = []
+    /// Sums of what is seen.
+    color: math.Vec3 = math.Vec3.ZERO
+    metal: f64 = 0.0, clear: f64 = 0.0, rough: f64 = 0.0, seen: u64 = 0
+}
+
+priv fn Account.of(mut t: Account, who: u32) -> u64 {
+    for i in 0..t.given.len() { if t.given[i].who == who { return i } }
+    t.given.push(Giver { who })
+    t.given.len() - 1
+}
+
+/// Adds what paths found, which have `each` shares at most. With `only`, those that see something else first don't count.
+pub fn Account.add(mut t: Account, shares: [Glint], each: u64, only: Option<u32>) {
+    let at: u64 = 0
+    while at < shares.len() {
+        defer at += each
+        if only is .Some(o) && !(shares[at].kind == COLOUR && shares[at].who == o) { continue }
+        t.paths += 1
+        for i in at..at + each {
+            let s = shares[i]
+            if s.kind == OVER { break }
+            if s.kind == COLOUR {
+                t.color = t.color.add(s.light)
+                t.metal += (s.by & 255).to_f64() / 255.0
+                t.clear += (s.by >> 8 & 255).to_f64() / 255.0
+                t.rough += (s.by >> 16 & 255).to_f64() / 255.0
+                t.seen += 1
+                continue
+            }
+            let l = luminance(s.light).to_f64()
+            // The far side of a bulb is behind the bulb, which keeps nothing away.
+            if !(l >= 0.0 && l < 1.0e30) || s.kind == BLOCKED && s.by == s.who { continue }
+            let g = t.of(s.who)
+            if s.kind == OWN { t.given[g].own += l } else if s.kind == STRAIGHT { t.given[g].straight += l } else if s.kind == BOUNCED { t.given[g].bounced += l } else if s.kind == BLOCKED { t.given[g].blocked += l }
+            if s.kind == AWAY { t.given[g].away += 1 } else if s.kind == ELSEWHERE { t.given[g].elsewhere += 1 }
+            // Light that ran into a lamp by itself was not looked for, but that hardly matters: these are only compared with zero.
+            if s.kind != OWN && s.kind != BOUNCED { t.given[g].looks += 1 }
+            if s.kind == BOUNCED {
+                let found = false
+                for k in 0..t.off.len() { if t.off[k].0 == s.by {
+                    t.off[k].1 += l
+                    found = true
+                    break
+                } }
+                if !found { t.off.push((s.by, l)) }
+            }
+            if s.kind == BLOCKED {
+                let found = false
+                for k in 0..t.ways.len() { if t.ways[k].0 == s.who && t.ways[k].1 == s.by {
+                    t.ways[k].2 += l
+                    found = true
+                    break
+                } }
+                if !found { t.ways.push((s.who, s.by, l)) }
+            }
+        }
+    }
+}
+
+@derive(std.Json)
+pub struct LightRow {
+    light: str
+    /// Of all the light that is seen, in percent, and how much of that came straight or off other things.
+    percent: f64, straight: f64, bounced: f64
+    @std.Json(omit_empty: true)
+    kept_away: Option<f64>
+    @std.Json(omit_empty: true)
+    by: Vec<str>
+}
+@derive(std.Json)
+pub struct OffRow { object: str, percent: f64 }
+
+@derive(std.Json)
+pub struct LightReport {
+    ok: bool = true
+    @std.Json(omit_empty: true)
+    pixel: Vec<u32>
+    @std.Json(omit_empty: true)
+    object: Option<str>
+    /// Above middle grey, or below. One stop more is twice as bright.
+    @std.Json(omit_empty: true)
+    stops: Option<f64>
+    /// How much of the light on it comes back, in percent.
+    @std.Json(omit_empty: true)
+    reflects: Option<f64>
+    said: Vec<str>
+    lights: Vec<LightRow>
+    @std.Json(omit_empty: true)
+    bounced_off: Vec<OffRow>
+    /// How much light that is, as `film` has it.
+    amount: f64 = 0.0
+}
+
+/// In percent, with as many digits as say something.
+priv fn whole_percent(x: f64) -> f64 { if x >= 0.0995 { std.f64.round(x * 100.0) } else { std.f64.round(x * 1000.0) / 10.0 } }
+priv fn percent_said(x: f64) -> str { "${number(whole_percent(x))}%" }
+priv fn and_so_on(names: [str]) -> str { if names.len() < 2 { (if names.is_empty() { "" } else { names[0].clone() }) } else { "${std.text.join(names[..names.len() - 1].to_vec(), ", ")} and ${names[names.len() - 1]}" } }
+
+/// What lights are called: by name, or by their place in the scene as `--set` has it.
+pub fn light_names(doc: std.json.Value, s: Scene) -> Vec<str> {
+    let list = child(doc, "lights")
+    let out: Vec<str> = []
+    for i in 0..s.lights.len() {
+        let name = if list.at_view(i) is .Some(l) { child(l.to_owned(), "name").as_str() ?? "" } else { "" }
+        out.push(if !name.is_empty() { name } else if s.lights[i] is .Sun { .. } { "sun" } else { "lights.$i" })
+    }
+    move out
+}
+
+priv struct Names { lights: Vec<str>, lamps: Vec<u32>, things: Vec<str> }
+priv fn Names.of(n: Names, who: u32, itself: Option<u32>) -> str {
+    if who == THE_SUN {
+        for i in 0..n.lamps.len() { if n.lamps[i] == NOTHING { return n.lights[i].clone() } }
+        return "sun"
+    }
+    if who == THE_SKY { return "sky" }
+    if who == BEHIND { return "background" }
+    if who == NOTHING { return "something" }
+    if who & A_LAMP != 0 {
+        for i in 0..n.lamps.len() { if n.lamps[i] == who & ~A_LAMP { return n.lights[i].clone() } }
+        return "a light"
+    }
+    if itself is .Some(o) && o == who { return "its own shape" }
+    if who.to_u64() < n.things.len() { n.things[who.to_u64()].clone() } else { "something" }
+}
+
+/// Puts it into words. `shown` is the exposure of the picture, if that is known, and `it` the number of the object that this is about.
+priv fn share_in(x: f64, total: f64) -> f64 { if total > 0.0 { x / total } else { 0.0 } }
+
+priv fn Account.told(t: Account, n: Names, shown: Option<f64>, it: Option<u32>, called: str) -> LightReport {
+    let per = 1.0 / std.num.max(t.paths, 1).to_f64()
+    let total = 0.0
+    for g in t.given { total += g.all() }
+    let amount = total * per
+    // Lights that do nothing are listed too, because then that is the news.
+    let all = t.given.clone()
+    for i in 0..n.lamps.len() {
+        let who: u32 = if n.lamps[i] == NOTHING { THE_SUN } else { A_LAMP | n.lamps[i] }
+        let known = false
+        for g in all { known = known || g.who == who }
+        if !known { all.push(Giver { who }) }
+    }
+    all.sort_by { a, b => (b.all() + b.blocked * 1.0e-6).cmp(a.all() + a.blocked * 1.0e-6) }
+    let off = t.off.clone()
+    off.sort_by { a, b => b.1.cmp(a.1) }
+
+    let rows: Vec<LightRow> = []
+    let said: Vec<str> = []
+    let stops = if amount > 0.0 { std.f64.log2(amount / 0.18) + (shown ?? 0.0) } else { -99.0 }
+    let level = if amount <= 1.0e-9 { "" } else if stops < -5.0 { "almost black" } else if stops < -2.0 { "dark" } else if stops < 1.5 { "of medium brightness" } else if stops < 3.0 { "bright" } else { "so bright that it loses its colour" }
+    let far = std.f64.round(stops.abs() * 10.0) / 10.0
+    if shown is .Some(_) || level.is_empty() { said.push(if level.is_empty() { "no light comes from $called" } else { "$called is $level: ${if far < 0.1 { "middle grey" } else { "${number(far)} ${if far == 1.0 { "stop" } else { "stops" }} ${if stops > 0.0 { "above" } else { "below" }} middle grey" }}" }) }
+
+    let more: Vec<str> = []
+    let many = std.num.max(t.seen, 1).to_f64()
+    let color = luminance(t.color).to_f64() / many
+    let (metal, clear, rough) = (t.metal / many, t.clear / many, t.rough / many)
+    let shows = clear > 0.5 || metal > 0.5 && rough < 0.35
+    if it is .Some(_) && t.seen > 0 {
+        if shows { more.push("$called ${if clear > 0.5 { "is see-through" } else { "is shiny metal" }}, so it shows what is ${if clear > 0.5 { "behind and around" } else { "around" }} it${if off.len() > 0 && share_in(off[0].1, total) > 0.3 { ": mostly ${n.of(off[0].0, it)}" } else { "" }}") } else if color < 0.06 { more.push("$called is dark by itself: it sends back only ${percent_said(color)} of the light on it") } else if shown is .Some(_) && stops > 1.5 && color > 0.8 { more.push("$called is very light by itself: it sends back ${percent_said(color)} of the light on it") }
+    }
+    for g in all {
+        // Only what would be worth having back.
+        let lost = g.blocked > total * 0.1 && g.kept() > 0.25
+        let by: Vec<str> = []
+        if g.kept() > 0.02 {
+            let who = [w for w in t.ways if w.0 == g.who]
+            who.sort_by { a, b => b.2.cmp(a.2) }
+            for w in who { if w.2 > g.blocked * 0.1 && by.len() < 3 { by.push(n.of(w.1, it)) } }
+        }
+        let light = n.of(g.who, .None)
+        // What is there anyway, without any light to it, isn't worth a line.
+        let is_ours = g.who == THE_SUN || g.who & A_LAMP != 0 && g.who < BEHIND
+        if !is_ours && g.all() <= total * 0.001 && !lost { continue }
+        if lost { more.push("${and_so_on(by)} ${if by.len() > 1 { "keep" } else { "keeps" }} away ${percent_said(g.kept())} of the light from $light") }
+        if g.looks > 8 && g.away * 5 > g.looks * 4 && it is .Some(_) { more.push(if g.away * 200 > g.looks * 199 { "$called has its back to $light" } else { "$called is mostly turned away from $light" }) }
+        if g.looks > 8 && g.elsewhere * 10 > g.looks * 9 && g.all() <= total * 0.05 { more.push("$light points elsewhere") }
+        rows.push(LightRow {
+            light, percent: whole_percent(share_in(g.all(), total)), straight: whole_percent(share_in(g.own + g.straight, total)), bounced: whole_percent(share_in(g.bounced, total))
+            kept_away: if g.kept() > 0.02 { .Some(whole_percent(g.kept())) } else { .None }, by: move by
+        })
+    }
+    let bounced = 0.0
+    for o in off { bounced += o.1 }
+    if rows.len() > 0 && rows[0].percent > 0.0 {
+        let most = rows[0].light.clone()
+        said.push(if rows[0].percent >= 99.0 { "all of its light is from $most" } else { "${percent_said(rows[0].percent / 100.0)} of its light is from $most${if rows.len() > 1 && rows[1].percent >= 5.0 { ", and ${percent_said(rows[1].percent / 100.0)} from ${rows[1].light}" } else { "" }}" })
+        if share_in(bounced, total) > 0.4 && !shows { more.push("${percent_said(share_in(bounced, total))} of its light comes off other things first, mostly ${n.of(off[0].0, it)}") }
+    }
+    for m in more { said.push(m.clone()) }
+    LightReport {
+        pixel: [], object: .None, stops: if amount > 1.0e-9 && shown is .Some(_) { .Some(std.f64.round(stops * 10.0) / 10.0) } else { .None }
+        reflects: if it is .Some(_) && t.seen > 0 && clear < 0.5 { .Some(whole_percent(color)) } else { .None }
+        said: move said, lights: move rows, bounced_off: [OffRow { object: n.of(o.0, it), percent: whole_percent(share_in(o.1, total)) } for o in off if share_in(o.1, total) >= 0.01], amount: short(amount.to_f32())
+    }
+}
+
+/// Follows the light of one moment of a job. `names` is what the scene's lights are called.
+pub fn Stage.light_in(mut st: Stage, mut j: Job, time: f64, of: Lit, names: [str]) -> LightReport needs { Gpu, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Usage, GpuError, BadMesh, std.sys.IoError } {
+    if j.script.at(time).look.is_drawn() { fail Usage { message: "this scene is drawn with flat colours, so there is no light to follow. Add --set look.style=real to see how it would be lit" } }
+    if j.stops is .None && j.script.at(time).render.auto_exposure { st.settle_quickly(mut j, time)? }
+    let (s, w, v) = st.moment(j, time)?
+    st.send(w)?
+    light_through(w.params(s, v, j.width, j.height), w, of, names, .Some((j.stops ?? s.render.exposure).to_f64()))?
+}
+
+/// The same for a world that the GPU has already. Without `shown`, how bright pictures of it are, nobody says whether that is dark.
+pub fn light_through(p: Params, w: World, of: Lit, names: [str], shown: Option<f64>) -> LightReport needs { Gpu } fails { Usage, GpuError } {
+    let p = p
+    let total = p.width.to_u64() * p.height.to_u64()
+    let first: Vec<First> = if of is .Whole { [] } else { look(p)? }
+    let places: Vec<u32> = []
+    let (it, called, only) = (Option<u32>.None, "the picture", Option<u32>.None)
+    match of {
+        .Whole => {}
+        .Pixel { x, y } => {
+            if x >= p.width || y >= p.height { fail Usage { message: "the image is ${p.width}x${p.height}, so there is no pixel $x $y" } }
+            places.push(y * p.width + x)
+            let f = first[places[0].to_u64()]
+            called = if f.object == NOTHING { "the background" } else { w.things[f.object.to_u64()].name.clone() }
+            if f.object != NOTHING { it = .Some(f.object) }
+        }
+        .Thing { name } => {
+            let all: Vec<str> = [x.name.clone() for x in w.things]
+            let .Some(i) = position_of(all, name) else { fail Usage { message: "there is no object called ${quote(name)}${if suggest(name, all).is_empty() { "" } else { "; did you mean ${suggest(name, all)}?" }}" } }
+            it = .Some(i.to_u32())
+            only = it
+            called = name.clone()
+            for k in 0..first.len() { if first[k].object == i.to_u32() { places.push(k.to_u32()) } }
+            if places.is_empty() { fail Usage { message: "${quote(name)} can't be seen${if direction(p, w.things[i].bounds) is .Some(d) { ": it is $d" } else { ", as something is in front of it" }}" } }
+        }
+    }
+    let spots = if places.is_empty() { total } else { places.len() }
+    let picks: Vec<Pick> = Vec.with_capacity(PATHS)
+    for k in 0..PATHS {
+        // Evenly all over if there are more pixels than paths.
+        let at = if spots <= PATHS { k % spots } else { std.num.min(k * spots / PATHS + k * 7919 % (spots / PATHS + 1), spots - 1) }
+        picks.push(Pick { pixel: if places.is_empty() { at.to_u32() } else { places[at] }, n: if spots <= PATHS { (k / spots).to_u32() } else { 0 } })
+    }
+    p.across = std.num.min(p.max_bounces, MOST_TOLD) * 2 + 6
+    let each = p.across.to_u64()
+    let batch = std.num.min(MOST_GLINTS / each, PATHS)
+    let out: Vec<Glint> = Vec.filled(batch * each, Glint {})
+    let err: [u8; 512] = [0; 512]
+    let t = Account {}
+    let at: u64 = 0
+    while at < PATHS {
+        let n = std.num.min(batch, PATHS - at)
+        p.batch = n.to_u32()
+        if Gpu.account(p, picks[at..at + n], mut out[..n * each], mut err) != 0 { fail GpuError { message: message(err) } }
+        t.add(out[..n * each], each, only)
+        at += n
+    }
+    let r = t.told(Names { lights: [x.clone() for x in names], lamps: w.lamps.clone(), things: [x.name.clone() for x in w.things] }, shown, it, called)
+    if of is .Pixel { x, y } { r.pixel = [x, y] }
+    if it is .Some(_) { r.object = .Some(called) }
+    move r
+}
+
+/// What the card says of the thing in hand once someone asked for its light.
+pub fn Showing.light_told(mut s: Showing, i: u64, now: u64) needs { Gpu } fails { GpuError } {
+    let name = s.world.things[i].name.clone()
+    let (w, h) = (std.num.max(s.width / 2, 1), std.num.max(s.height / 2, 1))
+    let shown: Option<f64> = if s.stops is .Some(x) { .Some(x.to_f64()) } else if s.scene.render.auto_exposure { .None } else { .Some(s.scene.render.exposure.to_f64()) }
+    let text = try {
+        let r = light_through(s.params(s.view(now), w, h), s.world, .Thing { name }, light_names(s.plain, s.scene), shown)?
+        std.text.join([said(x) for x in r.said], "\n")
+    } catch {
+        Usage { message } => said(message)
+        GpuError { message } => fail GpuError { message }
+    }
+    if s.touch.take() is .Some(t) {
+        let t = move t
+        t.lit = .Some((s.written.clone(), text))
+        s.touch = .Some(move t)
+    }
+}
+
+priv fn pixel_number(word: str) -> Option<u32> { .Some(std.num.parse_u32(word) catch { _ => return .None }) }
+
+priv fn padded(x: str, to: u64) -> str { "$x${" ".repeat(std.num.max(to, x.len()) - x.len())}" }
+priv fn in_column(x: str, to: u64) -> str { "${" ".repeat(std.num.max(to, x.len()) - x.len())}$x" }
+
+priv fn cmd_light(a: Args, person: bool) needs { std.sys.Host, Gpu, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, GpuError, std.sys.IoError } {
+    let how = "light takes a scene, and a pixel or an object if it isn't about the whole picture: kiln light scene.json 640 360, kiln light scene.json cup"
+    if a.words.len() < 2 || a.words.len() > 4 { fail Usage { message: how } }
+    if a.sheet || a.strip > 0 || a.shots.len() > 1 { fail Usage { message: "light looks from one place at one moment; drop --sheet, --strip and all but one --shot" } }
+    let of = Lit.Whole
+    if a.words.len() == 3 { of = .Thing { name: a.words[2].clone() } }
+    if a.words.len() == 4 {
+        let .Some(x) = pixel_number(a.words[2]) else { fail Usage { message: how } }
+        let .Some(y) = pixel_number(a.words[3]) else { fail Usage { message: how } }
+        of = .Pixel { x, y }
+    }
+    let (doc, dir) = read_doc(a)?
+    let a = of_one(a, mut doc, dir)?
+    let sets = first_sets(a)
+    let st = Stage {}
+    let j = st.plan(doc, dir, sets, a, 1)?
+    let time = if a.shots.len() > 0 && a.shots[0].time >= 0.0 { a.shots[0].time } else { a.time ?? 0.0 }
+    let names = light_names(doc, j.script.at(time))
+    open_device(a.without)?
+    let r = st.light_in(mut j, time, of, names)?
+    if !person { return say("${std.json.encode(r)}\n")? }
+    for x in r.said { say("$x\n")? }
+    let wide: u64 = 5
+    for x in r.lights { wide = std.num.max(wide, x.light.len()) }
+    say("\n${padded("light", wide)}   all  straight  bounced\n")?
+    for x in r.lights { say("${padded(x.light, wide)} ${in_column("${number(x.percent)}%", 5)} ${in_column("${number(x.straight)}%", 9)} ${in_column("${number(x.bounced)}%", 8)}${if x.kept_away is .Some(k) { "   ${number(k)}% kept away${if x.by.is_empty() { "" } else { " by ${and_so_on(x.by)}" }}" } else { "" }}\n")? }
+    if r.bounced_off.len() > 0 { say("\nbounced off ${std.text.join(["${x.object} ${number(x.percent)}%" for x in r.bounced_off[..std.num.min(r.bounced_off.len(), 6)]], ", ")}\n")? }
+}

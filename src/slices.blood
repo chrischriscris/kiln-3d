@@ -1,0 +1,230 @@
+/// Physics in the window. It is worked out a little at a time between two pictures, so nobody ever waits for a pile of bricks.
+namespace kiln
+
+/// How long a slice may take, in ns, and more if nothing else is going on.
+const SLICE_NANOS: u64 = 8_000_000
+/// Getting ready takes longer than this only for large models. Then it waits until hands are still.
+const LONG_START: u64 = 25_000_000
+
+/// What is on its way: how things fall now, and how far that is.
+pub struct Slices {
+    falling: Option<Falling> = .None
+    /// Until this has come as far as the picture, what was before stays in it.
+    next: Option<Fall> = .None
+    /// Whether the scene has changed since.
+    owed: bool = false
+    /// How long a step takes, and getting ready, in ns.
+    pace: u64 = 200_000
+    start: u64 = 0
+}
+
+/// Whether there is more to work out.
+pub fn Showing.falls_on(s: Showing) -> bool { s.film is .None && (s.slices.owed || s.slices.falling is .Some(_)) }
+
+/// Opens the scene again in `j`, and has things where they were until it is known where they are now.
+pub fn Showing.keep_falling(s: Showing, mut j: Job) {
+    let .Some(new) = j.script.fall else { return }
+    let .Some(old) = s.job.script.fall else { return }
+    if new.done || names_in(s.job.script.doc) != names_in(j.script.doc) { return }
+    j.script.fall = .Some(old.twin())
+    j.script.duration = j.script.given ?? std.f64.max(s.job.script.duration, j.script.length)
+}
+
+priv fn names_in(doc: std.json.Value) -> Vec<str> {
+    let list = child(doc, "objects")
+    [if list.at_view(i) is .Some(o) { text(o, .Null, "name") } else { "" } for i in 0..list.len()]
+}
+
+/// Goes on with it for a moment.
+pub fn Showing.fall_on(mut s: Showing, now: u64) needs { Window, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if s.film is .Some(_) { return }
+    // While one is catching up with the picture, the next has to wait. Otherwise a hand that never stops would never see anything.
+    if s.slices.owed && s.slices.next is .None && (s.slices.start < LONG_START || now >= s.moved + REST_NANOS) { s.fall_anew() }
+    let .Some(w) = s.slices.falling.take() else { return }
+    let w = move w
+    let fresh = s.slices.next is .Some(_)
+    let some = if s.slices.next.take() is .Some(f) { Option.Some(move f) } else { s.job.script.fall.take() }
+    let .Some(f) = move some else { return }
+    let f = move f
+    let short_ = f.until < s.time
+    let begun = std.sys.Clock.now()
+    let most = begun + SLICE_NANOS
+    while !f.done {
+        let t = std.sys.Clock.now()
+        if t >= most { break }
+        let from_ = w.step
+        w.go_on(mut f, mut s.stage.library, w.step + std.num.clamp((most - t) / std.num.max(s.slices.pace, 1), 1, 240))
+        s.slices.pace = std.num.max((std.sys.Clock.now() - t) / std.num.max(w.step - from_, 1), 1)
+        if fresh && f.until >= s.time { break }
+    }
+    let there = f.done || f.until >= s.time
+    let done = f.done
+    if done { s.stage.library.keep_fall(f) } else { s.slices.falling = .Some(move w) }
+    if fresh && !there {
+        s.slices.next = .Some(move f)
+        return
+    }
+    s.job.script.fall = .Some(move f)
+    let was = s.job.script.duration
+    s.job.script.measure()
+    // It may go on for longer than what is known by now.
+    if !done { s.job.script.duration = std.f64.max(s.job.script.duration, was) }
+    if done {
+        s.reel.sure = false
+        s.frame_again()
+        if s.job.script.duration < s.time { s.time = s.job.script.duration }
+    }
+    if s.job.script.duration != was || done { s.tell_time() }
+    if fresh || short_ && there || done {
+        s.posed = false
+        s.disturb()
+    }
+}
+
+/// An automatic camera has all of it in view.
+priv fn Showing.frame_again(mut s: Showing) needs { std.sys.Fs, std.tasks.Tasks } {
+    let c = s.scene.camera
+    if c.position is .Some(_) && (c.look_at is .Some(_) || c.target is .Some(_)) { return }
+    s.job.framing = s.stage.framing(s.job.script, s.job.width.to_f32() / s.job.height.to_f32()) catch { _ => s.job.framing }
+}
+
+priv fn Showing.fall_no_more(mut s: Showing) needs { Window } {
+    s.slices.falling = .None
+    s.slices.next = .None
+    if s.job.script.fall is .None { return }
+    s.job.script.fall = .None
+    s.job.script.measure()
+    s.job.script.moves = s.job.script.tracks.len() > 0 || s.job.script.length > 0.0
+    s.posed = false
+    s.disturb()
+    s.tell_time()
+}
+
+/// Begins again, as the scene is now.
+priv fn Showing.fall_anew(mut s: Showing) needs { Window, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    s.slices.owed = false
+    if !mentions_physics(s.job.script.doc) {
+        s.fall_no_more()
+        return
+    }
+    // A shape in hand has to be there before the scene can be read.
+    s.loosen()
+    let first = s.job.script.at(0.0)
+    if !first.falls() {
+        s.fall_no_more()
+        return
+    }
+    let key = fall_key(s.job.script, s.job.script.given)
+    if s.job.script.fall is .Some(f) && f.key == key && (f.done || s.slices.falling is .Some(_)) { return }
+    s.job.script.moves = true
+    if s.stage.library.known_fall(key) is .Some(f) {
+        s.slices.falling = .None
+        s.job.script.fall = .Some(move f)
+        s.job.script.measure()
+        s.frame_again()
+        if s.time > s.job.script.duration { s.time = s.job.script.duration }
+        s.reel.sure = false
+        s.posed = false
+        s.disturb()
+        s.tell_time()
+        return
+    }
+    let t = std.sys.Clock.now()
+    let (w, f) = s.stage.library.begin_fall(s.job.script, first)
+    s.slices.falling = .Some(move w)
+    s.slices.next = .Some(move f)
+    s.slices.start = std.sys.Clock.now() - t
+}
+
+/// When an object was let go, if it has been by now.
+pub fn Showing.let_go_at(s: Showing, i: u64) -> Option<f64> {
+    if s.scene.objects[i].strewn.len() == 0 { return .None }
+    if s.job.script.fall is .Some(f) { for w in f.all { if w.object == i { return .Some(w.first.to_f64() / BEATS.to_f64()) } } }
+    .None
+}
+
+/// Hands can only change where something starts to fall from. So whoever takes hold of it later goes back to that moment.
+pub fn Showing.back_to_start(mut s: Showing, i: u64, now: u64) -> bool needs { Window, std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let .Some(t) = s.let_go_at(i) else { return false }
+    s.time = t
+    s.stand_up()?
+    s.moved = now
+    s.disturb()
+    s.tell_time()
+    Window.note(std.bytes.of_str("Back at ${number(tidy(t, 2))} s, where ${said(s.world.things[i].name)} starts to fall"))
+    true
+}
+
+/// What the card offers, and what each of them is in the scene.
+pub const WAYS_TO_FALL: [str; 5] = ["Stays", "Falls", "Bounces", "Slides", "Lets through"]
+const WAY_FIELDS: [(str, str); 5] = [("", ""), ("", ""), ("bounce", "0.8"), ("friction", "0.05"), ("type", "\"none\"")]
+
+/// The floor and what is flat stay, and what is held by something falls once that lets go.
+priv fn can_fall(doc: std.json.Value, name: str) -> bool {
+    let o = object_of(doc, name)
+    text(o, .Null, "shape") != "plane" && text(o, .Null, "on").is_empty() && drawing_of(doc, name) is .None
+}
+
+/// Which of the ways it is.
+priv fn way_to_fall(o: std.json.Value) -> u64 {
+    let b = child(o, "physics")
+    let kind = text(b, .Null, "type")
+    if kind == "none" { 4 } else if !b.is_object() || kind == "fixed" { 0 } else if (child(b, "bounce").as_f64() ?? 0.2) >= 0.5 { 2 } else if (child(b, "friction").as_f64() ?? 0.6) <= 0.15 { 3 } else { 1 }
+}
+
+/// Changes how a thing falls. Its weight, its joints and how it is thrown stay, for as long as it is free.
+priv fn falling_so(doc: std.json.Value, name: str, way: u64) -> Vec<Change> {
+    let path: Vec<str> = ["objects", name.clone(), "physics"]
+    if way == 0 || way >= WAY_FIELDS.len() { return [Change { path: move path, text: .None }] }
+    let was = child(object_of(doc, name), "physics")
+    let fields: Vec<str> = []
+    let f = WAY_FIELDS[way]
+    if way != 4 { for k in keys_of(was) { if k != "type" && k != "bounce" && k != "friction" { fields.push("${quote(k)}: ${spaced(child(was, k).encode())}") } } }
+    if !f.0.is_empty() { fields.push("${quote(f.0)}: ${f.1}") }
+    [change(path, "{${std.text.join(fields, ", ")}}")]
+}
+
+/// What a thing can hang from, besides the place where it is.
+priv fn hooks_for(doc: std.json.Value, name: str) -> Vec<str> {
+    let all: Vec<str> = [n.clone() for n in names_of(doc) if n != name]
+    [n.clone() for n in all[..std.num.min(all.len(), 40)]]
+}
+
+/// The joint that holds a thing, the first of several. Those between the links of a chain don't count.
+priv fn hook_in(joints: std.json.Value, name: str) -> Option<u64> {
+    for i in 0..joints.len() { if joints.at_view(i) is .Some(j) && text(j, .Null, "to") != name { return .Some(i) } }
+    .None
+}
+
+/// Which of those holds it: 0 is nothing, 1 is its place.
+priv fn hook_of(doc: std.json.Value, name: str) -> u64 {
+    let joints = child(child(object_of(doc, name), "physics"), "joints")
+    let .Some(i) = hook_in(joints, name) else { return 0 }
+    let to = if joints.at_view(i) is .Some(j) { text(j, .Null, "to") } else { "" }
+    if to.is_empty() { 1 } else if position_of(hooks_for(doc, name), to) is .Some(k) { k + 2 } else { 0 }
+}
+
+/// Hangs a thing by its top: from where that is now, or on a rope as long as it is far. Its other joints stay.
+priv fn hung_from(doc: std.json.Value, name: str, hook: u64) -> Vec<Change> {
+    let list = child(child(object_of(doc, name), "physics"), "joints")
+    let left: Vec<str> = []
+    let was = hook_in(list, name)
+    for i in 0..list.len() { if was != .Some(i) && list.at_view(i) is .Some(j) { left.push(spaced(j.to_owned().encode())) } }
+    let hooks = hooks_for(doc, name)
+    let new: Vec<str> = if hook == 0 { [] } else if hook == 1 { ["{\"at\": [0, 0, 0.5]}"] } else if hook - 2 < hooks.len() { ["{\"type\": \"rope\", \"to\": ${quote(hooks[hook - 2])}, \"at\": [0, 0, 0.5]}"] } else { return [] }
+    for j in left { new.push(j.clone()) }
+    let path: Vec<str> = ["objects", name.clone(), "physics", "joints"]
+    if new.is_empty() { [Change { path: move path, text: .None }] } else { [change(path, "[${std.text.join(new, ", ")}]")] }
+}
+
+/// The joints of all things that go to `name`: whose, and which.
+pub fn joints_to(doc: std.json.Value, name: str) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    let all = child(doc, "objects")
+    for i in 0..all.len() {
+        let .Some(o) = all.at_view(i) else { continue }
+        let joints = child(child(o, "physics"), "joints")
+        for k in 0..joints.len() { if joints.at_view(k) is .Some(j) && text(j, .Null, "to") == name { out.push((text(o, .Null, "name"), k)) } }
+    }
+    out
+}

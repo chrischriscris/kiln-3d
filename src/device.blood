@@ -1,0 +1,168 @@
+/// What runs the kernels, and what it can do.
+namespace kiln
+
+/// Traits of a device, as in `native/bridge.h`. It is only the processor, playing a graphics card.
+pub const PROCESSOR: u32 = 1
+/// It and the processor use the same memory.
+pub const SHARED_MEMORY: u32 = 2
+/// It has circuits for finding what a ray hits. No kernel uses them yet.
+pub const RAY_HARDWARE: u32 = 4
+
+/// A faster way to the same picture, or to a better one, which not every device has. Each can be left out with
+/// `--without`, to see what it brings or to get around a bad driver, so there is always an ordinary way next to it.
+pub struct Shortcut {
+    name: str
+    flag: u32
+    what: str
+    /// Whether pictures or films come out better with it, not the same.
+    better: bool = false
+}
+
+/// The flags are those in `native/bridge.h`.
+pub const SLIM_KERNELS: u32 = 1
+pub const DIRECT_MEMORY: u32 = 2
+pub const METALFX: u32 = 4
+pub const FIRST_HITS: u32 = 8
+pub const OIDN: u32 = 16
+pub const TRIANGLES: u32 = 32
+pub const WAVES: u32 = 64
+pub const SHORTCUTS: [Shortcut; 7] = [
+    Shortcut { name: "slim-kernels", flag: SLIM_KERNELS, what: "scenes without textures, vertex colours and holes get a kernel that knows nothing of them" }
+    Shortcut { name: "direct-memory", flag: DIRECT_MEMORY, what: "the processor writes and reads the graphics card's memory itself, without copies in between" }
+    Shortcut { name: "first-hits", flag: FIRST_HITS, what: "pixels next to each other find what the camera sees all together, and only then go on" }
+    Shortcut { name: "triangles", flag: TRIANGLES, what: "in quick films and while things move in the window, the graphics card draws what the camera sees, and rays only find the light" }
+    Shortcut { name: "waves", flag: WAVES, what: "finished pictures take one bounce of many paths at a time, with a kernel for each step of it, and scenes that are worth it get one tree for everything" }
+    Shortcut { name: "metalfx", flag: METALFX, better: true, what: "films get less noise for the same samples, as Apple's denoiser remembers what earlier frames found" }
+    Shortcut { name: "oidn", flag: OIDN, better: true, what: "pictures and films get less noise for the same samples, from Intel's denoiser; see `kiln denoiser`" }
+]
+
+@derive(std.Json)
+pub struct ShortcutReport {
+    name: str
+    what: str
+    on: bool
+    /// Only when there is a scene to compare with: how long a picture takes without it, and how many times faster it
+    /// is with it.
+    @std.Json(omit_empty: true)
+    seconds_without: Option<f64> = .None
+    @std.Json(omit_empty: true)
+    speedup: Option<f64> = .None
+    /// The share of pixels that are the same with and without it, and the biggest difference, out of 255.
+    @std.Json(omit_empty: true)
+    same: Option<f64> = .None
+    @std.Json(omit_empty: true)
+    worst: Option<u32> = .None
+}
+
+@derive(std.Json)
+pub struct DeviceReport {
+    ok: bool = true
+    @std.Json(omit_empty: true)
+    warnings: Vec<str>
+    name: str
+    driver: str
+    /// `graphics card`, or `processor` for a driver that does all the work there.
+    kind: str
+    shared_memory: bool
+    ray_hardware: bool
+    /// How long a picture takes with all shortcuts that are on.
+    @std.Json(omit_empty: true)
+    seconds: Option<f64> = .None
+    shortcuts: Vec<ShortcutReport>
+}
+
+/// Opens the device, with every shortcut it has but these.
+pub fn open_gpu_without(names: [str]) needs { Gpu } fails { GpuError } {
+    let err: [u8; 512] = [0; 512]
+    if Gpu.open(mut err) != 0 { fail GpuError { message: message(err) } }
+    let on: u32 = 0
+    for s in SHORTCUTS { if position_of(names, s.name) is .None { on |= s.flag } }
+    Gpu.take_shortcuts(Gpu.shortcuts() & on)
+}
+
+pub fn open_gpu() needs { Gpu } fails { GpuError } { open_gpu_without([])? }
+
+/// Reads the value of `--without`: names with commas in between, or `all`.
+pub fn read_without(text: str) -> Vec<str> fails { Usage } {
+    let names: Vec<str> = [s.name.clone() for s in SHORTCUTS]
+    if text == "all" { return names }
+    let out: Vec<str> = []
+    let list = ""
+    for n in names { list.push("$n, ") }
+    for w in text.split(",") {
+        if position_of(names, w) is .None { fail Usage { message: "there is no shortcut called ${quote(w)}; --without takes ${list}or all" } }
+        out.push(w.clone())
+    }
+    out
+}
+
+/// The share of pixels that are the same, the share that is more than 2 off, and the biggest difference.
+priv fn difference_of(a: [u8], b: [u8]) -> (f64, f64, u32) {
+    let same: u64 = 0
+    let off: u64 = 0
+    let worst: u32 = 0
+    for i in 0..a.len() / 4 {
+        let d: u32 = 0
+        for k in 0u64..3 { d = std.num.max(d, std.num.max(a[i * 4 + k], b[i * 4 + k]).to_u32() - std.num.min(a[i * 4 + k], b[i * 4 + k]).to_u32()) }
+        if d == 0 { same += 1 } else if d > 2 { off += 1 }
+        worst = std.num.max(worst, d)
+    }
+    let n = std.num.max(a.len() / 4, 1).to_f64()
+    (same.to_f64() / n, off.to_f64() / n, worst)
+}
+
+pub fn device_name() -> str needs { Gpu } {
+    let name: [u8; 256] = [0; 256]
+    Gpu.name(mut name)
+    message(name)
+}
+
+/// Says so if there is no graphics card at work, or a denoiser that isn't. Comes after the pictures.
+pub fn device_warning(mut warnings: Vec<str>) needs { Gpu } {
+    if Gpu.traits() & PROCESSOR != 0 { warnings.push("no graphics card was found, so the processor (${device_name()}) did the work, which is slow; if there is one, check its Vulkan driver and that you may use /dev/dri") }
+    let why: [u8; 256] = [0; 256]
+    Gpu.trouble(mut why)
+    if why[0] != 0 { warnings.push("Intel's denoiser is here but doesn't work, so Kiln's own did it: ${message(why)}") }
+}
+
+/// What there is. Needs an open device.
+pub fn device(without: [str]) -> DeviceReport needs { Gpu } {
+    let warnings: Vec<str> = []
+    device_warning(mut warnings)
+    let driver: [u8; 256] = [0; 256]
+    Gpu.driver(mut driver)
+    let has = Gpu.traits()
+    DeviceReport {
+        warnings: move warnings, name: device_name(), driver: message(driver), kind: if has & PROCESSOR != 0 { "processor" } else { "graphics card" }
+        shared_memory: has & SHARED_MEMORY != 0, ray_hardware: has & RAY_HARDWARE != 0
+        shortcuts: [ShortcutReport { name: s.name.clone(), what: s.what.clone(), on: position_of(without, s.name) is .None } for s in SHORTCUTS if Gpu.shortcuts() & s.flag != 0]
+    }
+}
+
+/// One way to take a picture: with everything that is on, or with all but one of the shortcuts that change nothing.
+pub struct Way { without: str, flags: u32, nanos: u64 = 0xffff_ffff_ffff, pixels: Vec<u8> = [] }
+
+/// With everything that is on, and then without each of them.
+pub fn DeviceReport.ways(r: DeviceReport) -> Vec<Way> {
+    let on: u32 = 0
+    for s in SHORTCUTS { for k in r.shortcuts { if k.on && k.name == s.name { on |= s.flag } } }
+    let out: Vec<Way> = [Way { without: "", flags: on }]
+    for s in SHORTCUTS { if on & s.flag != 0 && !s.better { out.push(Way { without: s.name.clone(), flags: on ^ s.flag }) } }
+    out
+}
+
+/// Writes down how the ways compare to the first of them.
+pub fn DeviceReport.compare(mut r: DeviceReport, ways: [Way]) {
+    r.seconds = .Some(short(ways[0].nanos.to_f32() / 1.0e9))
+    for w in ways[1..] {
+        let (same, off, worst) = difference_of(ways[0].pixels, w.pixels)
+        for k in 0..r.shortcuts.len() {
+            if r.shortcuts[k].name != w.without { continue }
+            r.shortcuts[k].seconds_without = .Some(short(w.nanos.to_f32() / 1.0e9))
+            r.shortcuts[k].speedup = .Some(short(w.nanos.to_f32() / ways[0].nanos.to_f32()))
+            r.shortcuts[k].same = .Some(short(same.to_f32()))
+            r.shortcuts[k].worst = .Some(worst)
+        }
+        if off > 0.001 { r.warnings.push("${w.without} changes the picture, which it shouldn't; leave it out with --without ${w.without}") }
+    }
+}

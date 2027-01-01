@@ -1,0 +1,13 @@
+namespace kiln
+
+test "font: every one of Kiln's own can be read" {
+    for i in 0..FONTS.len() {
+        let .Some(f) = open_own(i) else { fail NotFound {} }
+        let g = f.glyph('A')
+        assert g > 0 && f.glyph(0x4e2d) == 0
+        let a = f.outline(g)
+        assert a.len() > 0 && f.wide(g) > 0.2 && f.wide(g) < 1.2
+        let area = filled(Region { lines: [t.spots(1.0e-4) for t in a] }, [], [], .None, false).covers()
+        assert area > 0.05 && area < 0.6
+    }
+}

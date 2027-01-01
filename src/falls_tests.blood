@@ -1,0 +1,283 @@
+/// What falls, from the scene to where it ends up. How things move is in `tumble_tests`.
+namespace kiln
+
+const DROP: str = r##"{
+  "camera": {"from": "front"}, "materials": {"m": {"color": "#ffffff"}},
+  "objects": [
+    {"name": "floor", "shape": "plane", "material": "m", "scale": 20},
+    {"name": "crate", "shape": "box", "material": "m", "scale": 0.4, "position": [0, 0, 1], "repeat": {"count": [2, 1, 1], "spacing": [1, 0, 0]}, "physics": {}},
+    {"name": "bat", "shape": "box", "material": "m", "scale": [0.2, 0.2, 1], "position": [-3, 0, 0.6], "physics": {"type": "fixed", "bounce": 0.4}}
+  ]
+}
+"##
+
+priv fn fallen(text: str, mut l: Library) -> Script needs { std.sys.Fs, std.tasks.Tasks } fails { Issue, Invalid } { open_script(parse(text)?, ".", mut l)? }
+
+priv fn faults_of(text: str, objects: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        let l = Library {}
+        let _ = open_script(parse(text.replace("@", objects))?, ".", mut l)?
+        ""
+    } catch {
+        Issue { path, message, suggestion } => Issue { path, message, suggestion }.text()
+        Invalid { issues } => std.text.join([i.text() for i in issues], "\n")
+    }
+}
+
+/// Where copy `k` of object `i` is.
+priv fn landed(s: Script, time: f64, i: u64, k: u64) -> math.Vec3 { s.at(time).objects[i].strewn[k].at }
+
+test "falls: every copy lands by itself, and any moment can be seen first" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let l = Library {}
+        let s = fallen(DROP, mut l)?
+        // Where they were let go, half a second later, and in the end.
+        let late = landed(s, 2.0, 1, 0)
+        let mid = landed(s, 0.3, 1, 1)
+        assert (late.z - 0.2).abs() < 0.005 && (late.x + 0.5).abs() < 0.001
+        assert (mid.z - (1.0 - 0.5 * 9.81 * 0.09)).abs() < 0.02 && (mid.x - 0.5).abs() < 0.01
+        let again = landed(s, 2.0, 1, 0)
+        assert again == late
+        // It is over once all lies still.
+        assert s.moves && s.duration > 0.6 && s.duration < 4.0
+        let st = Stage {}
+        let w = st.pose(s.at(s.duration))?
+        assert (w.things[1].bounds.min.z).abs() < 0.01 && (w.things[1].bounds.size().x - 1.4).abs() < 0.001
+        let .Some(f) = s.fall else { fail Usage { message: "nothing" } }
+        let told = f.told(w)
+        assert told.ends.len() == 1 && told.ends[0].object == "crate" && told.ends[0].rests is .Some(_)
+        assert told.hits.len() == 1 && told.hits[0].objects == ["crate", "floor"]
+        // Falling 0.8 m takes 0.4 s and ends at 4 m/s.
+        assert (told.hits[0].hits[0].time - 0.404).abs() < 0.03 && (told.hits[0].hits[0].speed - 3.96).abs() < 0.2
+    }
+}
+
+test "falls: worked out once, whatever the colours are" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let l = Library {}
+        let a = fallen(DROP, mut l)?
+        assert l.falls.len() == 1
+        let b = fallen(DROP.replace("#ffffff", "#ff0000"), mut l)?
+        assert l.falls.len() == 1 && a.falls_as() == b.falls_as()
+        let c = fallen(DROP.replace("\"position\": [0, 0, 1]", "\"position\": [0, 0, 1.5]"), mut l)?
+        assert l.falls.len() == 2 && c.falls_as() != a.falls_as()
+        // In a hurry, only what is known is there.
+        l.in_haste = true
+        let d = fallen(DROP, mut l)?
+        assert d.fall is .Some(f) && f.done
+        let e = fallen(DROP.replace("[-3, 0, 0.6]", "[-4, 0, 0.6]"), mut l)?
+        assert e.fall is .Some(f) && !f.done
+    }
+}
+
+test "falls: bit by bit is the same as all at once, and so is a recording" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let l = Library {}
+        let s = fallen(DROP, mut l)?
+        let .Some(whole) = s.fall else { fail Usage { message: "nothing" } }
+        let first = s.at(0.0)
+        let other = Library {}
+        let (w, f) = other.begin_fall(s, first)
+        let k: u64 = 0
+        while !f.done {
+            k += 7
+            w.go_on(mut f, mut other, k)
+            if k > 5000 { fail Usage { message: "never done" } }
+        }
+        assert f.packed() == whole.packed() && f.lasts == whole.lasts
+        let d = whole.packed()
+        let .Some(back) = unpacked(d, "") else { fail Usage { message: "can't be read" } }
+        assert back.packed() == d && unpacked(d[..d.len() - 3], "") is .None
+        // Whoever is lent one goes by it, even if the scene reads differently there.
+        let far = Library { falls: [move back] }
+        let there = fallen(DROP.replace("0, 0, 1]", "0, 0, 9]"), mut far)?
+        assert landed(there, 0.3, 1, 0) == landed(s, 0.3, 1, 0)
+    }
+}
+
+test "falls: thrown by its keys or by what holds it, and let go in time" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let l = Library {}
+        let s = fallen(r##"{
+          "camera": {"from": "front"}, "materials": {"m": {"color": "#ffffff"}},
+          "physics": {"gravity": [0, 0, 0]},
+          "render": {"duration": 2},
+          "objects": [
+            {"name": "sled", "shape": "box", "material": "m", "scale": 0.2, "position": [0, 5, 0]},
+            {"name": "keyed", "shape": "sphere", "material": "m", "scale": 0.2, "position": [0, 0, 0], "physics": {"from": 1}},
+            {"name": "held", "shape": "sphere", "material": "m", "scale": 0.2, "on": "sled", "position": [0, 0, 0.5], "on_until": 1, "physics": {}},
+            {"name": "thrown", "shape": "sphere", "material": "m", "scale": 0.2, "position": [0, -5, 0], "physics": {"velocity": [0, 0, 2], "spin": [0, 0, 90]}}
+          ],
+          "animate": {
+            "objects.sled.position": {"0s": [0, 5, 0], "2s": {"value": [6, 5, 0], "ease": "linear"}},
+            "objects.keyed.position": {"0s": [0, 0, 0], "2s": {"value": [-2, 0, 0], "ease": "linear"}}
+          }}"##, mut l)?
+        // Nobody has let go yet.
+        assert s.at(0.5).objects[1].strewn.len() == 0
+        assert (landed(s, 2.0, 1, 0).x + 2.0).abs() < 0.03
+        assert (landed(s, 2.0, 2, 0).x - 6.0).abs() < 0.06
+        let t = s.at(1.0).objects[3].strewn[0]
+        assert (t.at.z - 2.0).abs() < 0.02 && t.turn.mul_vec3(math.Vec3.X).dot(math.Vec3.Y) > 0.99
+        assert s.duration == 2.0
+    }
+}
+
+test "falls: a hinge, a rope and a chain hold" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let l = Library {}
+        let s = fallen(r##"{
+          "camera": {"from": "front"}, "materials": {"m": {"color": "#ffffff"}},
+          "render": {"duration": 1.5},
+          "objects": [
+            {"name": "bar", "shape": "box", "material": "m", "scale": [8, 0.1, 0.1], "position": [0, 0, 3]},
+            {"name": "sign", "shape": "box", "material": "m", "scale": [1, 0.1, 0.4], "position": [-2, 0, 2], "rotation": [60, 0, 0], "physics": {"joints": [{"type": "hinge", "at": [0, 0, 0.5], "axis": [1, 0, 0]}]}},
+            {"name": "weight", "shape": "sphere", "material": "m", "scale": 0.3, "position": [1, 0, 2.5], "physics": {"joints": [{"type": "rope", "to": "bar", "to_at": [0.125, 0, 0], "length": 1.2}]}},
+            {"name": "link", "shape": "box", "material": "m", "scale": [0.05, 0.05, 0.2], "position": [3, 0, 2.55], "repeat": {"count": [1, 1, 4], "spacing": [0, 0, 0.2]},
+             "physics": {"joints": [{"to": "link", "at": [0, 0, -0.5]}]}}
+          ]}"##, mut l)?
+        let .Some(f) = s.fall else { fail Usage { message: "nothing" } }
+        assert f.notes.len() == 0
+        let first = s.at(0.0)
+        let up = Stand { turn: first.objects[1].rotation, at: v3(-2.0, 0.0, 2.0) }
+        let hook = up.at.add(up.turn.mul_vec3(v3(0.0, 0.0, 0.2)))
+        for t in [0.4f64, 0.9, 1.5] {
+            let now = s.at(t)
+            let sign = now.objects[1].strewn[0]
+            assert sign.at.add(sign.turn.mul_vec3(v3(0.0, 0.0, 0.2))).distance(hook) < 0.02
+            assert now.objects[2].strewn[0].at.distance(v3(1.0, 0.0, 3.0)) < 1.23
+            // Each link starts where the one before ends.
+            for k in 1u64..4 { assert (now.objects[3].strewn[k].at.distance(now.objects[3].strewn[k - 1].at) - 0.2).abs() < 0.02 }
+        }
+        assert s.at(1.5).objects[2].strewn[0].at.z < 1.95
+    }
+}
+
+test "falls: a bowl holds what a filled one doesn't" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let bowl = r##"{
+          "camera": {"from": "front"}, "materials": {"m": {"color": "#ffffff"}},
+          "render": {"duration": 1.2},
+          "meshes": {"bowl": {"detail": 24, "parts": [
+            {"name": "outside", "shape": "sphere", "size": 1.2},
+            {"name": "inside", "shape": "sphere", "op": "cut", "size": 1.0},
+            {"name": "above", "shape": "box", "op": "cut", "size": [2, 2, 1], "position": [0, 0, 0.5]}]}},
+          "objects": [
+            {"name": "bowl", "shape": "bowl", "material": "m", "position": [0, 0, 0.6]@},
+            {"name": "pea", "shape": "sphere", "material": "m", "scale": 0.2, "position": [0, 0, 1], "physics": {"bounce": 0}}
+          ]}"##
+        let l = Library {}
+        let open = fallen(bowl.replace("@", ""), mut l)?
+        assert landed(open, 1.2, 1, 0).z < 0.35
+        let full = fallen(bowl.replace("@", ", \"physics\": {\"type\": \"fixed\", \"fit\": \"hull\"}"), mut l)?
+        assert landed(full, 1.2, 1, 0).z > 0.6 || landed(full, 1.2, 1, 0).x.abs() > 0.5
+        let air = fallen(bowl.replace("@", ", \"physics\": {\"type\": \"none\"}"), mut l)?
+        assert landed(air, 1.2, 1, 0).z < -1.0
+    }
+}
+
+test "falls: mistakes are said, and what can't be seen from the text is a warning" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let t = "{\"camera\": {\"from\": \"front\"}, \"materials\": {\"m\": {}}, \"objects\": [{\"name\": \"a\", \"shape\": \"box\", \"material\": \"m\"}, @]}"
+        let one = "{\"name\": \"b\", \"shape\": \"box\", \"material\": \"m\", \"position\": [0, 0, 3], \"physics\": @@}"
+        for c in [
+            ("{\"rigid_body\": 1}", "unknown field"), ("{\"restitution\": 1}", "\"bounce\""), ("{\"weight\": 1}", "\"mass\""),
+            ("{\"type\": \"fixed\", \"mass\": 2}", "is for things that are free"),
+            ("{\"joints\": [{\"to\": \"aa\"}]}", "no object called \"aa\" (did you mean \"a\"?)"),
+            ("{\"joints\": [{\"to\": \"b\"}]}", "only works with `repeat`"),
+            ("{\"joints\": [{\"axis\": [1, 0, 0]}]}", "is for a joint of type \"hinge\""),
+            ("{\"joints\": [{\"type\": \"hinge\", \"opens\": [10, 90]}]}", "has to have 0 in it"),
+        ] { assert faults_of(t, one.replace("@@", c.0)).contains(c.1) }
+        assert faults_of(t, "{\"name\": \"b\", \"shape\": \"box\", \"material\": \"m\", \"on\": \"a\", \"physics\": {}}").contains("never gets to fall")
+        assert faults_of(t, one.replace("@@", "{}")).is_empty()
+        // Two boxes in the same place, and one with nothing below it.
+        let l = Library {}
+        let s = fallen("{\"camera\": {\"from\": \"front\"}, \"materials\": {\"m\": {}}, \"objects\": [{\"name\": \"a\", \"shape\": \"box\", \"material\": \"m\"}, {\"name\": \"b\", \"shape\": \"box\", \"material\": \"m\", \"position\": [0.1, 0, 0.2], \"physics\": {}}, {\"name\": \"c\", \"shape\": \"box\", \"material\": \"m\", \"position\": [9, 0, 0], \"physics\": {}}]}", mut l)?
+        let said_: Vec<str> = []
+        s.fall_warnings(mut said_)
+        let all = std.text.join(said_, "\n")
+        assert all.contains("\"b\"") && all.contains("\"a\"") && all.contains("\"c\"")
+    }
+}
+
+test "falls: copied, renamed and taken away with their joints" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let text = r##"{
+  "objects": [
+    {"name": "hook", "shape": "box", "position": [0, 0, 2]},
+    {"name": "chain", "shape": "box", "scale": 0.1, "repeat": {"count": [1, 1, 3], "spacing": [0, 0, 0.1]}, "physics": {"joints": [{"to": "chain"}, {"to": "hook"}]}},
+    {"name": "ball", "shape": "sphere", "physics": {"mass": 2, "joints": [{"to": "hook"}, {"type": "hinge"}, {"to": "hook", "type": "rope"}]}}
+  ]
+}"##
+        let doc = parse(text)?
+        let (name, make) = copied(text, doc, "chain", math.Vec3.X, 3)?
+        let two = parse(edited(text, make)?.0)?
+        assert joints_to(two, name) == [(name.clone(), 0)] && joints_to(two, "chain") == [("chain", 0)] && joints_to(two, "hook").len() == 4
+        let new = parse(edited(text, called_anew(text, doc, "hook", "nail")?)?.0)?
+        assert joints_to(new, "hook").len() == 0 && joints_to(new, "nail").len() == 3
+        let gone = parse(edited(text, removed_from(text, doc, "hook"))?.0)?
+        assert joints_to(gone, "hook").len() == 0
+        let left = child(child(object_of(gone, "ball"), "physics"), "joints")
+        assert left.len() == 1 && text_at(left, "type") == "hinge"
+        // What the card says and does.
+        let ball = object_of(doc, "ball")
+        assert way_to_fall(ball) == 1 && way_to_fall(object_of(doc, "hook")) == 0
+        for k in 0u64..5 {
+            let now = object_of(parse(edited(text, falling_so(doc, "ball", k))?.0)?, "ball")
+            assert way_to_fall(now) == k
+            if k > 0 && k < 4 { assert child(child(now, "physics"), "joints").len() == 3 }
+        }
+        // It hangs from the hook. Then from its own place, the chain, and nothing.
+        assert hook_of(doc, "ball") == 2 && hook_of(doc, "hook") == 0 && hook_of(doc, "chain") == 2
+        for k in [1u64, 3, 0] {
+            let now = parse(edited(text, hung_from(doc, "ball", k))?.0)?
+            // The hinge that comes after has no `to` either.
+            assert hook_of(now, "ball") == (if k == 0 { 1 } else { k })
+            assert child(child(object_of(now, "ball"), "physics"), "joints").len() == (if k == 0 { 2 } else { 3 })
+        }
+    }
+}
+
+priv fn text_at(list: std.json.Value, field: str) -> str { if list.at_view(0) is .Some(x) { text(x, .Null, field) } else { "" } }
+
+test "falls: every detail has it, and each joint" {
+    let doc = parse(r##"{"objects": [{"name": "hook", "shape": "box"}, {"name": "ball", "shape": "sphere", "physics": {"from": 2, "joints": [{"to": "hook"}, {"type": "spring", "speed": 3}]}}]}"##)?
+    let all = details_of(doc, parse(SCHEMA)?, ["objects", "ball"], Abilities {})
+    let found: Vec<str> = []
+    for c in all { if c.name == "Physics" || c.about == "Physics" { for s in c.all { if s.set { found.push("${c.name}: ${s.name}") } } } }
+    assert found == ["Physics: Physics", "Physics: Falls from", "Joint to Hook: To", "Joint: Type", "Joint: Speed"]
+    // Someone who looks for gravity finds it from anywhere.
+    let gravity = false
+    for c in all { for s in c.all { if s.path == ["physics", "gravity"] { gravity = true } } }
+    assert gravity
+}
+
+test "falls: all copies move in a .glb" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let doc = parse(DROP)?
+        let _ = exported(doc, .None, "all.glb")?
+        assert strays(doc, "all.glb", [0.0, 0.25, 0.5, 1.0], 0.001)? == ""
+        // Each has a node of its own, which gets where the copy does.
+        let l = Library {}
+        let s = fallen(DROP, mut l)?
+        for k in 0u64..2 {
+            let b = found("all.glb", ["crate_${k + 1}"], 0.25)?[0]
+            assert b.center().distance(landed(s, 0.25, 1, k)) < 0.002
+        }
+    }
+}
+
+test "falls: an agent hears what its change did, unless that was only a colour" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-told-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(folder)?
+        defer std.sys.Fs.remove_tree(folder)?
+        let path = "$folder/s.json"
+        write_down(path, DROP)?
+        let a = Args { words: ["mcp", path.clone()] }
+        let paint = change_file(a, parse("{\"changes\": [{\"path\": [\"materials\", \"m\", \"color\"], \"value\": \"#ff0000\"}]}")?, own_id())?
+        assert child(parse(paint)?, "physics").is_null()
+        let lift = change_file(a, parse("{\"changes\": [{\"path\": [\"objects\", \"crate\", \"position\"], \"value\": [0, 0, 2]}]}")?, own_id())?
+        let told = child(child(parse(lift)?, "physics"), "ends")
+        assert told.len() == 1 && text_at(told, "object") == "crate"
+    }
+}

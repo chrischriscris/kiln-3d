@@ -1,0 +1,205 @@
+/// Copies parts of one `.glb` into another as they are, so that nothing is lost that Kiln has no use for.
+namespace kiln
+
+pub struct Source {
+    doc: std.json.Value
+    data: Vec<u8>
+    start: u64
+    end: u64
+    dir: str
+    /// Where things are in the new file, for those that went there.
+    views: Map<u64, u64> = Map.new()
+    accessors: Map<u64, u64> = Map.new()
+    looks: Map<u64, u64> = Map.new()
+    textures: Map<u64, u64> = Map.new()
+    images: Map<u64, u64> = Map.new()
+    samplers: Map<u64, u64> = Map.new()
+}
+
+pub fn open_source(path: str, mut k: Pack) -> Source needs { std.sys.Fs } fails { BadMesh, std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    let (doc, start, end) = open_glb(data)?
+    for i in 0..length_of(doc, "extensionsUsed") { k.borrowed.push(list_item(doc, "extensionsUsed", i)) }
+    for i in 0..length_of(doc, "extensionsRequired") { k.needed.push(list_item(doc, "extensionsRequired", i)) }
+    Source { doc: move doc, data: move data, start, end, dir: folder_of(path) }
+}
+
+/// Copies bytes of the file's data.
+priv fn Source.bytes(g: Source, mut k: Pack, from_: u64, len: u64, more: str) -> u64 fails { BadMesh } {
+    if g.start + from_ + len > g.end { fail broken("has a list that runs past its data") }
+    let at = k.bin.len()
+    k.bin.push_bytes(g.data[g.start + from_..g.start + from_ + len])
+    k.view(at, more)
+}
+
+pub fn Source.accessor(mut g: Source, mut k: Pack, i: u64) -> u64 fails { BadMesh } {
+    if g.accessors.lookup(i) is .Some(x) { return x }
+    let a = entry(g.doc, "accessors", i)?
+    let fields: Vec<str> = []
+    let whole = false
+    if index(a, "bufferView") is .Some(vi) {
+        let v = entry(g.doc, "bufferViews", vi)?
+        let target = if v.get_view("target") is .Some(t) { ", \"target\": ${t.encode()}" } else { "" }
+        let kind = size_of(a, "componentType")
+        let ty = text(a, .Null, "type")
+        let wide: u64 = if ty == "SCALAR" { 1 } else if ty == "VEC2" { 2 } else if ty == "VEC3" { 3 } else if ty == "VEC4" { 4 } else { 16 }
+        let each: u64 = if kind < 5122 { 1 } else if kind < 5125 { 2 } else { 4 }
+        let stride = size_of(v, "byteStride")
+        if stride > wide * each {
+            // Several lists are woven together here, or have gaps, so they stay so.
+            whole = true
+            let at = if g.views.lookup(vi) is .Some(x) { x } else {
+                let x = g.bytes(mut k, size_of(v, "byteOffset"), size_of(v, "byteLength"), ", \"byteStride\": $stride$target")?
+                g.views.insert(vi, x)
+                x
+            }
+            fields.push("\"bufferView\": $at")
+        } else {
+            fields.push("\"bufferView\": ${g.bytes(mut k, size_of(v, "byteOffset") + size_of(a, "byteOffset"), size_of(a, "count") * wide * each, target)?}")
+        }
+    }
+    let less = child(a, "sparse")
+    if less.is_object() {
+        // A list that only says where it differs has two more stretches of data.
+        let n = size_of(less, "count")
+        let at = child(less, "indices")
+        let new = child(less, "values")
+        let kind = size_of(at, "componentType")
+        let own = size_of(a, "componentType")
+        let ty = text(a, .Null, "type")
+        let wide: u64 = if ty == "SCALAR" { 1 } else if ty == "VEC2" { 2 } else if ty == "VEC3" { 3 } else if ty == "VEC4" { 4 } else { 16 }
+        let p = g.bytes(mut k, size_of(entry(g.doc, "bufferViews", size_of(at, "bufferView"))?, "byteOffset") + size_of(at, "byteOffset"), n * (if kind == 5121 { 1u64 } else if kind == 5123 { 2 } else { 4 }), "")?
+        let q = g.bytes(mut k, size_of(entry(g.doc, "bufferViews", size_of(new, "bufferView"))?, "byteOffset") + size_of(new, "byteOffset"), n * wide * (if own < 5122 { 1u64 } else if own < 5125 { 2 } else { 4 }), "")?
+        fields.push("\"sparse\": {\"count\": $n, \"indices\": {\"bufferView\": $p, \"componentType\": $kind}, \"values\": {\"bufferView\": $q}}")
+    }
+    for f in keys_of(a) { if f != "bufferView" && f != "sparse" && (f != "byteOffset" || whole) { fields.push("${quote(f)}: ${child(a, f).encode()}") } }
+    k.accessors.push("{${std.text.join(fields, ", ")}}")
+    g.accessors.insert(i, k.accessors.len() - 1)
+    k.accessors.len() - 1
+}
+
+/// A piece of JSON with the numbers of textures, images and samplers changed to the new ones. `inside` is the field it is in.
+priv fn Source.moved(mut g: Source, mut k: Pack, v: std.json.Value, inside: str) -> str needs { std.sys.Fs } fails { BadMesh } {
+    if v.is_array() {
+        let items: Vec<str> = []
+        for i in 0..v.len() { if v.at_view(i) is .Some(x) { items.push(g.moved(mut k, x, inside)?) } }
+        return "[${std.text.join(items, ", ")}]"
+    }
+    if !v.is_object() { return v.encode() }
+    let fields: Vec<str> = []
+    for f in keys_of(v) {
+        let c = child(v, f)
+        let n = index(v, f)
+        let text = if n is .Some(i) && f == "index" && inside.ends_with("Texture") { "${g.texture(mut k, i)?}" } else if n is .Some(i) && f == "source" && inside == "textures" { "${g.image(mut k, i)?}" } else if n is .Some(i) && f == "sampler" && inside == "textures" {
+            "${g.sampler(mut k, i)?}"
+        } else { g.moved(mut k, c, if inside == "textures" { inside } else { f })? }
+        fields.push("${quote(f)}: $text")
+    }
+    "{${std.text.join(fields, ", ")}}"
+}
+
+priv fn Source.sampler(mut g: Source, mut k: Pack, i: u64) -> u64 fails { BadMesh } {
+    if g.samplers.lookup(i) is .Some(x) { return x }
+    k.samplers.push(entry(g.doc, "samplers", i)?.encode())
+    g.samplers.insert(i, k.samplers.len() - 1)
+    k.samplers.len() - 1
+}
+
+priv fn Source.texture(mut g: Source, mut k: Pack, i: u64) -> u64 needs { std.sys.Fs } fails { BadMesh } {
+    if g.textures.lookup(i) is .Some(x) { return x }
+    let text = g.moved(mut k, entry(g.doc, "textures", i)?, "textures")?
+    k.textures.push(text)
+    g.textures.insert(i, k.textures.len() - 1)
+    k.textures.len() - 1
+}
+
+priv fn Source.image(mut g: Source, mut k: Pack, i: u64) -> u64 needs { std.sys.Fs } fails { BadMesh } {
+    if g.images.lookup(i) is .Some(x) { return x }
+    let m = entry(g.doc, "images", i)?
+    let kind = text(m, .Null, "mimeType")
+    let at: Option<u64> = .None
+    let uri = text(m, .Null, "uri")
+    if index(m, "bufferView") is .Some(vi) {
+        let v = entry(g.doc, "bufferViews", vi)?
+        at = .Some(g.bytes(mut k, size_of(v, "byteOffset"), size_of(v, "byteLength"), "")?)
+    } else if !uri.is_empty() && !uri.starts_with("data:") {
+        // The new file may end up somewhere else, so it takes its pictures along.
+        let own = std.sys.Fs.read(std.path.join(g.dir, uri.replace("%20", " "))) ?? []
+        if own.len() > 0 {
+            let start = k.bin.len()
+            k.bin.push_bytes(own)
+            at = .Some(k.view(start, ""))
+            if kind.is_empty() { kind = if uri.ends_with(".png") { "image/png" } else if uri.ends_with(".webp") { "image/webp" } else { "image/jpeg" } }
+        }
+    }
+    let name = text(m, .Null, "name")
+    let more = if name.is_empty() { "" } else { ", \"name\": ${quote(name)}" }
+    k.images.push(if at is .Some(v) { "{\"bufferView\": $v, \"mimeType\": ${quote(kind)}$more}" } else { m.encode() })
+    g.images.insert(i, k.images.len() - 1)
+    k.images.len() - 1
+}
+
+/// Copies material `i`, with its textures.
+pub fn Source.look(mut g: Source, mut k: Pack, i: u64) -> u64 needs { std.sys.Fs } fails { BadMesh } {
+    if g.looks.lookup(i) is .Some(x) { return x }
+    let text = g.moved(mut k, entry(g.doc, "materials", i)?, "materials")?
+    k.looks.push(text)
+    g.looks.insert(i, k.looks.len() - 1)
+    k.looks.len() - 1
+}
+
+/// The attributes of a primitive, or of one of its other shapes.
+priv fn Source.lists(mut g: Source, mut k: Pack, have: std.json.Value, faceted: bool) -> Vec<str> fails { BadMesh } {
+    let out: Vec<str> = []
+    for f in keys_of(have) {
+        // Without normals the faces show.
+        if faceted && (f == "NORMAL" || f == "TANGENT") { continue }
+        if index(have, f) is .Some(a) { out.push("${quote(f)}: ${g.accessor(mut k, a)?}") }
+    }
+    move out
+}
+
+/// Copies mesh `i`. `wear` is a material that replaces its own, and `gone` says which of its pieces to leave out.
+pub fn Source.mesh(mut g: Source, mut k: Pack, i: u64, wear: Option<u64>, shading: Shading, gone: [bool]) -> u64 needs { std.sys.Fs } fails { BadMesh } {
+    let nth: u64 = 0
+    let m = entry(g.doc, "meshes", i)?
+    let list = child(m, "primitives")
+    let prims: Vec<str> = []
+    for q in 0..list.len() {
+        let .Some(p) = list.at_view(q) else { continue }
+        let mode = index(p, "mode") ?? 4
+        let have = child(p, "attributes")
+        // Points and lines have no surface, and Kiln doesn't show them.
+        let .Some(pos) = index(have, "POSITION") else { continue }
+        if mode < 4 { continue }
+        nth += 1
+        if nth <= gone.len() && gone[nth - 1] { continue }
+        let lists = g.lists(mut k, have, shading == .Flat)?
+        if shading == .Smooth && index(have, "NORMAL") is .None {
+            let bin = g.data[g.start..g.end]
+            let raw = Mesh { verts: vectors(g.doc, bin, pos)? }
+            let n = raw.verts.len()
+            raw.tris = triangles_of(g.doc, bin, p, mode, n)?
+            make_normals(mut raw)
+            // They go in as they are, for they never had our directions.
+            let turned: Vec<math.Vec3> = [v3(v.x, -v.z, v.y).normalize_or_zero() for v in raw.normals]
+            lists.push("\"NORMAL\": ${k.normals(turned)}")
+        }
+        let text = "\"attributes\": {${std.text.join(lists, ", ")}}"
+        if mode != 4 { text.push(", \"mode\": $mode") }
+        if index(p, "indices") is .Some(x) { text.push(", \"indices\": ${g.accessor(mut k, x)?}") }
+        let look: Option<u64> = if wear is .Some(w) { .Some(w) } else if index(p, "material") is .Some(x) { .Some(g.look(mut k, x)?) } else { .None }
+        if look is .Some(x) { text.push(", \"material\": $x") }
+        let shapes = child(p, "targets")
+        if shapes.is_array() && shapes.len() > 0 {
+            let all: Vec<str> = []
+            for t in 0..shapes.len() { if shapes.at_view(t) is .Some(x) { all.push("{${std.text.join(g.lists(mut k, x, shading == .Flat)?, ", ")}}") } }
+            text.push(", \"targets\": [${std.text.join(all, ", ")}]")
+        }
+        prims.push("{$text}")
+    }
+    let more = ""
+    for f in ["weights", "extras"] { if m.get_view(f) is .Some(x) { more.push(", \"$f\": ${x.encode()}") } }
+    let name = text(m, .Null, "name")
+    k.mesh(if name.is_empty() { "mesh$i" } else { name }, prims, more)
+}

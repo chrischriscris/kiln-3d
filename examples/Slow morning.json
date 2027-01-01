@@ -1,0 +1,37 @@
+{
+  "look": {"style": "flat"},
+  "render": {"width": 1280, "height": 720, "fps": 24, "duration": 5},
+  "environment": {"color": "#16213e"},
+  "camera": {"flat": true, "from": "front", "look_at": [0, 0, 0], "tall": 2.25},
+  "meshes": {
+    "title": {
+      "drawing": [
+        {"name": "sky", "shape": "rect", "size": [4, 2.25], "fill": {"colors": ["#f4845f", "#c05299", "#2d3a6e", "#16213e"], "at": [0, 0.3, 0.65, 1], "angle": 90}},
+        {"name": "sun", "shape": "ellipse", "size": 0.9, "position": [0, -0.3], "fill": {"colors": ["#fff3b0", "#ffd166", "#f8961e"], "angle": -90}},
+        {"name": "glow", "shape": "ellipse", "size": 2.2, "position": [0, -0.3], "fill": {"colors": ["#ffd166aa", "#f8961e00"], "round": true, "reach": 0.7}},
+        {"name": "sea", "shape": "path", "path": "M -2 -0.55 C -1.5 -0.5 -1.5 -0.5 -1 -0.55 S -0.5 -0.6 0 -0.55 S 0.5 -0.5 1 -0.55 S 1.5 -0.6 2 -0.55 L 2 -1.2 L -2 -1.2 Z", "fill": {"colors": ["#0b132b", "#3a3f7d"], "angle": 90}},
+        {"name": "shimmer", "shape": "line", "points": [[-0.42, -0.68], [0.42, -0.68]], "stroke": "#ffd166", "width": 0.03, "dash": [0.2, 0.12], "opacity": 0.8},
+        {"name": "shimmer_low", "shape": "line", "points": [[-0.26, -0.8], [0.26, -0.8]], "stroke": "#ffd166", "width": 0.025, "dash": [0.12, 0.1], "opacity": 0.55},
+        {"name": "words", "shape": "text", "text": "Slow Morning", "font": "poster", "size": 0.62, "position": [0, 0.28], "letter_gap": 0.03, "fill": "#fff8e7", "way": "pop", "overlap": 0.75},
+        {"name": "underline", "shape": "path", "path": "M -1.42 0.16 C -0.7 0.08 0.4 0.24 1.42 0.12", "stroke": "#ffd166", "width": 0.03},
+        {"name": "under", "shape": "text", "text": "a film in {} minutes", "value": 0, "font": "hand", "size": 0.22, "position": [0, -1.0], "fill": "#ffe5b4", "way": "rise", "by": "word"}
+      ]
+    }
+  },
+  "objects": [{"name": "title", "shape": "title"}],
+  "animate": {
+    "meshes.title.drawing.sun.position": {"0s": [0, -1.05], "3s": {"value": [0, -0.3], "ease": "out"}},
+    "meshes.title.drawing.glow.position": {"0s": [0, -1.05], "3s": {"value": [0, -0.3], "ease": "out"}},
+    "meshes.title.drawing.sea.path": {
+      "0s": "M -2 -0.55 C -1.5 -0.5 -1.5 -0.5 -1 -0.55 S -0.5 -0.6 0 -0.55 S 0.5 -0.5 1 -0.55 S 1.5 -0.6 2 -0.55 L 2 -1.2 L -2 -1.2 Z",
+      "2.5s": "M -2 -0.55 C -1.5 -0.6 -1.5 -0.6 -1 -0.55 S -0.5 -0.5 0 -0.55 S 0.5 -0.6 1 -0.55 S 1.5 -0.5 2 -0.55 L 2 -1.2 L -2 -1.2 Z",
+      "5s": "M -2 -0.55 C -1.5 -0.5 -1.5 -0.5 -1 -0.55 S -0.5 -0.6 0 -0.55 S 0.5 -0.5 1 -0.55 S 1.5 -0.6 2 -0.55 L 2 -1.2 L -2 -1.2 Z"
+    },
+    "meshes.title.drawing.shimmer.dash_from": {"0s": 0, "5s": {"value": 0.64, "ease": "linear"}},
+    "meshes.title.drawing.shimmer_low.dash_from": {"0s": 0, "5s": {"value": -0.44, "ease": "linear"}},
+    "meshes.title.drawing.words.shown": {"0.6s": 0, "2.2s": {"value": 1, "ease": "linear"}},
+    "meshes.title.drawing.underline.trim": {"2s": [0, 0], "2.8s": {"value": [0, 1], "ease": "in-out"}},
+    "meshes.title.drawing.under.shown": {"2.5s": 0, "3.4s": {"value": 1, "ease": "linear"}},
+    "meshes.title.drawing.under.value": {"2.8s": 0, "4.2s": {"value": 12, "ease": "out"}}
+  }
+}

@@ -1,0 +1,181 @@
+/// What a person and an agent do to the same scene: what is set by hand stays, questions stand in the picture, a place
+/// can be circled, and what came of it all can be compared and put back.
+namespace kiln
+
+priv fn put(move path: Vec<str>, text: str) -> Change { Change { path, text: .Some(text.clone()) } }
+priv fn marks_line(all: [Vec<str>]) -> str { std.text.join([mark_said(m) for m in all], ", ") }
+
+test "teammate: what hands set is theirs, until they let go of it" {
+    let doc = parse(TABLE)?
+    let none: Vec<Vec<str>> = []
+    // Moving, one number of three, a colour, and a new thing.
+    let marks = marks_after(none, [put(move ["objects", "cup", "position"], "[1, 0, 0]"), put(move ["objects", "lamp", "scale", "0"], "2"), put(move ["materials", "red", "color"], "\"#00ff00\""), put(move ["objects", "pea"], "{\"position\": [0, 0, 0], \"shape\": \"sphere\"}")])
+    assert marks_line(marks) == "cup.position, lamp.scale, materials.red.color, pea.position"
+    // Under another name it is the same thing, and what is gone is nobody's.
+    marks = marks_after(marks, [put(move ["objects", "cup", "name"], "\"mug\""), Change { path: ["objects", "pea"], text: .None }])
+    assert marks_line(marks) == "mug.position, lamp.scale, materials.red.color"
+
+    // On the card: the cup and the lamp wear the same red.
+    let own: Vec<Vec<str>> = [["objects", "cup", "position"], ["materials", "red", "color"]]
+    assert held_of(doc, "cup", own) == [true, false, false, true, false, false, false]
+    assert held_of(doc, "lamp", own) == [false, false, false, true, false, false, false]
+    assert marks_line(hold_set(doc, "cup", 0, false, own)) == "materials.red.color"
+    assert marks_line(hold_set(doc, "cup", 2, true, own)) == "cup.position, materials.red.color, cup.scale"
+    // All of it, and then all but one part of it.
+    let whole = hold_set(doc, "cup", 6, true, own)
+    assert held_of(doc, "cup", whole)[6]
+    let rest = held_of(doc, "cup", hold_set(doc, "cup", 1, false, whole))
+    assert rest[0] && !rest[1] && rest[2] && rest[3] && !rest[6]
+    assert hold_set(doc, "cup", 6, false, whole).len() == 0
+
+    // What an agent does to anything else doesn't hurt.
+    let only: Vec<Vec<str>> = [["objects", "cup"]]
+    assert marks_hurt(own, doc, parse(edited(TABLE, [put(move ["objects", "cup", "scale"], "3"), put(move ["objects", "lamp", "position"], "[0, 0, 3]")])?.0)?).len() == 0
+    assert marks_line(marks_hurt(own, doc, parse(edited(TABLE, [put(move ["materials", "red", "color"], "\"#0000ff\"")])?.0)?)) == "materials.red.color"
+    assert marks_line(marks_hurt(only, doc, parse(edited(TABLE, [put(move ["materials", "red", "color"], "\"#0000ff\"")])?.0)?)) == "cup"
+}
+
+test "teammate: an agent can't change what was set by hand, unless it was asked to" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-mine-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(folder)?
+        defer std.sys.Fs.remove_tree(folder)?
+        let path = "$folder/s.json"
+        std.sys.Fs.write(path, std.bytes.of_str(TABLE))?
+        let a = Args { words: ["mcp", path.clone()] }
+        let kept = mine_file(folder, path)
+        write_mine(kept, [["objects", "cup", "position"], ["objects", "lamp", "scale"]])
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("KILN_MEMORY", folder)
+            defer forget_before()
+            let list = answer(a, "", asked("scene", "{}"))
+            assert list.contains("Set by the person's own hand") && list.contains("cup.position, lamp.scale")
+
+            let move_ = "\"changes\": [{\"path\": [\"objects\", \"cup\", \"position\"], \"value\": [0, 0, 3]}]"
+            let bad = answer(a, "", asked("change", "{$move_}"))
+            assert bad.contains("\"isError\": true") && bad.contains("cup.position") && std.sys.Fs.read_text(path)? == TABLE
+            let near = answer(a, "", asked("change", "{\"changes\": [{\"path\": [\"objects\", \"cup\", \"scale\"], \"value\": 0.5}]}"))
+            assert near.contains("\"isError\": false") && read_mine(kept).len() == 2
+
+            // They did ask. After that it isn't theirs any more.
+            let good = answer(a, "", asked("change", "{$move_, \"asked\": true}"))
+            assert good.contains("\"isError\": false") && marks_line(read_mine(kept)) == "lamp.scale"
+            assert place_in(parse(std.sys.Fs.read_text(path)?)?, "cup") == v3(0.0, 0.0, 3.0)
+        }
+    }
+}
+
+test "teammate: questions have to make sense before anybody sees them" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-ask-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(folder)?
+        defer std.sys.Fs.remove_tree(folder)?
+        let (path, box) = ("$folder/s.json", "$folder/mail.txt")
+        std.sys.Fs.write(path, std.bytes.of_str(TABLE))?
+        let a = Args { words: ["mcp", path.clone()] }
+        // Only one that has a person at the window can ask.
+        assert !answer(a, "", "{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"tools/list\"}").contains("take_back")
+        let red = "{\"name\": \"Blue\", \"changes\": [{\"path\": [\"materials\", \"red\", \"color\"], \"value\": \"#0000ff\"}]}"
+        let bad = "{\"name\": \"Blue\", \"changes\": [{\"path\": [\"objects\", \"cup\", \"shape\"], \"value\": \"bx\"}]}"
+        assert answer(a, box, asked("ask", "{\"question\": \"Which colour?\", \"about\": \"cup\", \"answers\": [$red, \"Red\"]}")).contains("\"isError\": false")
+        assert answer(a, box, asked("ask", "{\"question\": \"What does it say?\"}")).contains("\"isError\": false")
+        assert answer(a, box, asked("ask", "{\"take_back\": true}")).contains("\"isError\": false")
+        assert answer(a, box, asked("ask", "{\"question\": \"Which colour?\", \"about\": \"cop\"}")).contains("Nothing was asked")
+        assert answer(a, box, asked("ask", "{\"question\": \"Which colour?\", \"answers\": [$red]}")).contains("two to four")
+        assert answer(a, box, asked("ask", "{\"question\": \"Which shape?\", \"answers\": [$red, $bad]}")).contains("\"isError\": true")
+        assert answer(a, box, asked("ask", "{\"question\": \" \"}")).contains("is empty")
+        assert std.sys.Fs.read_text(path)? == TABLE
+    }
+}
+
+test "teammate: hands, answers and what was before, in the window" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-both-${std.sys.Clock.now()}"
+        defer std.sys.Fs.remove_tree(folder)?
+        std.sys.Fs.make_dir_all("$folder/Kiln")?
+        std.sys.Fs.make_dir_all("$folder/memory/Talks")?
+        let path = "$folder/Kiln/s.json"
+        write_down(path, TABLE)?
+        let d = Home { scenes: "$folder/Kiln", memory: "$folder/memory", examples: "$folder/none", path: path.clone() }
+        let (n, b) = d.load(path, TABLE)?
+        let s = move n
+        let a = move b
+        open_gpu()?
+        s.act(Deed { kind: SIZE, x: 300.0, y: 200.0 }, 0)?
+        let _ = s.step(1)?
+
+        // Moving marks it, on disk too. Undoing takes that back, and doing it again brings it again.
+        assert s.make("Move Cup", "cup", [put(move ["objects", "cup", "position"], "[2, 0, 0]")], a, SECOND)
+        assert marks_line(read_mine(mine_file("$folder/memory", path))) == "cup.position"
+        s.handle(Deed { kind: UNDO }, a, 2 * SECOND)?
+        assert s.mine.is_empty()
+        s.handle(Deed { kind: REDO }, a, 3 * SECOND)?
+        assert marks_line(s.mine) == "cup.position"
+        let moved = s.written.clone()
+
+        // A question. Looking at an answer changes the picture and not the file.
+        d.take_question(mut s, parse("{\"question\": \"Which colour?\", \"about\": \"cup\", \"answers\": [{\"name\": \"Blue\", \"changes\": [{\"path\": [\"materials\", \"red\", \"color\"], \"value\": \"#0000ff\"}]}, \"Red\"]}")?)
+        assert s.asked.len() == 1 && d.talk.rows[0].who == "ask"
+        let _ = s.step(4 * SECOND)?
+        assert s.asked_at.len() == 2
+        let (x, y) = spot_of(s, v3(2.0, 0.0, 0.4))
+        assert (s.asked_at[0] - x).abs() < 0.02 && (s.asked_at[1] - y).abs() < 0.02
+        d.answer_to(mut s, a, Deed { kind: ASK, held: PEEK, x: 0.0 }, "1\n", 5 * SECOND)
+        assert s.peeked is .Some(_) && text(child(child(s.plain, "materials"), "red"), .Null, "color") == "#0000ff"
+        assert std.sys.Fs.read_text(path)? == moved && !s.has_before()
+        d.answer_to(mut s, a, Deed { kind: ASK, held: UNPEEK }, "1\n", 6 * SECOND)
+        assert s.peeked is .None && text(child(child(s.plain, "materials"), "red"), .Null, "color") == "#ff0000" && s.written == moved
+
+        // Before and after: one of the two differences goes back, and the other stays.
+        assert s.make("Colour", "cup", [put(move ["materials", "red", "color"], "\"#0000ff\"")], a, 7 * SECOND)
+        s.attend_compare(Deed { kind: COMPARE, held: BESIDE_IT }, a, 8 * SECOND)
+        let _ = s.step(8 * SECOND)?
+        s.attend_compare(Deed { kind: COMPARE, held: ANOTHER_TIME, x: 1.0 }, a, 9 * SECOND)
+        let _ = s.step(9 * SECOND)?
+        let shown = false
+        for i in 0u64..200 {
+            let _ = s.step(12 * SECOND + i)?
+            if s.compare is .Some(c) { if c.round == 2 {
+                assert c.all.len() == 2 && c.world is .Some(_)
+                shown = true
+                break
+            } }
+        }
+        assert shown
+        let back = std.u64.MAX
+        if s.compare is .Some(c) { for i in 0..c.all.len() { if c.all[i].name == "Cup" { back = i } } }
+        s.attend_compare(Deed { kind: COMPARE, held: PUT_BACK, x: back.to_f32() }, a, 14 * SECOND)
+        assert place_in(s.plain, "cup") == v3(1.2, 0.0, 0.0) && text(child(child(s.plain, "materials"), "red"), .Null, "color") == "#0000ff"
+        let _ = s.step(15 * SECOND)?
+        if s.compare is .Some(c) { assert c.all.len() == 1 } else { assert false }
+        s.attend_compare(Deed { kind: COMPARE, held: ALL_BACK }, a, 16 * SECOND)
+        assert same_value(s.plain, parse(TABLE)?)
+
+        // Around the cup, and the agent hears of the cup.
+        s.set_circling(true)
+        let (cx, cy) = spot_of(s, v3(1.2, 0.0, 0.2))
+        s.handle(Deed { kind: PRESS, x: cx + 0.05, y: cy }, a, 17 * SECOND)?
+        for i in 1u64..24 {
+            let t = i.to_f32() * 0.2618
+            s.handle(Deed { kind: DRAG, x: cx + 0.05 * std.f32.cos(t), y: cy + 0.075 * std.f32.sin(t) }, a, 17 * SECOND)?
+        }
+        s.handle(Deed { kind: RELEASE, x: cx + 0.05, y: cy }, a, 17 * SECOND)?
+        if s.circle is .Some(c) { assert c.names[0] == "cup" && c.told.contains("\"cup\"") } else { assert false }
+        assert !s.circling
+    }
+}
+
+test "teammate: what is different is said by thing, and each goes back alone" {
+    let now = edited(TABLE, [put(move ["materials", "oak 2"], "{\"like\": \"oak\"}"), put(move ["objects", "cup", "material"], "\"oak 2\""), put(move ["objects", "cup", "scale"], "0.5"), put(move ["objects", "pea"], "{\"name\": \"pea\", \"shape\": \"sphere\", \"material\": \"red\"}"), Change { path: ["objects", "table"], text: .None }, put(move ["render", "samples"], "8")])?.0
+    let all = differences(now, TABLE)
+    let said_: Vec<str> = ["${d.name}: ${d.about}" for d in all]
+    assert position_of(said_, "Pea: New") is .Some(_) && position_of(said_, "Table: Deleted") is .Some(_) && position_of(said_, "Cup: Material, size") is .Some(_)
+    assert position_of(said_, "Picture: Samples") is .Some(_)
+    let table = position_of(said_, "Table: Deleted") ?? 0
+    let one = parse(edited(now, way_back_of(all, table))?.0)?
+    assert object_index(one, "table") is .Some(_) && object_index(one, "pea") is .Some(_) && text(object_of(one, "cup"), .Null, "material") == "oak 2"
+    assert same_value(parse(edited(now, way_back(now, TABLE))?.0)?, parse(TABLE)?)
+    // A line that goes around.
+    let line: Vec<(f32, f32)> = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    assert is_inside_line(line, 0.5, 0.5) && !is_inside_line(line, 1.5, 0.5) && !is_inside_line(line, 0.5, -0.1)
+}

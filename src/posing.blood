@@ -1,0 +1,584 @@
+/// Posing by hand: dots on the joints of a figure, and what the rest of it does when one of them is pulled.
+namespace kiln
+
+pub const ROW_BEND: u32 = 63
+pub const ROW_AS_IT_WAS: u32 = 66
+pub const ROW_POSE: u32 = 67
+/// Dots on the screen are at least this far apart, in points. Fingers show once one is near enough.
+const DOTS_APART: f32 = 17.0
+const TRUNKS: [str; 7] = ["hip", "pelvis", "body", "torso", "trunk", "spine", "root"]
+
+/// What pulling on a dot does: the limb goes along, only one bone turns, or the body moves and the feet stay.
+@derive(Copy, Eq)
+pub enum Pulls { Limb, Turn, Body }
+
+/// A dot on a figure. It belongs to `bone`, and is at a point that `on` carries.
+@derive(Copy)
+pub struct Pullable { bone: u64, on: u64, at: math.Vec3, pulls: Pulls }
+
+/// A joint in hand.
+pub struct JointPull {
+    model: u64
+    grip: Pullable
+    /// The pose without what the hands do, and as it was when they took it, relative to parents.
+    base: Vec<Joint>
+    start: Vec<Joint>
+    /// From the model to the scene, and where the dot was in the model.
+    here: math.Transform
+    from_: math.Vec3
+    /// What the scene says about every bone: its turn and its place.
+    turns: Vec<math.Vec3>
+    places: Vec<math.Vec3>
+    /// Whether that hand or foot is told to reach for a place, which moves then.
+    reaches: bool = false
+}
+
+/// Whether hands can turn a bone by itself.
+pub fn Model.is_bone(m: Model, b: u64) -> bool { if !m.ours() && m.has_joints() { m.bones[b].joint } else { m.bones[b].parent != NOTHING } }
+
+priv fn Model.kids(m: Model, b: u64) -> Vec<u64> { [k for k in 0..m.bones.len() if m.bones[k].parent == b.to_u32() && m.is_bone(k)] }
+
+/// How many bones hang from each, itself too.
+priv fn Model.loads(m: Model) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(m.bones.len(), 1)
+    for i in 0..m.order.len() {
+        let b = m.order[m.order.len() - 1 - i]
+        let up = m.bones[b].parent
+        if up != NOTHING { out[up.to_u64()] += out[b] }
+    }
+    out
+}
+
+/// Whether a hand or a foot is somewhere above a bone, or it is one.
+priv fn Model.past_hand(m: Model, b: u64) -> bool {
+    let k = b.to_u32()
+    while k != NOTHING {
+        if names_one(m.bones[k.to_u64()].name, LAST_ONES) { return true }
+        k = m.bones[k.to_u64()].parent
+    }
+    false
+}
+
+/// What moves with each bone and nothing else, as the bone sees it.
+priv fn Model.flesh(m: Model) -> Vec<Box3> {
+    let out: Vec<Box3> = [Box3 {} for _ in m.bones]
+    for p in m.parts {
+        let n = m.pieces[p.piece].mesh.verts.len()
+        let .Some(k) = p.skin else {
+            for i in 0..n { out[p.bone] = out[p.bone].add(m.pieces[p.piece].mesh.verts[i]) }
+            continue
+        }
+        for i in 0..std.num.min(n, m.pieces[p.piece].joints.len()) {
+            let w = m.pieces[p.piece].weights[i]
+            let best = 0u64
+            for j in 1u64..4 { if w[j] > w[best] { best = j } }
+            let j = m.pieces[p.piece].joints[i][best].to_u64()
+            let b = m.skins[k].joints[j].to_u64()
+            out[b] = out[b].add(m.skins[k].inverse[j].transform_point3(m.pieces[p.piece].mesh.verts[i]))
+        }
+    }
+    out
+}
+
+/// For each bone, whether `own` holds for it or for any that hang from it.
+priv fn Model.anywhere(m: Model, own: [bool]) -> Vec<bool> {
+    let out = own.to_vec()
+    for i in 0..m.order.len() {
+        let b = m.order[m.order.len() - 1 - i]
+        if out[b] && m.bones[b].parent != NOTHING { out[m.bones[b].parent.to_u64()] = true }
+    }
+    out
+}
+
+/// The hands and feet, or whatever else limbs end in. Of the bones that `count`, that is.
+priv fn Model.limb_ends(m: Model, count: [bool]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let loads = m.loads()
+    let own: Vec<bool> = [names_one(b.name, LAST_ONES) for b in m.bones]
+    let hands = m.anywhere(own)
+    for b in 0..m.bones.len() {
+        if !m.is_bone(b) { continue }
+        let name = m.bones[b].name
+        let up = m.bones[b].parent
+        let arm = names_one(name, ARMS) || names_one(name, LEGS)
+        let fits = if names_one(name, LAST_ONES) { up == NOTHING || !m.past_hand(up.to_u64()) } else if m.past_hand(b) { false } else if arm { m.bones[b].tip is .Some(_) && m.kids(b).len() == 0 } else if up != NOTHING && count[b] && m.bones[b].tip is .None && !hands[up.to_u64()] && (names_one(m.bones[up.to_u64()].name, ARMS) || names_one(m.bones[up.to_u64()].name, LEGS)) {
+            // An arm whose hand is called something else.
+            let first = true
+            for k in m.kids(up.to_u64()) { if count[k] && (loads[k] > loads[b] || loads[k] == loads[b] && k < b) { first = false } }
+            first
+        } else { false }
+        if fits && m.limb(b, 0) is .Some(l) && l.chain.len() == 2 { out.push(b) }
+    }
+    out
+}
+
+/// Where the middle of what a bone moves is, or the top of it if it turns around that middle.
+priv fn Model.heart(m: Model, b: u64, box: Box3) -> Option<math.Vec3> {
+    if box.min.x > box.max.x { return .None }
+    let half = box.size().length() * 0.5
+    if box.center().length() > half * 0.35 { return .Some(box.center()) }
+    let up = m.rest_turn[b].conjugate().mul_vec3(math.Vec3.Z)
+    .Some(box.center().add(up.scale(half * 0.7)))
+}
+
+/// Whether a bone hangs from another one, over however many.
+priv fn Model.holds(m: Model, up: u64, b: u64) -> bool {
+    let at = m.bones[b].parent
+    while at != NOTHING {
+        if at.to_u64() == up { return true }
+        at = m.bones[at.to_u64()].parent
+    }
+    false
+}
+
+/// Every dot that a figure can have, the more important ones first.
+pub fn Model.grips(m: Model) -> Vec<Pullable> {
+    let out: Vec<Pullable> = []
+    let flesh = m.flesh()
+    // Some files have bones that only helped whoever made them.
+    let own: Vec<bool> = [b.min.x <= b.max.x for b in flesh]
+    let count = m.anywhere(own)
+    let ends = m.limb_ends(count)
+    let loads = m.loads()
+    for b in ends { out.push(Pullable { bone: b, on: b, at: m.end(b), pulls: .Limb }) }
+    // The body goes by its hips, whatever else is between them and the model itself.
+    let body: Option<u64> = .None
+    for name in TRUNKS {
+        if body is .Some(_) { break }
+        for b in 0..m.bones.len() { if m.is_bone(b) && count[b] && names_one(m.bones[b].name, [name.clone()]) && (body is .None || loads[b] > loads[body ?? 0]) { body = .Some(b) } }
+    }
+    if body is .None && ends.len() > 0 { for b in 0..m.bones.len() {
+        let up = m.bones[b].parent
+        if m.is_bone(b) && (up == NOTHING || !m.is_bone(up.to_u64())) && (body is .None || loads[b] > loads[body ?? 0]) { body = .Some(b) }
+    } }
+    if body is .Some(b) { out.push(Pullable { bone: b, on: b, at: math.Vec3.ZERO, pulls: .Body }) }
+    let rest: Vec<(f32, Pullable)> = []
+    for b in 0..m.bones.len() {
+        if !m.is_bone(b) || position_of_number(ends, b) && m.bones[b].tip is .Some(_) && !names_one(m.bones[b].name, LAST_ONES) { continue }
+        let kids = m.kids(b)
+        let at: Option<math.Vec3> = m.bones[b].tip
+        let on_hand = false
+        if kids.len() > 0 {
+            let best = kids[0]
+            for k in kids {
+                // The neck goes on where a chest ends, and not one of the arms.
+                let (a, c) = (names_one(m.bones[k].name, ARMS) || names_one(m.bones[k].name, LEGS), names_one(m.bones[best].name, ARMS) || names_one(m.bones[best].name, LEGS))
+                if a == c && loads[k] > loads[best] || !a && c { best = k }
+            }
+            if at is .None || (at ?? math.Vec3.ZERO).sub(m.bones[best].at).length() < 0.1 * m.bones[best].at.length() { at = .Some(m.bones[best].at) }
+            if position_of_number(ends, best) && names_one(m.bones[best].name, LAST_ONES) { on_hand = true }
+        }
+        if on_hand || !count[b] { continue }
+        // What only holds all of it has nothing to show.
+        if body is .Some(c) && !own[b] && b != c && m.holds(b, c) { continue }
+        if at is .None { at = m.heart(b, flesh[b]) }
+        if at is .Some(p) && p.length() > 1.0e-6 { rest.push((m.rest[b].transform_vector3(p).length() * (if m.past_hand(b) { 0.1 } else { 1.0 }), Pullable { bone: b, on: b, at: p, pulls: .Turn })) }
+    }
+    rest.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+    for r in rest { out.push(r.1) }
+    out
+}
+priv fn position_of_number(all: [u64], n: u64) -> bool {
+    for x in all { if x == n { return true } }
+    false
+}
+
+// ---- What follows from a pull.
+
+/// The turn that brings one direction to another. In a drawing it stays in the paper.
+priv fn brought(a: math.Vec3, b: math.Vec3, flat: bool) -> math.Quat {
+    if flat { return math.Quat.from_rotation_y(std.f32.atan2(b.x, b.z) - std.f32.atan2(a.x, a.z)) }
+    let (p, q) = (a.normalize_or_zero(), b.normalize_or_zero())
+    if p == math.Vec3.ZERO || q == math.Vec3.ZERO { math.Quat.IDENTITY } else { math.Quat.from_rotation_arc(p, q) }
+}
+
+/// Turns the two joints of a limb as little as it takes for its end to get to `goal`. The elbow stays on the side it is on.
+pub fn Model.follow(m: Model, mut pose: Vec<Joint>, l: Reacher, goal: math.Vec3) {
+    if l.chain.len() != 2 { return m.reach(mut pose, l, goal, .None, 1.0) }
+    let flat = m.drawn is .Some(_)
+    let placed = m.chain(pose)
+    let turns = m.turns(pose)
+    let (one, two) = (l.chain[0], l.chain[1])
+    let (p0, p1, p2) = (placed[one].translation, placed[two].translation, placed[l.bone].transform_point3(l.point))
+    let (a, b) = (p1.sub(p0).length(), p2.sub(p1).length())
+    if a <= 0.0 || b <= 0.0 { return }
+    let was = p2.sub(p0).normalize_or_zero()
+    let way = goal.sub(p0).normalize_or_zero()
+    if way == math.Vec3.ZERO { way = was }
+    let far = std.f32.clamp(goal.sub(p0).length(), (a - b).abs(), a + b)
+    let off = p1.sub(p0)
+    off = off.sub(was.scale(was.dot(off)))
+    let middle = if off.length() > (a + b) * 0.015 { across(way, brought(was, way, flat).mul_vec3(off)) } else if flat {
+        // Elbows hang, and knees are as good on one side as on the other.
+        let v = math.Vec3.Y.cross(way)
+        if v.z > 0.0 { v.neg() } else { v }
+    } else {
+        let up = m.bones[one].parent
+        let own = m.own()
+        let body = if up == NOTHING { own } else { turns[up.to_u64()].mul(m.rest_turn[up.to_u64()].conjugate()).mul(own) }
+        across(way, math.Quat.from_rotation_arc(body.mul_vec3(l.along), way).mul_vec3(body.mul_vec3(l.middle)))
+    }
+    let c = if a * far > 0.0 { std.f32.clamp((a * a + far * far - b * b) / (2.0 * a * far), -1.0, 1.0) } else { 0.0 }
+    let q1 = p0.add(way.scale(a * c)).add(middle.scale(a * std.f32.sqrt(1.0 - c * c)))
+    let q2 = p0.add(way.scale(far))
+    let first = brought(p1.sub(p0), q1.sub(p0), flat)
+    let second = brought(first.mul_vec3(p2.sub(p1)), q2.sub(q1), flat).mul(first)
+    let up = m.bones[one].parent
+    let base = if up == NOTHING { m.stand() } else { turns[up.to_u64()] }
+    let (g1, g2) = (first.mul(turns[one]), second.mul(turns[two]))
+    pose[one].turn = base.conjugate().mul(g1).normalize_or_identity()
+    pose[two].turn = g1.conjugate().mul(g2).normalize_or_identity()
+    if l.foot && l.bone != two && m.bones[l.bone].parent.to_u64() == two { pose[l.bone].turn = g2.conjugate().mul(turns[l.bone]).normalize_or_identity() }
+}
+
+/// The pose after a dot was pulled to `goal`, a point in the model.
+pub fn Model.pulled_to(m: Model, start: [Joint], g: Pullable, goal: math.Vec3) -> Vec<Joint> {
+    let pose = start.to_vec()
+    let flat = m.drawn is .Some(_)
+    match g.pulls {
+        .Limb => { if m.limb(g.bone, 0) is .Some(l) { m.follow(mut pose, l, goal) } }
+        .Turn => {
+            let placed = m.chain(pose)
+            let turns = m.turns(pose)
+            let mid = placed[g.bone].translation
+            let up = m.bones[g.bone].parent
+            let base = if up == NOTHING { m.stand() } else { turns[up.to_u64()] }
+            pose[g.bone].turn = base.conjugate().mul(brought(placed[g.on].transform_point3(g.at).sub(mid), goal.sub(mid), flat).mul(turns[g.bone])).normalize_or_identity()
+        }
+        .Body => {
+            let placed = m.chain(pose)
+            let by = goal.sub(placed[g.on].transform_point3(g.at))
+            let up = m.bones[g.bone].parent
+            let base = if up == NOTHING { math.Transform.from_quat(m.stand()) } else { placed[up.to_u64()] }
+            if base.try_inverse() is .Some(back) { pose[g.bone].at = pose[g.bone].at.add(back.transform_vector3(by)) }
+            let every: Vec<bool> = Vec.filled(m.bones.len(), true)
+            for f in m.limb_ends(every) { if m.limb(f, 0) is .Some(l) && (l.foot || names_one(m.bones[f].name, LEGS)) { m.follow(mut pose, l, placed[f].transform_point3(l.point)) } }
+        }
+    }
+    pose
+}
+
+/// A turn as degrees about x, then y, then z, as near as can be to `near`, so that nothing spins on the way there.
+pub fn degrees_of(q: math.Quat, near: math.Vec3) -> math.Vec3 {
+    let (x, y, z) = (q.mul_vec3(math.Vec3.X), q.mul_vec3(math.Vec3.Y), q.mul_vec3(math.Vec3.Z))
+    let k = 180.0 / std.f32.PI
+    let tip = std.f32.asin(std.f32.clamp(-x.z, -1.0, 1.0)) * k
+    let a = if x.z.abs() < 0.99999 { v3(std.f32.atan2(y.z, z.z) * k, tip, std.f32.atan2(x.y, x.x) * k) } else { v3(near.x, tip, 0.0) }
+    // Straight up there is only one turn left, and x keeps what it was.
+    if x.z.abs() >= 0.99999 { a.z = if x.z < 0.0 { near.x - std.f32.atan2(y.x, y.y) * k } else { -near.x - std.f32.atan2(y.x, y.y) * k } }
+    let b = v3(a.x + 180.0, 180.0 - a.y, a.z + 180.0)
+    let one = wrapped_near(a, near)
+    let two = wrapped_near(b, near)
+    if two.sub(near).length() < one.sub(near).length() - 1.0e-3 { two } else { one }
+}
+priv fn wrapped_near(v: math.Vec3, to: math.Vec3) -> math.Vec3 { v3(v.x - 360.0 * std.f32.round((v.x - to.x) / 360.0), v.y - 360.0 * std.f32.round((v.y - to.y) / 360.0), v.z - 360.0 * std.f32.round((v.z - to.z) / 360.0)) }
+
+/// How far a bone is turned by hand when it is at `now` and its clip has it at `base`: in the model's own directions.
+pub fn Model.hand_turn(m: Model, b: u64, base: math.Quat, now: math.Quat) -> math.Quat {
+    let seen = m.own().conjugate().mul(m.rest_turn[b])
+    seen.mul(base.conjugate().mul(now)).mul(seen.conjugate()).normalize_or_identity()
+}
+
+// ---- In the window.
+
+/// Where a thing is, whatever its bones do.
+priv fn Showing.stands_at(mut s: Showing, i: u64) -> math.Transform needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let past = s.scene.past.len()
+    s.stage.spot(s.scene, past, i)?.sized(s.scene.objects[i].scale)
+}
+priv fn Showing.pose_now(mut s: Showing, i: u64, m: u64) -> Vec<math.Transform> needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let past = s.scene.past.len()
+    let q = s.stage.strike_pose(s.scene, past, i, m)?
+    s.stage.struck[q].pose.clone()
+}
+
+/// Works out what one can pull on, once.
+priv fn Showing.find_grips(mut s: Showing, k: u64) {
+    if s.grips_of == k { return }
+    s.grips = s.stage.library.models[k].grips()
+    s.grips_of = k
+}
+
+/// The dots on the joints of a figure, as many as there is room for, and the bones between them.
+pub fn Showing.joint_dots(mut s: Showing, i: u64, p: Params) -> (Vec<Dot>, Vec<f32>) needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let Option.Some(k) = s.model_at(i) else { return ([], []) }
+    let here = s.stands_at(i)?
+    let pose = s.pose_now(i, k)?
+    let part = s.part()
+    s.find_grips(k)
+    let grips: Vec<Pullable> = [g for g in s.grips]
+    let m = s.stage.library.models[k]
+    let out: Vec<Dot> = []
+    for n in 0..grips.len() {
+        let g = grips[n]
+        let picked = m.bones[g.bone].name == part && !part.is_empty()
+        let .Some(a) = place_of(p, here.transform_point3(pose[g.on].transform_point3(g.at))) else { continue }
+        let room = true
+        let shown = false
+        for d in out {
+            if s.points_off((d.x, d.y), a.0, a.1) < DOTS_APART { room = false }
+            if d.look == DOT_JOINT_PICKED { shown = true }
+        }
+        // A hand has two: one that takes the arm along, and one that turns it.
+        if picked && shown { picked = false }
+        if room || picked { out.push(Dot { x: a.0, y: a.1, look: if picked { DOT_JOINT_PICKED } else if g.pulls == .Turn { DOT_JOINT } else { DOT_END }, means: .Joint { i: n } }) }
+    }
+    let lines: Vec<f32> = []
+    for g in grips {
+        if g.pulls == .Body { continue }
+        // Only those with a dot, or fingers would be a tangle.
+        let from_ = if g.pulls == .Limb && g.at == math.Vec3.ZERO && m.bones[g.bone].parent != NOTHING { m.bones[g.bone].parent.to_u64() } else { g.bone }
+        if place_of(p, here.transform_point3(pose[from_].translation)) is .Some(a) && place_of(p, here.transform_point3(pose[g.on].transform_point3(g.at))) is .Some(b) {
+            let shown = false
+            for d in out { if (d.x - b.0).abs() + (d.y - b.1).abs() < 1.0e-6 { shown = true } }
+            if shown { for x in [a.0, a.1, b.0, b.1] { lines.push(x) } }
+        }
+    }
+    (out, lines)
+}
+
+/// What the bone of a dot is called.
+pub fn Showing.joint_name(s: Showing, i: u64, n: u64) -> str {
+    let .Some(k) = s.model_at(i) else { return "" }
+    if n < s.grips.len() { s.stage.library.models[k].bones[s.grips[n].bone].name.clone() } else { "" }
+}
+
+/// How the scene calls a bone, which may be another spelling of its name.
+priv fn Showing.bone_key(s: Showing, name: str, m: Model, b: u64) -> str {
+    for k in keys_of(child(object_of(s.plain, name), "bones")) { if m.bone(k) == .Some(b) { return k.clone() } }
+    for k in keys_of(child(s.plain, "animate")) {
+        let p = split_path(k)
+        if p.len() > 4 && p[0] == "objects" && (p[1] == name || p[1] == "${object_index(s.plain, name) ?? 0}") && p[2] == "bones" && m.bone(p[3]) == .Some(b) { return p[3].clone() }
+    }
+    m.bones[b].name.clone()
+}
+
+/// Three numbers that the scene has for a bone right now.
+priv fn Showing.bone_value(s: Showing, doc: std.json.Value, name: str, key: str, field: str) -> math.Vec3 {
+    let .Some(v) = value_now(doc, s.job.script.root, ["objects", name.clone(), "bones", key.clone(), field.clone()], s.time) else { return math.Vec3.ZERO }
+    let n = as_list(parse(v) catch { Issue { .. } => .Null }, 0.0)
+    if n.len() == 3 { v3(n[0].to_f32(), n[1].to_f32(), n[2].to_f32()) } else { math.Vec3.ZERO }
+}
+
+/// Takes hold of a joint. Gives whether there was one.
+pub fn Showing.grasp_joint(mut s: Showing, mut q: Pull, i: u64, e: Deed, now: u64) -> bool needs { Window, std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let .Some(d) = s.dot_under(e.x, e.y) else { return false }
+    let .Joint { i: n } = d.means else { return false }
+    let .Some(k) = s.model_at(i) else { return false }
+    s.find_grips(k)
+    if n >= s.grips.len() { return false }
+    let name = s.world.things[i].name.clone()
+    let here = s.stands_at(i)?
+    let pose = s.pose_now(i, k)?
+    let o = s.scene.objects[i]
+    let m = s.stage.library.models[k]
+    let g = s.grips[n]
+    let h = JointPull { model: k, grip: g, base: m.danced(o, s.scene.time), start: m.joints(o, s.scene.time, []), here, from_: pose[g.on].transform_point3(g.at), turns: [], places: [] }
+    for b in 0..m.bones.len() {
+        let key = s.bone_key(name, m, b)
+        h.turns.push(s.bone_value(s.plain, name, key, "rotation"))
+        h.places.push(s.bone_value(s.plain, name, key, "position"))
+    }
+    for b in o.bones {
+        if g.pulls != .Limb || b.reach is .None || b.much <= 0.0 || m.bone(b.name) != .Some(g.bone) { continue }
+        if b.reach is .Some(.Thing { object, .. }) {
+            Window.note(std.bytes.of_str("${said(m.bones[g.bone].name)} reaches for ${said(s.scene.objects[object].name)}, and goes where that goes"))
+            return true
+        }
+        h.reaches = true
+    }
+    let part = m.bones[g.bone].name.clone()
+    q.how = .Joint
+    q.name = name
+    q.off_x = d.x - e.x
+    q.off_y = d.y - e.y
+    q.joint = .Some(move h)
+    if s.part() != part { s.pick_part(part, .None) }
+    true
+}
+
+pub fn Showing.pull_joint(mut s: Showing, mut q: Pull, e: Deed, now: u64) {
+    let .Some(h) = q.joint.take() else { return }
+    let h = move h
+    let at = h.here.transform_point3(h.from_)
+    let flat = s.stage.library.models[h.model].drawn is .Some(_)
+    let upright = q.p.cam_fwd.normalize_or_zero()
+    // With shift along the ground, or else as if on a pane of glass before the figure.
+    let plane = if flat { h.here.y_axis.normalize_or_zero() } else if e.held & 1 == 1 && upright.z.abs() > 0.08 { math.Vec3.Z } else { upright }
+    if meets(q.p, e.x + q.off_x, e.y + q.off_y, at, plane) is .Some(to) && h.here.try_inverse() is .Some(back) && to.sub(at).length() < std.f32.max(at.sub(q.p.cam_pos).length(), 1.0) * 6.0 {
+        let nice = said(s.stage.library.models[h.model].bones[h.grip.bone].name)
+        let made: Vec<Given> = []
+        if h.reaches {
+            let key = s.bone_key(q.name, s.stage.library.models[h.model], h.grip.bone)
+            let was = s.bone_value(s.plain, q.name, key, "reach")
+            let places = places_for(math.Vec3.ONE)
+            made.push(Given { path: ["objects", q.name.clone(), "bones", key, "reach"], was: spoken_vec(was, places), now: spoken_vec(to, places) })
+        } else {
+            let m = s.stage.library.models[h.model]
+            let goal = back.transform_point3(to)
+            // A drawing has no depth to go to.
+            if flat { goal = v3(goal.x, h.from_.y, goal.z) }
+            made = s.pose_given(q.name, m, h, m.pulled_to(h.start, h.grip, goal))
+        }
+        s.try_out("Pose $nice", q.name, given_at(s.plain, pose_group(s.plain, q.name), made, s.time), now)
+    }
+    q.joint = .Some(move h)
+}
+
+pub fn spoken_vec(v: math.Vec3, places: u32) -> str { listed_text([tidy(v.x.to_f64(), places), tidy(v.y.to_f64(), places), tidy(v.z.to_f64(), places)]) }
+
+/// What the scene has to say for a figure to be in this pose.
+priv fn Showing.pose_given(s: Showing, name: str, m: Model, h: JointPull, pose: [Joint]) -> Vec<Given> {
+    let out: Vec<Given> = []
+    for b in 0..m.bones.len() {
+        let turned = 1.0 - pose[b].turn.dot(h.start[b].turn).abs() > 1.0e-7
+        let moved = pose[b].at.sub(h.start[b].at)
+        if !turned && moved.length() < 1.0e-6 { continue }
+        let key = s.bone_key(name, m, b)
+        let path: Vec<str> = ["objects", name.clone(), "bones", key]
+        if turned { out.push(Given { path: with_key(path, "rotation"), was: spoken_vec(h.turns[b], 1), now: spoken_vec(degrees_of(m.hand_turn(b, h.base[b].turn, pose[b].turn), h.turns[b]), 1) }) }
+        if moved.length() >= 1.0e-6 {
+            let up = m.bones[b].parent
+            let base = if up == NOTHING { math.Transform.from_quat(m.stand()) } else { m.rest[up.to_u64()] }
+            out.push(Given { path: with_key(path, "position"), was: spoken_vec(h.places[b], 4), now: spoken_vec(h.places[b].add(m.own().conjugate().mul_vec3(base.transform_vector3(moved))), 4) })
+        }
+    }
+    out
+}
+
+/// Puts the joint in hand back to how it is by itself, or all of them. Gives whether there was anything to do.
+pub fn Showing.straighten(mut s: Showing, a: Args, now: u64) -> bool needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let .Some(i) = s.touched() else { return false }
+    let .Some(k) = s.model_at(i) else { return false }
+    let name = s.world.things[i].name.clone()
+    let part = s.part()
+    let group = pose_group(s.plain, name)
+    let moves = members_of(s.plain, group).len() > 0
+    let make: Vec<Change> = []
+    if !moves && part.is_empty() {
+        if child(object_of(s.plain, name), "bones").len() > 0 { make.push(Change { path: ["objects", name.clone(), "bones"], text: .None }) }
+    } else {
+        let all: Vec<Given> = []
+        let m = s.stage.library.models[k]
+        for b in 0..m.bones.len() {
+            if !part.is_empty() && m.bones[b].name != part { continue }
+            let key = s.bone_key(name, m, b)
+            for f in ["rotation", "position"] {
+                let v = s.bone_value(s.plain, name, key, f)
+                if v != math.Vec3.ZERO { all.push(Given { path: ["objects", name.clone(), "bones", key.clone(), f.clone()], was: spoken_vec(v, 4), now: "[0, 0, 0]" }) }
+            }
+        }
+        make = given_at(s.plain, group, all, s.time)
+    }
+    if make.len() == 0 { return true }
+    let _ = s.make(if part.is_empty() { "Straighten ${said(name)}" } else { "Straighten ${said(part)}" }, name, make, a, now)
+    true
+}
+
+/// What the card says about the joint in hand.
+pub fn Showing.joint_card(s: Showing, i: u64) -> str {
+    let nice = said(s.world.things[i].name)
+    let name = s.world.things[i].name
+    let moves = members_of(s.plain, pose_group(s.plain, name)).len() > 0
+    let when = if moves { "Changes are for ${number(tidy(s.time, 2))} s" } else { "" }
+    let part = s.part()
+    let .Some(k) = s.model_at(i) else { return "" }
+    let m = s.stage.library.models[k]
+    let any = moves || child(object_of(s.plain, name), "bones").len() > 0
+    let back: Vec<str> = if any { [button_row("back", [(ROW_AS_IT_WAS, if part.is_empty() { "Whole Pose as It Was" } else { "As It Was" })])] } else { [] }
+    let Option.Some(b) = m.bone(part) else { return card_text("Pose", nice, if when.is_empty() { "Pull on a dot, and the rest follows" } else { when }, back, "go", moves) }
+    if part.is_empty() { return card_text("Pose", nice, if when.is_empty() { "Pull on a dot, and the rest follows" } else { when }, back, "go", moves) }
+    let v = s.bone_value(s.as_shown(), name, s.bone_key(name, m, b), "rotation")
+    let rows: Vec<str> = []
+    let at = [v.x, v.y, v.z]
+    let words: [(str, str); 3] = [("Back", "Forward"), ("Tip right", "Tip left"), ("Turn right", "Turn left")]
+    for n in 0u64..3 {
+        if m.drawn is .Some(_) && n != 1 { continue }
+        let w: (str, str) = if m.drawn is .Some(_) { ("Turn left", "Turn right") } else { words[n] }
+        rows.push(slide(ROW_BEND + n.to_u32(), w.0, w.1, at[n] / 360.0 + 0.5, "${number(tidy(at[n].to_f64(), 0))}°"))
+    }
+    for r in back { rows.push(r.clone()) }
+    card_text(said(part), nice, when, rows, "go", moves)
+}
+
+pub fn Showing.set_joint(mut s: Showing, e: Deed, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    if e.held == ROW_AS_IT_WAS {
+        let _ = s.straighten(a, now)
+        s.show_card(now)
+        return
+    }
+    if e.held < ROW_BEND || e.held > ROW_BEND + 2 { return }
+    let .Some(i) = s.touched() else { return }
+    let .Some(k) = s.model_at(i) else { return }
+    let name = s.world.things[i].name.clone()
+    let part = s.part()
+    let .Some(b) = s.stage.library.models[k].bone(part) else { return }
+    let key = s.bone_key(name, s.stage.library.models[k], b)
+    let was = s.bone_value(s.plain, name, key, "rotation")
+    let to = std.f32.round((e.x - 0.5) * 360.0)
+    let v = if e.held == ROW_BEND { v3(to, was.y, was.z) } else if e.held == ROW_BEND + 1 { v3(was.x, to, was.z) } else { v3(was.x, was.y, to) }
+    s.try_out("Pose ${said(part)}", name, given_at(s.plain, pose_group(s.plain, name), [Given { path: ["objects", name.clone(), "bones", key, "rotation"], was: spoken_vec(was, 1), now: spoken_vec(v, 1) }], s.time), now)
+    if e.dy > 0.5 { s.settle_trial(a, now, true) }
+}
+
+/// Lets a pose or a shape change over time from here on, or keeps it as it is now. The last key is in hand then, so that
+/// whatever hands do next is how it ends.
+pub fn Showing.go_inside(mut s: Showing, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let .Some(i) = s.touched() else { return }
+    let name = s.world.things[i].name.clone()
+    let bones = s.poses()
+    let part = s.part()
+    let first: Vec<str> = []
+    let group = pose_group(s.plain, name)
+    let still: str = "[0, 0, 0]"
+    let nice = said(name)
+    let make: Vec<Change> = []
+    if bones {
+        let .Some(k) = s.model_at(i) else { return }
+        let m = s.stage.library.models[k]
+        let b = m.bone(part) ?? 0
+        if part.is_empty() { for g in s.grips { if first.len() == 0 {
+            b = g.bone
+            first = [""]
+        } } }
+        let key = s.bone_key(name, m, b)
+        first = ["objects", name.clone(), "bones", key, "rotation"]
+    } else if s.has_pieces_out() {
+        Window.note(std.bytes.of_str("Take it out first, and it can go anywhere"))
+        return
+    } else if s.has_parts_out() {
+        let .Some((mesh, own)) = own_parts(s.written, s.plain, name, if s.touch is .Some(t) { t.every } else { false }) else { return }
+        if part.is_empty() { return }
+        nice = said(part)
+        make = move own
+        group = part_group(mesh, part)
+        first = ["meshes", mesh, "parts", part.clone(), "position"]
+    } else {
+        let .Some(c) = s.cutting()? else { return }
+        nice = said(c.name)
+        still = "[0, 0]"
+        let (mesh, own) = own_mesh(s.written, s.plain, name, c.mesh)
+        make = move own
+        group = shape_group(mesh, c.name)
+        first = ["meshes", mesh, "drawing", c.name.clone(), "position"]
+    }
+    let there = members_of(s.plain, group)
+    if there.len() > 0 {
+        let all: Vec<(str, str)> = []
+        for t in there { if s.track_at(t) is .Some(k) { all.push((t.clone(), s.job.script.tracks[k].said_at(s.time))) } }
+        s.course.picked = ""
+        let _ = s.make("Stop $nice", name, all_stilled(s.plain, all), a, now)
+        s.settle_time()
+        s.show_card(now)
+        return
+    }
+    let end = if s.job.script.moves { s.job.script.duration } else { 2.0 }
+    let start = if s.job.script.moves && end - s.time > 0.3 { tidy(s.time, 2) } else { 0.0 }
+    let value = value_now(s.plain, s.job.script.root, first, s.time) ?? still
+    for c in set_going(s.plain, first, value, value, start, end) { make.push(c.clone()) }
+    if !s.make("Move $nice", name, make, a, now) { return }
+    s.tell_time()
+    s.go_to(end, now)
+    for m in marks_of(s.plain, group) { if (m.time - end).abs() < 1.0e-6 { s.pick_key(group, m.key, now) } }
+    s.show_card(now)
+}

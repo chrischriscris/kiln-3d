@@ -1,0 +1,27 @@
+{
+  "render": {"width": 1024, "height": 1024, "samples": 400, "exposure": 1.0},
+  "environment": {"color": "#8fa3bd", "top_color": "#dfe7f2", "strength": 0.4},
+  "materials": {
+    "ground": {"color": "#22304a", "roughness": 0.65},
+    "clay": {"color": "#d2552a", "roughness": 0.62},
+    "fire": {"color": "#ffffff", "emission": "#ff8420", "emission_strength": 4},
+    "key": {"color": "#ffffff", "emission": "#fff1e0", "emission_strength": 9}
+  },
+  "meshes": {
+    "kiln": {"parts": [
+      {"name": "body", "shape": "sphere", "size": [2.4, 2.4, 2.5], "position": [0, 0, 0.7]},
+      {"name": "neck", "shape": "cylinder", "size": [0.8, 0.8, 0.9], "position": [0, 0, 2.05], "blend": 0.35},
+      {"name": "level", "shape": "box", "op": "cut", "size": [6, 6, 2], "position": [0, 0, -1]},
+      {"name": "hollow", "shape": "sphere", "op": "cut", "size": [1.9, 1.9, 2.1], "position": [0, 0, 0.75]},
+      {"name": "flue", "shape": "cylinder", "op": "cut", "size": [0.42, 0.42, 2], "position": [0, 0, 2.2]},
+      {"name": "door", "shape": "box", "op": "cut", "size": [0.86, 2, 0.75], "position": [0, -1, 0.33]},
+      {"name": "arch", "shape": "cylinder", "op": "cut", "size": [0.86, 0.86, 2], "position": [0, -1, 0.7], "rotation": [90, 0, 0]}]}
+  },
+  "objects": [
+    {"name": "ground", "shape": "plane", "material": "ground", "scale": 3000},
+    {"name": "kiln", "shape": "kiln", "material": "clay"},
+    {"name": "fire", "shape": "sphere", "material": "fire", "position": [0, 0.35, 0.42], "scale": [1.1, 0.7, 1.1]},
+    {"name": "key", "shape": "sphere", "material": "key", "position": [-5, -4, 7], "scale": 2.6}
+  ],
+  "camera": {"position": [0, -8, 3.5], "look_at": [0, 0, 1.0], "fov": 25}
+}

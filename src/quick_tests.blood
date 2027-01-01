@@ -1,0 +1,398 @@
+/// Films drawn the way the window draws while things move, and the finish of a picture.
+namespace kiln
+
+priv fn lamp_lit(render: str) -> str {
+    r##"{"render": {"width": 192, "height": 128, "samples": 512, "tonemap": "standard", "shutter": 0@r}, "environment": {"color": [0.02, 0.02, 0.03]},
+    "materials": {"grey": {"color": [0.5, 0.5, 0.5], "roughness": 0.9}, "red": {"color": [0.7, 0.05, 0.05], "roughness": 0.3}, "steel": {"color": [0.8, 0.8, 0.8], "metallic": 1, "roughness": 0.3}},
+    "lights": [{"type": "area", "position": [-1.5, -2, 3], "look_at": [0, 0, 0], "size": [0.3, 0.3], "power": 160}, {"type": "sphere", "position": [2, -1, 1.5], "radius": 0.2, "power": 20}],
+    "camera": {"position": [0, -5, 2.2], "look_at": [0, 0, 0.5], "fov": 35}, "animate": {"camera.position": {"0s": [0, -5, 2.2], "1s": [1, -5, 2.2]}},
+    "objects": [{"name": "floor", "shape": "plane", "material": "grey", "scale": 9}, {"name": "ball", "shape": "sphere", "material": "red", "position": [-0.6, 0, 0.5], "scale": 0.5}, {"name": "can", "shape": "cylinder", "material": "steel", "position": [0.7, 0, 0.5], "scale": 0.5}]}"##.replace("@r", render)
+}
+
+/// Apple's compiler gives up on the kernels for paint without rays on the GPU of a virtual Mac, as GitHub has them. Real ones take them.
+priv fn is_virtual_mac() -> bool needs { Gpu } { device_name().contains("Paravirtual") }
+
+test "quick: a film by lamplight looks like the real one" {
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        open_gpu()?
+        let st = Stage {}
+        let j = Job { script: open_script(parse(lamp_lit(""))?, ".", mut st.library)?, framing: .None, width: 192, height: 128, quality: .Quick }
+        let last: Vec<u8> = []
+        for i in 0u64..8 {
+            j.frame = .Some(i)
+            let p = st.take(j, i.to_f64() / 24.0)?
+            assert p.denoiser == "own" && p.samples == (if i == 0 { QUICK_CUT } else { QUICK_LOOKS })
+            last = p.pixels.clone()
+        }
+        j.quality = .Final
+        j.frame = .None
+        let off = unlikeness(st.take(j, 7.0 / 24.0)?.pixels, last)
+        if off > 3.5 { std.test.fail_msg("it is off by $off") }
+    }
+}
+
+test "quick: light that is gone doesn't linger" {
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        open_gpu()?
+        // Both lamps nearly go out after picture 14, when there is long enough light to go on with. In the other film they
+        // never were any brighter.
+        let made: Vec<Vec<u8>> = []
+        for before in ["160", "16"] {
+            let st = Stage {}
+            let text = lamp_lit("").replace("\"animate\": {", "\"animate\": {\"lights.0.power\": {\"0.6s\": $before, \"0.61s\": 16}, \"lights.1.power\": {\"0.6s\": ${before[..before.len() - 1]}, \"0.61s\": 1}, ")
+            let j = Job { script: open_script(parse(text)?, ".", mut st.library)?, framing: .None, width: 192, height: 128, quality: .Quick }
+            for i in 0u64..24 {
+                j.frame = .Some(i)
+                let p = st.take(j, i.to_f64() / 24.0)?
+                if i == 14 || i == 23 { made.push(p.pixels.clone()) }
+            }
+        }
+        let (lit, left) = (unlikeness(made[0], made[2]), unlikeness(made[1], made[3]))
+        if lit < 10.0 || left > 1.5 { std.test.fail_msg("it is off by $lit before, and by $left after") }
+    }
+}
+
+/// Things that drawing could get wrong: a floor that goes on behind the camera, sheets that show what is behind them or have
+/// holes, mirrors, things inside of each other, copies, and some far too thin to fill a pixel.
+const TRICKY: str = r##"{"render": {"width": 200, "height": 136, "shutter": 0}, "environment": {"color": [0.3, 0.35, 0.5]}, "lights": [{"type": "sun", "direction": [1, 1, -2], "power": 3}],
+    "materials": {"grey": {"color": [0.5, 0.5, 0.5]}, "red": {"color": [0.7, 0.05, 0.05], "roughness": 0.3}, "mirror": {"color": [0.9, 0.9, 0.9], "metallic": 1, "roughness": 0}, "clear": {"transmission": 1}},
+    "meshes": {"sheet": {"drawing": [{"name": "disc", "shape": "ellipse", "size": [1, 1], "fill": "#22cc4480"}, {"name": "word", "shape": "text", "text": "see", "size": 0.4, "fill": "#ffffff"}]}},
+    "camera": {"position": [0, -5, 1.2], "look_at": [0, 0, 0.5], "fov": 45}, "animate": {"camera.position": {"0s": [0, -5, 1.2], "1s": [2, -5, 1.6]}, "objects.box.rotation": {"0s": [0, 0, 0], "1s": [0, 0, 90]}},
+    "objects": [{"name": "floor", "shape": "plane", "material": "grey", "scale": 40}, {"name": "ball", "shape": "sphere", "material": "mirror", "position": [-1, 0.5, 0.6], "scale": 0.6}, {"name": "glass", "shape": "sphere", "material": "clear", "position": [0.2, -1, 0.4], "scale": 0.4},
+    {"name": "box", "shape": "box", "material": "red", "position": [1, 0.3, 0.4], "scale": 0.4}, {"name": "in_it", "shape": "cylinder", "material": "grey", "position": [1, 0.3, 0.5], "scale": [0.2, 0.2, 0.9]},
+    {"name": "wires", "shape": "cylinder", "material": "red", "position": [-2, 1, 1], "scale": [0.004, 0.004, 1], "repeat": {"count": [12, 1, 1], "spacing": [0.31, 1, 1]}}, {"name": "card", "shape": "sheet", "material": "grey", "position": [0.4, -2, 0.9], "scale": 0.8, "rotation": [0, 0, 20]}]@l}"##
+
+test "quick: drawn triangles show what rays find" {
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        for l in ["", ", \"look\": {\"style\": \"real\", \"line\": 2}"] {
+            let made: Vec<Vec<u8>> = []
+            for drawn in [true, false] {
+                open_gpu()?
+                // Also where that isn't faster.
+                Gpu.take_shortcuts(if drawn { Gpu.shortcuts() | TRIANGLES } else { Gpu.shortcuts() & (0xffff_ffff ^ TRIANGLES) })
+                let st = Stage {}
+                let j = Job { script: open_script(parse(TRICKY.replace("@l", l))?, ".", mut st.library)?, framing: .None, width: 200, height: 136, quality: .Quick }
+                for i in 0u64..4 {
+                    j.frame = .Some(i)
+                    made.push(st.take(j, i.to_f64() / 24.0)?.pixels.clone())
+                }
+            }
+            for i in 0u64..4 {
+                let (same, off, worst) = difference_of(made[i], made[i + 4])
+                if off > 0.004 { std.test.fail_msg("frame $i$l: $same are the same, $off are off, by $worst at most") }
+            }
+        }
+        open_gpu()?
+    }
+}
+
+test "finish: contrast, colour and corners" {
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        open_gpu()?
+        let st = Stage {}
+        let made: Vec<Vec<u8>> = []
+        for r in ["", ", \"saturation\": 0", ", \"vignette\": 1", ", \"contrast\": 1.5"] {
+            let j = Job { script: open_script(parse(lamp_lit(r))?, ".", mut st.library)?, framing: .None, width: 192, height: 128, quality: .Quick }
+            made.push(st.take(j, 0.0)?.pixels.clone())
+        }
+        let middle = (64u64 * 192 + 70) * 4
+        assert made[0][middle] > made[0][middle + 1] + 40
+        assert made[1][middle].to_i64() - made[1][middle + 1].to_i64() <= 3 && made[1][middle] > 0
+        assert made[2][0] < made[0][0] / 2 && made[2][middle].to_i64() + 3 > made[0][middle].to_i64()
+        for i in 0..made[0].len() {
+            let (a, b) = (made[0][i].to_i64(), made[3][i].to_i64())
+            if i % 4 != 3 && (if a > 128 { b < a - 1 } else { b > a + 1 }) { std.test.fail_msg("$a became $b") }
+        }
+    }
+}
+
+test "fog hides what is far away, the same in every way of making pictures" {
+    // The board on the left is close and the one on the right far away, both as bright. A mirror in the middle, and glass.
+    let text = r##"{"render": {"width": 192, "height": 128, "samples": 512, "tonemap": "standard"}, "environment": {"color": [0.5, 0.5, 0.5], "background": [0, 0, 0.4]@f},
+        "camera": {"position": [0, -4, 1], "look_at": [0, 0, 1], "fov": 40},
+        "materials": {"red": {"color": [0, 0, 0], "roughness": 1, "emission": [0.8, 0.1, 0], "emission_strength": 1}, "clear": {"color": [1, 1, 1], "transmission": 1, "roughness": 0}},
+        "objects": [{"name": "near", "shape": "box", "material": "red", "position": [-0.7, 0, 1], "scale": [0.6, 0.1, 1]}, {"name": "far", "shape": "box", "material": "red", "position": [3.5, 20, 1], "scale": [3.6, 0.1, 6]},
+            {"name": "ball", "shape": "sphere", "material": "clear", "position": [0, 0, 1], "scale": 0.35}]}"##
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        open_gpu()?
+        for (f, near, far) in [("", 0.8f32, 0.8f32), (", \"fog\": {\"distance\": 24}", 0.485, 0.039), (", \"fog\": {\"distance\": 24, \"from\": 4}", 0.8, 0.064), (", \"fog\": {\"distance\": 24, \"height\": 0.5, \"ground\": 0}", 0.748, 0.531)] {
+            let made: Vec<Vec<u8>> = []
+            for q in [Quality.Final, .Quick, .Fast] {
+                if q is .Fast && !(std.os.target() is .MacOs) { continue }
+                let st = Stage {}
+                let j = Job { script: open_script(parse(text.replace("@f", f))?, ".", mut st.library)?, framing: .None, width: 192, height: 128, quality: q }
+                made.push(st.take(j, 0.0)?.pixels.clone())
+                let p = made[made.len() - 1].clone()
+                for (x, want) in [(65u64, near), (122u64, far)] {
+                    let is = from_srgb(p[(64 * 192 + x) * 4].to_u32())
+                    if std.f32.abs(is - want) > 0.015 { std.test.fail_msg("$f: $is instead of $want at $x") }
+                }
+            }
+            if made.len() < 3 { continue }
+            let off = unlikeness(made[0], made[2])
+            if off > 3.0 { std.test.fail_msg("$f: without rays it is off by $off") }
+        }
+    }
+}
+
+test "glow: light spills from what is brighter than white, and only from that" {
+    // Glow is only for Macs so far.
+    if !(std.os.target() is .MacOs) { return }
+    let text = r##"{"render": {"width": 192, "height": 128, "samples": 64, "tonemap": "standard", "glow": @g@t}, "environment": {"color": [0.2, 0.2, 0.2], "background": [0, 0, 0]},
+        "camera": {"position": [0, -4, 0], "look_at": [0, 0, 0], "fov": 40}, "materials": {"lamp": {"color": [0, 0, 0], "roughness": 1, "emission": [1, 0.5, 0.2], "emission_strength": @s}},
+        "objects": [{"name": "lamp", "shape": "box", "material": "lamp", "scale": [0.3, 0.1, 0.3]}]}"##
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        open_gpu()?
+        for (g, s, t, spills) in [("0", "8", "", false), ("0.4", "0.9", "", false), ("0.4", "8", "", true), ("0.4", "8", ", \"transparent\": true", true)] {
+            for q in [Quality.Final, .Fast] {
+                let st = Stage {}
+                let j = Job { script: open_script(parse(text.replace("@g", g).replace("@s", s).replace("@t", t))?, ".", mut st.library)?, framing: .None, width: 192, height: 128, quality: q }
+                let p = st.take(j, 0.0)?.pixels.clone()
+                // Beside it, as much on the left as on the right, less further away, and in its colour.
+                let (l, r, far) = ((64u64 * 192 + 82) * 4, (64u64 * 192 + 109) * 4, (64u64 * 192 + 125) * 4)
+                if (p[r] > 20) != spills { std.test.fail_msg("$g of $s$t: ${p[r]}") }
+                if spills { assert p[r] > p[far] && p[r] >= p[r + 2] && std.num.max(p[l], p[r]) - std.num.min(p[l], p[r]) < 12 }
+                if spills && !t.is_empty() { assert p[r + 3] > 5 && p[r + 3] < 255 && p[3] < 3 }
+            }
+        }
+    }
+}
+
+test "glb: pictures with zeros after them, as three.js writes them" {
+    let png: Vec<u8> = [0x89, 0x50, 0x4e, 0x47, 1, 2, 0x82, 0, 0]
+    assert unpadded(png).len() == 7 && unpadded(png[..7]).len() == 7
+}
+
+test "fast: what one sees through casts no shadow there, and plain paint made by itself is the same" {
+    // --fast is only for Macs so far.
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        open_gpu()?
+        if is_virtual_mac() { return }
+        let st = Stage {}
+        let text = r##"{"render": {"width": 96, "height": 64, "samples": 256, "tonemap": "standard"}, "environment": {"color": [0.05, 0.05, 0.05]}, "camera": {"position": [0, -4, 0], "look_at": [0, 0, 0], "fov": 40},
+            "meshes": {"card": {"drawing": [{"name": "a", "shape": "rect", "size": 2, "fill": "#ffffff10"}, {"name": "b", "shape": "ellipse", "size": 0.5, "fill": "#c03020"}]}},
+            "materials": {"m": {"color": [1, 1, 1]}, "grey": {"color": [0.6, 0.6, 0.6], "roughness": 1}},
+            "objects": [{"name": "card", "shape": "card", "material": "m"}, {"name": "wall", "shape": "box", "scale": [9, 0.1, 9], "position": [0, 0.4, 0], "material": "grey"}],
+            "lights": [{"type": "area", "position": [-2, -3, 1], "look_at": [0, 0, 0], "size": [0.1, 0.1], "power": 200}]}"##
+        let j = Job { script: open_script(parse(text)?, ".", mut st.library)?, framing: .None, width: 96, height: 64, quality: .Fast }
+        let quick = st.take(j, 0.0)?.pixels.clone()
+        j.quality = .Final
+        let off = unlikeness(st.take(j, 0.0)?.pixels, quick)
+        if off > 5.0 { std.test.fail_msg("it is off by $off") }
+
+        let words = r##"{"look": {"style": "flat"}, "render": {"width": 96, "height": 64, "transparent": true}, "camera": {"flat": true, "tall": 1, "position": [0, -2, 0], "look_at": [0, 0, 0]}, "materials": {"m": {"color": "#ffffff"}},
+            "meshes": {"w": {"drawing": [{"name": "a", "shape": "ellipse", "size": 0.2, "position": [0.2, 0.1], "fill": "#ff8000", "stroke": "#101010", "width": 0.03}]}}, "objects": [{"name": "w", "shape": "w", "material": "m"}]}"##
+        let k = Job { script: open_script(parse(words)?, ".", mut st.library)?, framing: .None, width: 96, height: 64, quality: .Fast }
+        let all = st.take(k, 0.0)?.pixels.clone()
+        let .Some(c) = st.paint_in(k, 0.0, 2.0)? else { std.test.fail_msg("there is paint")
+            return
+        }
+        assert c.x0 > 48 && c.y1 < 40 && c.x1 - c.x0 < 30
+        k.crop = .Some(c)
+        let some = st.take(k, 0.0)?.pixels.clone()
+        let (w, h) = c.size()
+        for y in 0..h.to_u64() { for x in 0..w.to_u64() { for i in 0u64..4 {
+            let far = some[(y * w.to_u64() + x) * 4 + i].to_i64() - all[((y + c.y0.to_u64()) * 96 + x + c.x0.to_u64()) * 4 + i].to_i64()
+            if far.abs() > 3 { std.test.fail_msg("$x, $y is off by $far") }
+        } } }
+    }
+}
+
+/// Three things that only rays or lamps can show, each by itself.
+const TELLING: [str; 3] = [
+    // A bulb under a shade is all the light there is.
+    r##""environment": {"color": [0.01, 0.01, 0.02]}, "objects": [{"name": "floor", "shape": "plane", "material": "grey", "scale": 9}, {"name": "bulb", "shape": "sphere", "material": "glow", "position": [0, 0, 1.3], "scale": 0.2}, {"name": "shade", "shape": "box", "material": "grey", "position": [0, 0, 1.6], "scale": [1, 1, 0.05]}, {"name": "ball", "shape": "sphere", "material": "red", "position": [0.9, 0, 0.3], "scale": 0.6}]"##,
+    // Coloured glass in front of a red wall.
+    r##""environment": {"color": [0.5, 0.5, 0.5]}, "objects": [{"name": "wall", "shape": "box", "material": "red", "position": [0, 2, 1], "scale": [9, 0.1, 9]}, {"name": "pane", "shape": "box", "material": "clear", "position": [0, 0, 1], "scale": [1.6, 0.1, 1.6]}]"##,
+    // Water with a post in it.
+    r##""environment": {"color": [0.6, 0.7, 0.9]}, "objects": [{"name": "sea", "shape": "plane", "material": "water", "scale": 900}, {"name": "post", "shape": "box", "material": "red", "position": [0, 0, 0.5], "scale": [0.7, 0.7, 2]}]"##
+]
+
+test "fast: glowing things, glass and water look like the real ones" {
+    // --fast is only for Macs so far.
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        open_gpu()?
+        for i in 0..TELLING.len() {
+            let st = Stage {}
+            let text = r##"{"render": {"width": 192, "height": 128, "samples": 256, "tonemap": "standard"}, "camera": {"position": [0, -5, 1.6], "look_at": [0, 0, 0.7], "fov": 35},
+                "materials": {"grey": {"color": [0.5, 0.5, 0.5], "roughness": 0.9}, "red": {"color": [0.7, 0.05, 0.05], "roughness": 0.8}, "glow": {"color": "#ffffff", "emission": "#ffd090", "emission_strength": 60}, "clear": {"color": [0.6, 0.9, 0.6], "transmission": 1, "roughness": 0},
+                "water": {"color": "#0d3050", "roughness": 0.1, "layers": [{"name": "waves", "pattern": "noise", "size": 0.8, "height": 0.02}]}}, @s}"##.replace("@s", TELLING[i])
+            let j = Job { script: open_script(parse(text)?, ".", mut st.library)?, framing: .None, width: 192, height: 128, quality: .Fast }
+            let quick = st.take(j, 0.0)?.pixels.clone()
+            j.quality = .Final
+            let off = unlikeness(st.take(j, 0.0)?.pixels, quick)
+            if off > 4.6 { std.test.fail_msg("number $i is off by $off") }
+        }
+    }
+}
+
+test "a beam ends where it should, and large lamps are as bright in every way of making pictures" {
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        open_gpu()?
+        for (size, beam) in [(0.1f32, 180i32), (0.1f32, 50i32), (1.5f32, 180i32), (1.5f32, 50i32)] {
+            let st = Stage {}
+            let text = r##"{"render": {"width": 96, "height": 64, "samples": 256, "max_bounces": 1, "tonemap": "standard"}, "environment": {"color": [0, 0, 0]},
+                "camera": {"position": [0, -5, 0], "look_at": [0, 0, 0], "fov": 60}, "materials": {"grey": {"color": [0.5, 0.5, 0.5], "roughness": 1}},
+                "objects": [{"name": "wall", "shape": "box", "scale": [9, 0.1, 9], "position": [0, 0.05, 0], "material": "grey"}],
+                "lights": [{"type": "area", "position": [0, -3, 0], "look_at": [0, 0, 0], "size": [@s, @s], "beam": @b, "beam_edge": 0.3, "power": 60}]}"##.replace("@s", "$size").replace("@b", "$beam")
+            let j = Job { script: open_script(parse(text)?, ".", mut st.library)?, framing: .None, width: 96, height: 64, quality: .Final }
+            let real = st.take(j, 0.0)?.pixels.clone()
+            // The middle is lit, and the corner only without a beam.
+            assert real[(32 * 96 + 48) * 4] > 100
+            assert (real[0] < 3) == (beam < 180)
+            for q in [Quality.Fast, .Quick] {
+                if q is .Fast && !(std.os.target() is .MacOs) { continue }
+                // The quick one has the beam start at the middle of the lamp, which is off for large ones.
+                if q is .Quick && size > 1.0 && beam < 180 { continue }
+                j.quality = q
+                let off = unlikeness(st.take(j, 0.0)?.pixels, real)
+                if off > 6.0 { std.test.fail_msg("a lamp of $size with a beam of $beam is off by $off") }
+            }
+        }
+    }
+}
+
+// Apple's compiler once gave up on one of the kernels for scenes that have both, and only for those.
+test "fast: a picture painted on a mesh and a real sky go together" {
+    // --fast is only for Macs so far.
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        open_gpu()?
+        if is_virtual_mac() { return }
+        let st = Stage {}
+        let text = r##"{"render": {"width": 64, "height": 48, "samples": 64}, "environment": {"sky": {"sun_height": 40}}, "camera": {"position": [0, -4, 1.2], "look_at": [0, 0, 0.5], "fov": 40},
+            "meshes": {"sign": {"drawing": [{"name": "a", "shape": "rect", "size": [1, 1], "fill": "#c03020"}, {"name": "b", "shape": "ellipse", "size": [0.5, 0.5], "fill": "#f0e0c0"}]}},
+            "materials": {"m": {"color": [1, 1, 1]}, "wall": {"like": "bricks"}},
+            "objects": [{"name": "sign", "shape": "sign", "material": "m", "position": [0, 0, 0.6]}, {"name": "floor", "shape": "plane", "material": "wall"}]}"##
+        let j = Job { script: open_script(parse(text)?, ".", mut st.library)?, framing: .None, width: 64, height: 48, quality: .Fast }
+        let quick = st.take(j, 0.0)?.pixels.clone()
+        j.quality = .Final
+        let off = unlikeness(st.take(j, 0.0)?.pixels, quick)
+        if off > 12.0 { std.test.fail_msg("it is off by $off") }
+    }
+}
+
+test "fast: shadows close up are as fine as the picture" {
+    // --fast is only for Macs so far.
+    if !(std.os.target() is .MacOs) { return }
+    // A small thing in a large place, with a sun and a large lamp, and a ball that glows.
+    let scene = parse(r##"{"render": {"width": 192, "height": 128, "samples": 256, "exposure": 0, "tonemap": "standard"}, "environment": {"color": [0.05, 0.05, 0.05]},
+        "materials": {"grey": {"color": [0.6, 0.6, 0.6], "roughness": 1}, "lit": {"emission": [1, 0.4, 0.3], "emission_strength": 30}},
+        "lights": [{"type": "sun", "direction": [0.6, 0.3, -1], "power": 2, "angle": 1}, {"type": "area", "position": [-4, -3, 6], "look_at": [0, 0, 0], "size": [0.4, 0.4], "power": 160}],
+        "camera": {"position": [0, -1.2, 0.9], "look_at": [0, 0, 0.05], "fov": 24},
+        "objects": [{"name": "floor", "shape": "plane", "material": "grey", "scale": 30}, {"name": "post", "shape": "box", "material": "grey", "position": [0, 0, 0.1], "scale": [0.03, 0.03, 0.2]},
+          {"name": "ember", "shape": "sphere", "material": "lit", "position": [0.2, 0.1, 0.03], "scale": 0.03}]}"##)?
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        open_gpu()?
+        let st = Stage {}
+        let j = Job { script: open_script(scene, ".", mut st.library)?, framing: .None, width: 192, height: 128, quality: .Fast }
+        let quick = st.take(j, 0.0)?.pixels.clone()
+        let (s, w, v) = st.moment(j, 0.0)?
+        let p = w.params(s, v, 192, 128)
+        let all = s.bulbs(w, st.geometry, p.cam_pos.add(p.cam_fwd.scale(p.focus)), p.focus, p.focus * 0.3)
+        // Both have a finer picture of theirs, after all lamps, and the one that glows has none.
+        assert all.len() == 5 && all[0].closer == 3 && all[1].closer == 4 && all[2].closer == 0 && all[3].closer == FINER && all[4].closer == FINER
+        assert all[3].shade_right.length() > all[0].shade_right.length() * 2.0
+        j.quality = .Final
+        let off = unlikeness(st.take(j, 0.0)?.pixels, quick)
+        if off > 4.0 { std.test.fail_msg("it is off by $off") }
+    }
+}
+
+test "fast: a lens leaves the same out of focus as with rays" {
+    // --fast is only for Macs so far.
+    if !(std.os.target() is .MacOs) { return }
+    // One thing is in focus, one closer and one further away, with a bright wall behind them all.
+    let text = r##"{"render": {"width": 192, "height": 128, "samples": 1024, "tonemap": "standard"}, "environment": {"color": [0.7, 0.7, 0.7]},
+        "camera": {"position": [0, -4, 0.5], "look_at": [0, 0, 0.5], "fov": 35, "aperture": @a, "focus_distance": 4},
+        "materials": {"red": {"color": [0.7, 0.05, 0.05], "roughness": 1}, "blue": {"color": [0.05, 0.1, 0.7], "roughness": 1}, "dark": {"color": [0.02, 0.02, 0.02], "roughness": 1}, "white": {"color": [0.8, 0.8, 0.8], "roughness": 1}},
+        "objects": [{"name": "wall", "shape": "box", "material": "white", "position": [0, 6, 0], "scale": [20, 0.1, 20]}, {"name": "here", "shape": "box", "material": "red", "position": [0, 0, 0.5], "scale": [0.5, 0.1, 0.8]},
+            {"name": "near", "shape": "box", "material": "blue", "position": [-0.45, -1.6, 0.5], "scale": [0.3, 0.1, 0.5]}, {"name": "far", "shape": "box", "material": "dark", "position": [1.2, 3, 0.5], "scale": [0.8, 0.1, 1.2]}]}"##
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        open_gpu()?
+        let made: Vec<Vec<u8>> = []
+        for (a, q) in [("0.3", Quality.Fast), ("0.3", .Final), ("0", .Fast)] {
+            let st = Stage {}
+            let j = Job { script: open_script(parse(text.replace("@a", a))?, ".", mut st.library)?, framing: .None, width: 192, height: 128, quality: q }
+            made.push(st.take(j, 0.0)?.pixels.clone())
+        }
+        let off = unlikeness(made[0], made[1])
+        let without = unlikeness(made[2], made[1])
+        if off > 2.0 || off * 2.0 > without { std.test.fail_msg("it is off by $off, and by $without without a lens") }
+    }
+}
+
+test "videos play in drawings and on things, and show the moment they are told to" {
+    // Videos in a scene are only for Macs so far.
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.SystemFs, Gpu, Movie, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        open_gpu()?
+        let folder = "/tmp/kiln-test-clips"
+        std.sys.Fs.make_dir_all(folder)?
+        let err: [u8; 256] = [0; 256]
+        // Two seconds that get brighter: 40, 60 and so on, and the lower half is black.
+        assert Movie.open(std.bytes.of_str("$folder/a.mp4"), 64, 48, 5.0, mut err) == 0
+        for i in 0u8..10 {
+            let frame: Vec<u8> = Vec.filled(64 * 48 * 4, 40 + i * 20)
+            for k in 64u64 * 24 * 4..64 * 48 * 4 { frame[k] = 0 }
+            assert Movie.frame(frame, mut err) == 0
+        }
+        assert Movie.close(mut err) == 0
+        assert size_of_clip("$folder/a.mp4")? == (64, 48)
+        let flat = r##"{"look": {"style": "flat"}, "render": {"width": 64, "height": 48, "duration": 3, "fps": 5}, "camera": {"flat": true, "tall": 0.75, "look_at": [0, 0, 0]}, "materials": {"m": {}},
+            "meshes": {"w": {"drawing": [{"name": "a", "shape": "picture", "file": "a.mp4", "size": 1 @m}]}}, "objects": [{"name": "w", "shape": "w"}] @k}"##
+        let round = r##"{"render": {"width": 64, "height": 48, "duration": 3, "fps": 5, "samples": 16, "tonemap": "standard"}, "environment": {"color": [0, 0, 0]}, "camera": {"flat": true, "tall": 0.75, "look_at": [0, 0, 0], "from": "front"},
+            "materials": {"m": {"color": "#000000", "roughness": 1, "layers": [{"name": "tv", "pattern": "image", "image": "a.mp4", "size": 1, "tiled": false, "glow": 1 @m}]}}, "objects": [{"name": "w", "shape": "box", "material": "m", "scale": [1, 0.1, 0.75]}] @k}"##
+        let keyed = r##", "animate": {"@p.moment": {"0": 1, "1": {"value": 0, "ease": "linear"}}}"##
+        for (text, place) in [(flat, "meshes.w.drawing.a"), (round, "materials.m.layers.tv")] {
+            let plain = parse(text.replace("@m", "").replace("@k", ""))?
+            let held = parse(text.replace("@m", ", \"moment\": 1").replace("@k", ""))?
+            let back = parse(text.replace("@m", "").replace("@k", keyed.replace("@p", place)))?
+            let st = Stage {}
+            for (doc, time, want) in [(plain.clone(), 0.0f64, 40i64), (plain.clone(), 0.8, 120), (plain.clone(), 0.2, 60), (plain.clone(), 3.0, 220), (held.clone(), 0.4, 140), (back.clone(), 0.4, 100), (back.clone(), 0.8, 60)] {
+                for q in [Quality.Fast, .Final] {
+                    let j = Job { script: open_script(doc, folder, mut st.library)?, framing: .None, width: 64, height: 48, quality: q }
+                    let px = st.take(j, time)?.pixels.clone()
+                    let (up, down) = (px[(12 * 64 + 32) * 4].to_i64(), px[(36 * 64 + 32) * 4].to_i64())
+                    if (up - want).abs() > 6 || down > 6 { std.test.fail_msg("$place at $time has $up over $down instead of $want") }
+                }
+            }
+        }
+        let wrong = try {
+            let l = Library {}
+            let _ = open_script(parse(r##"{"materials": {"m": {"layers": [{"name": "a", "pattern": "noise", "moment": 1}]}}, "objects": [{"name": "w", "shape": "box", "material": "m"}]}"##)?, folder, mut l)?
+            ""
+        } catch { Invalid { issues } => issues[0].message.clone(), Issue { message, .. } => message }
+        assert wrong.contains("for videos")
+        std.sys.Fs.remove_tree(folder)?
+    }
+}
+
+test "fast: a film gives the same pictures and reports without trees that rays would like" {
+    // --fast is only for Macs so far.
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        open_gpu()?
+        let things: Vec<str> = []
+        let moves: Vec<str> = []
+        for i in 0u64..90 {
+            things.push(r##"{"name": "b@i", "shape": "@s", "material": "m", "position": [@x, @y, 0.2], "scale": 0.3}"##.replace("@i", "$i").replace("@s", if i % 2 == 0 { "box" } else { "sphere" }).replace("@x", "${(i % 10).to_f64() * 0.5 - 2.25}").replace("@y", "${(i / 10).to_f64() * 0.5 - 2.0}"))
+            moves.push(r##""objects.b@i.position": {"1": [0, 0, @z]}"##.replace("@i", "$i").replace("@z", "${i.to_f64() * 0.1}"))
+        }
+        let text = r##"{"render": {"width": 96, "height": 64}, "camera": {"position": [0, -7, 4], "look_at": [0, 0, 0.5], "fov": 40}, "materials": {"m": {"color": [0.8, 0.3, 0.2]}, "g": {}},
+            "objects": [{"name": "floor", "shape": "plane", "material": "g", "scale": 20}, @o], "animate": {@a}}"##.replace("@o", std.text.join(things, ", ")).replace("@a", std.text.join(moves, ", "))
+        let (one, two) = (Stage {}, Stage {})
+        two.hasty = true
+        let j = Job { script: open_script(parse(text)?, ".", mut one.library)?, framing: .None, width: 96, height: 64, quality: .Fast }
+        let k = Job { script: open_script(parse(text)?, ".", mut two.library)?, framing: .None, width: 96, height: 64, quality: .Fast }
+        for t in [0.0f64, 0.3, 0.9] {
+            let a = one.take(j, t)?
+            let b = two.take(k, t)?
+            assert unlikeness(a.pixels, b.pixels) < 0.2
+            assert a.first.len() == b.first.len()
+            for i in 0..a.first.len() { assert a.first[i].object == b.first[i].object }
+        }
+    }
+}

@@ -1,0 +1,644 @@
+/// What lies over a film: titles, and shots that fade into one another. A title is a scene that one sees through, and words
+/// only write one. How the pictures go together is worked out here, once each of them is finished.
+namespace kiln
+
+/// A part of a picture that lies on another. Its top left is at `x`, `y`.
+pub struct Stamp { x: u32, y: u32, wide: u32, tall: u32, pixels: Vec<u8> }
+
+/// One title, ready to be taken.
+pub struct Title {
+    name: str
+    /// Nothing if it is a scene.
+    words: str
+    job: Job
+    /// When it is on the film, how long, and the moment of its scene that it begins at, in seconds.
+    at: f64, length: f64, from_: f64
+    fade: f64, shadow: f32
+    /// Of words: how long it takes until all are there, or 0 if they come at once.
+    arrives: f64 = 0.0
+    /// Where words are, as shares of the picture from its top left: left, top, right and bottom. Nothing for a scene.
+    spot: Vec<f64> = []
+    /// What it last looked like, and at what moment of its scene.
+    kept: Option<(f64, Stamp)> = .None
+    /// The same of moments that come next in a film, made in one go.
+    coming: Vec<(f64, Stamp)> = []
+    /// Those that the GPU is still making, with their moments.
+    asked: Vec<(f64, Stamping)> = []
+    settled: bool = false
+    /// Whether it is one of the captions of a voice, which nobody has written down as a title.
+    caption: bool = false
+}
+
+/// The end of a shot that the next one fades in over: which cut that is, and its frames from `first` on, as .png unless they are `plain`.
+pub struct Tail { cut: u64, first: u64, frames: Vec<Vec<u8>>, plain: bool = false }
+/// How many bytes of those stay as they are. What needs more becomes .png, which takes longer than drawing it.
+priv const PLAIN_TAIL: u64 = 256_000_000
+
+/// How far words stay away from the edges, as a share of the shorter side.
+priv const MARGIN: f64 = 0.08
+/// From one line to the next, and how tall a capital is, in letter sizes.
+priv const LEAD: f64 = 1.2
+priv const CAPITAL: f64 = 0.7
+/// How many pictures of titles are made ahead at most, about 200 MB if they fill a film of 1080 by 1920, and for how long a stretch of it.
+priv const AHEAD: u64 = 24
+priv const AHEAD_SECONDS: f64 = 5.0
+/// How long words are there if nobody says.
+pub const WORDS_STAY: f64 = 3.0
+/// How many words people read in a second.
+priv const READ_PACE: f64 = 4.0
+
+pub const TITLE_PLACES: [str; 9] = ["top left", "top", "top right", "left", "middle", "right", "bottom left", "bottom", "bottom right"]
+
+/// What a title with these words goes by: the first few of them.
+pub fn first_words(t: str) -> str {
+    let out: Vec<str> = []
+    for w in t.replace("\n", " ").split(" ") { if out.len() < 4 && !w.is_empty() { out.push(w.clone()) } }
+    std.text.join(out, " ")
+}
+
+// ---- What the file says.
+
+/// Where the middle of a place is, and which side of the words belongs there.
+pub fn place_named(v: std.json.Value) -> (Option<str>, f64, f64) {
+    if v.is_array() { return (.None, nth(v, 0), nth(v, 1)) }
+    let k = position_of(TITLE_PLACES, v.as_str() ?? "middle") ?? 4
+    (.Some(TITLE_PLACES[k].clone()), (k % 3).to_f64() * 0.5, 1.0 - (k / 3).to_f64() * 0.5)
+}
+
+/// Which side of its words stands where a title says.
+pub fn align_of(t: std.json.Value) -> str {
+    let own = text(t, .Null, "align")
+    if !own.is_empty() { return own }
+    let (name, x, _) = place_named(child(t, "place"))
+    if name is .None { "center" } else if x < 0.25 { "left" } else if x > 0.75 { "right" } else { "center" }
+}
+
+/// All titles of a film that is `long` seconds.
+pub fn Stage.titles_in(mut st: Stage, doc: std.json.Value, format: std.json.Value, render: std.json.Value, dir: str, a: Args, columns: u32, long: f64, mut issues: Vec<Issue>) -> Vec<Title> needs { std.sys.Fs, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, std.sys.IoError } {
+    let list = child(doc, "titles")
+    let s = child(child(format, "titles"), "items")
+    let out: Vec<Title> = []
+    for i in 0..list.len() {
+        let t = child_at(list, i)
+        let here = "titles[$i]"
+        let name = text(t, .Null, "name")
+        for x in out { if x.name == name { issues.push(Issue { path: "$here.name", message: "${quote(name)} is taken by another title" }) } }
+        let words = text(t, .Null, "text")
+        let scene = child(t, "scene")
+        if st.wanted is .Some(w) {
+            let at = moment_of(t, "at") ?? 0.0
+            if at > w.1 { continue }
+            if moment_of(t, "length") is .Some(l) && at + l < w.0 { continue }
+        }
+        if scene.is_null() == words.trim().is_empty() {
+            issues.push(Issue { path: here.clone(), message: if scene.is_null() { "needs a `text`, or a `scene` to show instead" } else { "has a `text` and a `scene`; make two titles of it" } })
+            continue
+        }
+        let at = moment_of(t, "at") ?? 0.0
+        if words.is_empty() {
+            if !scene.is_object() {
+                issues.push(Issue { path: "$here.scene", message: "expected the file of a scene, or a scene, got ${shown(scene)}" })
+                continue
+            }
+            for k in ["place", "size", "color", "font", "align", "shadow", "way", "by", "arrive"] { if t.get_view(k) is .Some(_) { issues.push(Issue { path: "$here.$k", message: "is about words; this title is a scene, so change that" }) } }
+            let settings: Vec<(str, str)> = [(k.clone(), child(render, k).encode()) for k in keys_of(render)]
+            settings.push(("transparent", "true"))
+            st.library.lending = lent_for(name)
+            let job = st.plan_once(parse(with_fields(scene, [("render", with_fields(child(scene, "render"), settings))]))?, dir, a, columns) catch { Invalid { issues: all } => {
+                for x in in_shot(name, all) { issues.push(x.clone()) }
+                continue
+            }, _ => ? }
+            let from_ = moment_of(t, "from") ?? 0.0
+            let left = job.script.duration - from_
+            let length = moment_of(t, "length") ?? (if left > 0.0 { left } else { std.f64.max(long - at, 0.0) })
+            out.push(Title { name, words: "", job: move job, at, length, from_, fade: std.f64.min(moment_of(t, "fade") ?? 0.0, length * 0.5), shadow: 0.0 })
+            continue
+        }
+        let font = text(t, s, "font")
+        let which = st.library.font(font_key(font, dir)) catch { BadFont { message } => {
+            issues.push(Issue { path: "$here.font", message: "$font $message" })
+            continue
+        }, std.sys.IoError { .. } => {
+            issues.push(Issue { path: "$here.font", message: "there is no font ${quote(font)}", suggestion: "one of ${std.text.join(FONTS.to_vec(), ", ")}, or a .ttf or .otf file" })
+            continue
+        } }
+        // Everything in heights of the picture, with nothing in its middle.
+        let wide = num(render, .Null, "width").to_f64() / num(render, .Null, "height").to_f64()
+        let unit = std.f64.min(wide, 1.0)
+        let size = real(t, s, "size") * unit
+        let edge = MARGIN * unit
+        let align = align_of(t)
+        let most = wide - 2.0 * edge
+        let set = st.library.kit.fonts[which].set(words, 0.0, LEAD, .Left, .Some(most / size))
+        let lines = std.num.max(set.widths.len(), 1).to_f64()
+        let across: f64 = 0.0
+        for w in set.widths { across = std.f64.max(across, w * size) }
+        let tall = size * (CAPITAL + LEAD * (lines - 1.0))
+        let (named, px, py) = place_named(child(t, "place"))
+        let x = if named is .Some(_) { (px - 0.5) * most } else { (px - 0.5) * wide }
+        if named is .Some(_) { x += (match align[..] { "left" => 0.0 - px, "right" => 1.0 - px, _ => 0.5 - px }) * across }
+        let y = if named is .Some(_) { (py - 0.5) * (1.0 - 2.0 * edge - tall) } else { py - 0.5 }
+        let way = text(t, s, "way")
+        let by = text(t, .Null, "by")
+        if by.is_empty() { by = if way == "fade" { "all" } else { "letter" } }
+        let arrives = if way == "fade" && by == "all" { 0.0 } else { real(t, s, "arrive") }
+        let first = y + tall * 0.5 - CAPITAL * size
+        let shape = "{\"name\": \"words\", \"shape\": \"text\", \"text\": ${quote(words.replace("{}", "{ }"))}, \"font\": ${quote(font)}, \"size\": ${number(size)}, \"align\": ${quote(align)}, \"line_height\": ${number(LEAD)}, \"wrap\": ${number(most)}, \"fill\": ${title_paint(t, s)}, \"way\": ${quote(way)}, \"by\": ${quote(by)}, \"position\": [${number(x)}, ${number(first)}]}"
+        let moves = if arrives > 0.0 { ", \"animate\": {\"meshes.words.drawing.words.shown\": {\"0s\": 0, \"${number(arrives)}s\": {\"value\": 1, \"ease\": \"linear\"}}}" } else { "" }
+        let scene = parse("{\"look\": {\"style\": \"flat\"}, \"render\": {\"width\": ${child(render, "width").encode()}, \"height\": ${child(render, "height").encode()}, \"fps\": ${child(render, "fps").encode()}, \"transparent\": true, \"shutter\": 0}, \"camera\": {\"flat\": true, \"tall\": 1, \"position\": [0, -2, 0], \"look_at\": [0, 0, 0]}, \"meshes\": {\"words\": {\"drawing\": [$shape]}}, \"objects\": [{\"name\": \"words\", \"shape\": \"words\"}]$moves}")?
+        let job = st.plan_once(scene, dir, a, columns) catch { Invalid { issues: all } => {
+            for q in all { issues.push(Issue { path: here.clone(), message: q.message.clone(), suggestion: q.suggestion.clone() }) }
+            continue
+        }, _ => ? }
+        let length = moment_of(t, "length") ?? std.f64.max(std.f64.min(WORDS_STAY, long - at), 0.1)
+        let left = x - (match align[..] { "left" => 0.0, "right" => across, _ => across * 0.5 })
+        out.push(Title {
+            name, words, job: move job, at, length, from_: 0.0, fade: std.f64.min(real(t, s, "fade"), length * 0.5), shadow: num(t, s, "shadow"), arrives
+            spot: [left / wide + 0.5, 0.5 - y - tall * 0.5, (left + across) / wide + 0.5, 0.5 - y + tall * 0.5]
+        })
+    }
+    move out
+}
+priv fn title_paint(t: std.json.Value, s: std.json.Value) -> str { if field(t, s, "color") is .Some(v) { v.encode() } else { "\"#ffffff\"" } }
+
+// ---- What one sees of it.
+
+/// How much of a title is there at `time`, if any of it is.
+pub fn Title.strength(t: Title, time: f64, fps: f64) -> Option<f32> {
+    let u = time - t.at
+    if u < -1.0e-6 || u >= t.length - 1.0e-6 { return .None }
+    if t.fade <= 0.0 { return .Some(1.0) }
+    // Of a frame, its middle counts. So neither the first nor the last is empty.
+    let half = 0.5 / fps
+    let k = std.f64.min((t.length - u - half) / t.fade, 1.0)
+    if t.arrives <= 0.0 { k = std.f64.min(k, (u + half) / t.fade) }
+    k = std.f64.clamp(k, 0.0, 1.0)
+    .Some((k * k * (3.0 - 2.0 * k)).to_f32())
+}
+
+/// The moment of its scene that shows at `time`.
+pub fn Title.moment_in(t: Title, time: f64) -> f64 {
+    if !t.job.script.moves { return 0.0 }
+    let u = std.f64.max(time - t.at, 0.0)
+    // While nothing in it changes, one picture does for all of it.
+    if t.words.is_empty() { t.job.script.since(held(t.from_ + u, t.job.script.drawings).0) } else { std.f64.min(u, t.arrives) }
+}
+
+/// How much of a shot has faded in at `time`. Nothing if all of it has.
+pub fn Montage.faded_in(r: Montage, k: u64, time: f64) -> Option<f32> {
+    let c = r.cuts[k]
+    let u = time - c.start
+    if !r.cut || c.fade <= 0.0 || u >= c.fade - 1.0e-6 { return .None }
+    .Some(std.f64.clamp((u + 0.5 / r.fps) / c.fade, 0.0, 1.0).to_f32())
+}
+
+/// Whether anything lies over or below the shot at this time.
+pub fn Montage.is_overlaid(r: Montage, k: u64, time: f64) -> bool {
+    for t in r.titles { if t.strength(time, r.fps) is .Some(_) { return true } }
+    r.faded_in(k, time) is .Some(_)
+}
+
+/// The picture `old` with so much of the new one over it. Without an old one, it comes out of black.
+pub fn fade_over(mut px: Vec<u8>, old: [u8], much: f32) needs { std.tasks.Tasks } {
+    let m = (std.f32.clamp(much, 0.0, 1.0) * 256.0 + 0.5).to_u32()
+    std.tasks.par_for_chunks_mut(mut px, 1 << 16) { c, out =>
+        let first = c * (1 << 16)
+        let k: u64 = 0
+        while k < out.len() {
+            let at = first + k
+            let (a, b) = (out[k + 3].to_u32() * m, if old.len() == 0 { 255 * (256 - m) } else { old[at + 3].to_u32() * (256 - m) })
+            // Of something see-through, the colour counts for less.
+            let all = a + b
+            for i in 0u64..3 {
+                let under = if old.len() == 0 { 0u32 } else { old[at + i].to_u32() }
+                out[k + i] = if all == 0 { 0 } else { ((out[k + i].to_u32() * a + under * b + all / 2) / all).to_u8() }
+            }
+            out[k + 3] = ((all + 128) / 256).to_u8()
+            k += 4
+        }
+    }
+}
+
+/// Puts a stamp on a picture that is `across` pixels wide.
+pub fn Stamp.press(s: Stamp, mut px: Vec<u8>, across: u32, much: f32) needs { std.tasks.Tasks } {
+    if s.wide == 0 || s.tall == 0 { return }
+    let row = across.to_u64() * 4
+    let m = std.f32.clamp(much, 0.0, 1.0) / 255.0
+    std.tasks.par_for_chunks_mut(mut px, row) { y, out =>
+        if y >= s.y.to_u64() && y < (s.y + s.tall).to_u64() {
+            let from_ = (y - s.y.to_u64()) * s.wide.to_u64() * 4
+            for x in 0..s.wide.to_u64() {
+                let q = from_ + x * 4
+                let a = s.pixels[q + 3].to_f32() * m
+                if a <= 0.0 { continue }
+                let p = (s.x.to_u64() + x) * 4
+                let below = out[p + 3].to_f32() / 255.0 * (1.0 - a)
+                for i in 0u64..3 { out[p + i] = ((s.pixels[q + i].to_f32() * a + out[p + i].to_f32() * below) / (a + below) + 0.5).to_u8() }
+                out[p + 3] = ((a + below) * 255.0 + 0.5).to_u8()
+            }
+        }
+    }
+}
+
+/// What there is on a see-through picture, with a soft shadow that reaches `reach` pixels.
+pub fn stamp_of(px: [u8], wide: u32, tall: u32, shadow: f32, reach: f32) -> Stamp needs { std.tasks.Tasks } {
+    let (w, h) = (wide.to_u64(), tall.to_u64())
+    let bands: Vec<u64> = [b for b in 0..(h + 31) / 32]
+    let found = std.tasks.par_map(bands) { b =>
+        let (x0, y0, x1, y1) = (w, h, 0u64, 0u64)
+        for y in b * 32..std.num.min(b * 32 + 32, h) { for x in 0..w { if px[(y * w + x) * 4 + 3] > 0 {
+            x0 = std.num.min(x0, x)
+            x1 = std.num.max(x1, x + 1)
+            y0 = std.num.min(y0, y)
+            y1 = y + 1
+        } } }
+        (x0, y0, x1, y1)
+    }
+    let (x0, y0, x1, y1) = (w, h, 0u64, 0u64)
+    for f in found {
+        x0 = std.num.min(x0, f.0)
+        y0 = std.num.min(y0, f.1)
+        x1 = std.num.max(x1, f.2)
+        y1 = std.num.max(y1, f.3)
+    }
+    if x1 <= x0 { return Stamp { x: 0, y: 0, wide: 0, tall: 0, pixels: [] } }
+    let r = if shadow > 0.0 { std.num.max((reach + 0.5).to_u64(), 1) } else { 0 }
+    let drop = r / 3
+    let more = r * 3 + drop
+    x0 -= std.num.min(x0, more)
+    y0 -= std.num.min(y0, more)
+    x1 = std.num.min(x1 + more, w)
+    y1 = std.num.min(y1 + more, h)
+    let (sw, sh) = (x1 - x0, y1 - y0)
+    let out: Vec<u8> = Vec.with_capacity(sw * sh * 4)
+    for y in y0..y1 { for k in (y * w + x0) * 4..(y * w + x1) * 4 { out.push(px[k]) } }
+    if r > 0 {
+        let dark: Vec<f32> = Vec.filled(sw * sh, 0.0)
+        for y in drop..sh { for x in 0..sw { dark[y * sw + x] = out[((y - drop) * sw + x) * 4 + 3].to_f32() / 255.0 } }
+        for _ in 0u64..3 {
+            dark = smeared(dark, sw, sh, r, 1, sw)
+            dark = smeared(dark, sh, sw, r, sw, 1)
+        }
+        for k in 0..sw * sh {
+            let a = out[k * 4 + 3].to_f32() / 255.0
+            // Thin letters would hardly throw any, so it is darker than it would be.
+            let s = std.f32.min(dark[k] * 1.8, 1.0) * shadow * (1.0 - a)
+            if s <= 0.0 { continue }
+            for i in 0u64..3 { out[k * 4 + i] = (out[k * 4 + i].to_f32() * a / (a + s) + 0.5).to_u8() }
+            out[k * 4 + 3] = ((a + s) * 255.0 + 0.5).to_u8()
+        }
+    }
+    Stamp { x: x0.to_u32(), y: y0.to_u32(), wide: sw.to_u32(), tall: sh.to_u32(), pixels: move out }
+}
+
+/// The middle of so many on each side, along lines of `n` that are `line` apart.
+priv fn smeared(v: [f32], n: u64, lines: u64, r: u64, step: u64, line: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(v.len(), 0.0)
+    let share = 1.0 / (2 * r + 1).to_f32()
+    for l in 0..lines {
+        let sum: f32 = 0.0
+        for k in 0..std.num.min(r, n) { sum += v[l * line + k * step] }
+        for k in 0..n {
+            if k + r < n { sum += v[l * line + (k + r) * step] }
+            if k > r { sum -= v[l * line + (k - r - 1) * step] }
+            out[l * line + k * step] = std.f32.max(sum * share, 0.0)
+        }
+    }
+    move out
+}
+
+/// Has a job make the same part of the picture, in the same size, as another.
+priv fn Job.as_wide_as(mut j: Job, like: Job) {
+    j.width = like.width
+    j.height = like.height
+    j.crop = like.crop
+    j.coarse = 4
+    j.raw = false
+}
+
+/// What a title looks like at `time`. It is only made again if it moves.
+pub fn Stage.stamp(mut st: Stage, mut t: Title, like: Job, time: f64) needs { Gpu, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    let now = t.moment_in(time)
+    if t.kept is .Some(k) && k.0 == now { return }
+    while !t.coming.is_empty() {
+        let next = t.coming.remove(0) catch { std.NotFound { .. } => break }
+        if next.0 == now {
+            t.kept = .Some(move next)
+            return
+        }
+    }
+    while !t.asked.is_empty() {
+        let next = t.asked.remove(0) catch { std.NotFound { .. } => break }
+        let (then, s) = move next
+        let s = move s
+        let made = s.done()?
+        if then == now {
+            t.kept = .Some((now, move made))
+            return
+        }
+    }
+    t.kept = .Some((now, st.new_stamp(mut t, like, now)?))
+}
+
+/// Has the GPU make what the titles will look like in the frames from `first` on, if it isn't known for one of the next few. Between a
+/// title that moves and the shot below it the GPU gets another scene each time, so this happens about once a second and not at every
+/// frame. It doesn't wait for them, or the GPU would run dry before it gets the next frame.
+pub fn Stage.stamps_ahead(mut st: Stage, mut r: Montage, first: u64, like: Job) needs { Gpu, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    let time = first.to_f64() / r.fps
+    for t in 0..r.titles.len() { if !r.titles[t].asked.is_empty() && time >= r.titles[t].at + r.titles[t].length { r.titles[t].drop_asked()? } }
+    let missing = false
+    for i in first..std.num.min(first + STAMPS_EARLY, r.frames) {
+        let at = i.to_f64() / r.fps
+        for t in r.titles { if t.strength(at, r.fps) is .Some(_) && !t.has(t.moment_in(at)) { missing = true } }
+    }
+    if !missing { return }
+    let last = std.num.min(first + (r.fps * AHEAD_SECONDS).to_u64() + 1, r.frames)
+    // Letters that come one by one are another drawing at every moment, and those are made side by side.
+    let of_film = std.mem.take(mut st.drafts)
+    let drafts: Vec<Draft> = []
+    let many: u64 = 0
+    for k in 0..r.titles.len() {
+        let times: Vec<f64> = []
+        for i in first..last {
+            let at = i.to_f64() / r.fps
+            if many + times.len() >= AHEAD { break }
+            if r.titles[k].strength(at, r.fps) is .None { continue }
+            let now = r.titles[k].moment_in(at)
+            if !r.titles[k].has(now) && (times.is_empty() || times[times.len() - 1] != now) { times.push(now) }
+        }
+        many += times.len()
+        if times.len() < 2 { continue }
+        r.titles[k].job.read = []
+        let _ = r.titles[k].job.read_ahead(times)
+        st.draw_ahead(r.titles[k].job.read)
+        while !st.drafts.is_empty() {
+            let d = st.drafts.pop() ?? break
+            drafts.push(move d)
+        }
+    }
+    st.drafts = move drafts
+    // What is kept of one is no larger than the words, so what counts is how many. Each stop for them keeps the GPU from the film.
+    let made: u64 = 0
+    for i in first..last {
+        let at = i.to_f64() / r.fps
+        for k in 0..r.titles.len() {
+            if r.titles[k].strength(at, r.fps) is .None { continue }
+            let now = r.titles[k].moment_in(at)
+            if r.titles[k].has(now) { continue }
+            r.land_until(STAMPS_AT_ONCE - 1)?
+            let s = st.begin_stamp(mut r.titles[k], like, now, true)?
+            s.number = r.stamped
+            r.stamped += 1
+            r.titles[k].asked.push((now, move s))
+            made += 1
+        }
+        if made >= AHEAD { break }
+    }
+    for k in 0..r.titles.len() { r.titles[k].job.read = [] }
+    st.drafts = move of_film
+}
+/// How many of them the GPU may have at once, and how many frames before one is needed it gets them.
+priv const STAMPS_AT_ONCE: u64 = 6
+priv const STAMPS_EARLY: u64 = 4
+
+/// Waits for the stamps that were asked for first, until no more than so many are left.
+priv fn Montage.land_until(mut r: Montage, left: u64) needs { Gpu, std.tasks.Tasks } fails { GpuError } {
+    while true {
+        let n: u64 = 0
+        let first: Option<(u64, u64)> = .None
+        for k in 0..r.titles.len() {
+            n += r.titles[k].asked.len()
+            if r.titles[k].asked.is_empty() { continue }
+            let number = r.titles[k].asked[0].1.number
+            if first is .None || (first is .Some(f) && number < f.0) { first = .Some((number, k)) }
+        }
+        if n <= left { return }
+        let (_, k) = first ?? return
+        let next = r.titles[k].asked.remove(0) catch { std.NotFound { .. } => return }
+        let (now, s) = move next
+        let s = move s
+        r.titles[k].coming.push((now, s.done()?))
+    }
+}
+/// Has the GPU done with all of them, which it has to be before anyone makes another film.
+pub fn Montage.land(mut r: Montage) needs { Gpu, std.tasks.Tasks } fails { GpuError } { r.land_until(0)? }
+priv fn Title.drop_asked(mut t: Title) needs { Gpu, std.tasks.Tasks } fails { GpuError } {
+    while !t.asked.is_empty() {
+        let next = t.asked.remove(0) catch { std.NotFound { .. } => return }
+        let (_, s) = move next
+        let s = move s
+        let _ = s.done()?
+    }
+}
+
+/// A stamp that the GPU may still be at.
+pub struct Stamping {
+    /// Which one it was.
+    number: u64 = 0
+    job: Job
+    picture: Picture
+    shadow: f32
+    reach: f32
+    /// Where its part of the picture begins.
+    at: (u32, u32)
+}
+priv fn Stamping.done(mut a: Stamping) -> Stamp needs { Gpu, std.tasks.Tasks } fails { GpuError } {
+    if a.picture.coming is .Some(_) {
+        a.picture.arrive(a.job)?
+        a.job.trim(mut a.picture)
+    }
+    let (w, h) = a.job.size()
+    let out = stamp_of(a.picture.pixels, w, h, a.shadow, a.reach)
+    out.x += a.at.0
+    out.y += a.at.1
+    move out
+}
+priv fn Title.has(t: Title, now: f64) -> bool {
+    if t.kept is .Some(k) && k.0 == now { return true }
+    for c in t.coming { if c.0 == now { return true } }
+    for c in t.asked { if c.0 == now { return true } }
+    false
+}
+
+priv fn Stage.new_stamp(mut st: Stage, mut t: Title, like: Job, now: f64) -> Stamp needs { Gpu, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    let a = st.begin_stamp(mut t, like, now, false)?
+    a.done()?
+}
+/// Starts on one, which others may follow before it is done if it is `soon`.
+priv fn Stage.begin_stamp(mut st: Stage, mut t: Title, like: Job, now: f64, soon: bool) -> Stamping needs { Gpu, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    t.job.as_wide_as(like)
+    // A plain picture has a background, and words are nothing to wait for.
+    t.job.quality = if like.quality == .Solid { .Draft } else { like.quality }
+    if !t.settled {
+        t.settled = true
+        st.settle_exposure(mut t.job, t.from_, t.length)?
+        st.settle_colors(mut t.job, t.from_, t.length)?
+    }
+    // The words are as tall as the size says of the whole picture, of which this can be a part.
+    let closer = if t.job.crop is .Some(c) { c.closer } else { 1.0 }
+    let reach = letter_size(t) * t.job.height.to_f32() * closer * 0.09
+    // Mostly there is nothing but a line of words, and only that has to be made.
+    let part: Option<Crop> = if like.crop is .None { st.paint_in(t.job, now, 4.0 + reach * 4.0)? } else { .None }
+    if part is .Some(c) { t.job.crop = .Some(c) }
+    t.job.blind = true
+    // It has a light of its own.
+    let around = st.around
+    st.around = .None
+    t.job.soon = soon
+    let p = st.take(t.job, now)?
+    t.job.soon = false
+    // Plain paint asks for none, and leaves the film its own.
+    if st.around is .None { st.around = around } else {
+        if around is .Some(_) { st.set_aside = around }
+        st.around = .None
+    }
+    Stamping { job: t.job.twin(), picture: move p, shadow: t.shadow, reach, at: if part is .Some(c) { (c.x0, c.y0) } else { (0, 0) } }
+}
+/// How large its letters are, in heights of the picture.
+priv fn letter_size(t: Title) -> f32 {
+    let shape = child_at(child(child(child(t.job.script.doc, "meshes"), "words"), "drawing"), 0)
+    num(shape, .Null, "size")
+}
+
+/// What one sees of a title in a picture.
+@derive(std.Json)
+pub struct TitleSeen {
+    name: str
+    /// How much of it has faded in, from 0 to 1.
+    opacity: f64
+    /// Which pixels it covers, with its shadow: left, top, right and bottom.
+    screen: Vec<u32>
+}
+
+/// Makes the finished picture of a shot into that of the film at `time`: over the one before it as long as it fades in, and
+/// with the titles on it. `below` is the picture under it, if someone has that already.
+pub fn Stage.overlay(mut st: Stage, mut r: Montage, k: u64, time: f64, like: Job, below: Option<Vec<u8>>, mut px: Vec<u8>) -> Vec<TitleSeen> needs { Gpu, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    if r.faded_in(k, time) is .Some(much) {
+        let old: Vec<u8> = if below is .Some(b) { b.clone() } else if k == 0 || r.cuts[k - 1].black { [] } else {
+            st.settle(mut r.cuts[k - 1])?
+            r.cuts[k - 1].job.as_wide_as(like)
+            r.cuts[k - 1].job.quality = like.quality
+            r.cuts[k - 1].job.solid = like.solid
+            st.take(r.cuts[k - 1].job, r.cuts[k - 1].from_ + time - r.cuts[k - 1].start)?.pixels
+        }
+        fade_over(mut px, old, much)
+    }
+    let seen: Vec<TitleSeen> = []
+    let across = like.size().0
+    for i in 0..r.titles.len() {
+        let much = r.titles[i].strength(time, r.fps) ?? continue
+        st.stamp(mut r.titles[i], like, time)?
+        if r.titles[i].kept is .Some(s) {
+            s.1.press(mut px, across, much)
+            seen.push(TitleSeen { name: r.titles[i].name.clone(), opacity: short(much), screen: if s.1.wide == 0 { [] } else { [s.1.x, s.1.y, s.1.x + s.1.wide - 1, s.1.y + s.1.tall - 1] } })
+        }
+    }
+    move seen
+}
+
+/// Puts the titles on a picture that `Picture.meet` left with the GPU.
+pub fn Stage.overlay_there(mut st: Stage, mut r: Montage, time: f64, like: Job, number: u32) needs { Gpu, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    for i in 0..r.titles.len() {
+        let much = r.titles[i].strength(time, r.fps) ?? continue
+        st.stamp(mut r.titles[i], like, time)?
+        if r.titles[i].kept is .Some(s) { if s.1.wide > 0 { Gpu.press(number, s.1.pixels, s.1.x, s.1.y, s.1.wide, s.1.tall, like.size().0, much) } }
+    }
+}
+
+/// Makes what goes on below shot `k` while that fades in, from frame `first` on. All at once, so that the denoiser which
+/// remembers earlier frames has only one picture to follow, and that of the shot before if it just showed.
+pub fn Stage.run_out(mut st: Stage, mut r: Montage, k: u64, first: u64, like: Job) needs { Gpu, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { GpuError, BadMesh, image.Error, std.sys.IoError } {
+    let out = Tail { cut: k, first, frames: [] }
+    if k > 0 && !r.cuts[k - 1].black {
+        st.settle(mut r.cuts[k - 1])?
+        r.cuts[k - 1].job.as_wide_as(like)
+        let last: Vec<u8> = []
+        let i = first
+        let many = r.cuts[k].first + r.cuts[k].frames - first
+        if (r.cuts[k].fade * r.fps).to_u64() + 2 < many { many = (r.cuts[k].fade * r.fps).to_u64() + 2 }
+        if like.quality == .Fast && many * like.width.to_u64() * like.height.to_u64() * 4 <= PLAIN_TAIL {
+            // The GPU goes on with the next ones while these are on their way.
+            out.plain = true
+            let before = r.cuts[k - 1]
+            let times: Vec<f64> = [before.from_ + n.to_f64() / r.fps - before.start for n in first..first + many if r.faded_in(k, n.to_f64() / r.fps) is .Some(_)]
+            r.cuts[k - 1].job.soon = true
+            defer r.cuts[k - 1].job.soon = false
+            let coming: Vec<Picture> = []
+            for n in 0..times.len() {
+                r.cuts[k - 1].job.frame = .Some(first + n)
+                if r.cuts[k - 1].job.read_ahead(times[n..]) { st.draw_ahead(r.cuts[k - 1].job.read) }
+                if coming.len() >= 3 {
+                    let p = coming.remove(0) ?? break
+                    out.frames.push(p.landed(r.cuts[k - 1].job)?)
+                }
+                coming.push(st.take(r.cuts[k - 1].job, times[n])?)
+            }
+            while !coming.is_empty() {
+                let p = coming.remove(0) ?? break
+                out.frames.push(p.landed(r.cuts[k - 1].job)?)
+            }
+            r.cuts[k - 1].job.read = []
+        } else {
+            while i < r.cuts[k].first + r.cuts[k].frames && r.faded_in(k, i.to_f64() / r.fps) is .Some(_) {
+                r.cuts[k - 1].job.frame = .Some(i)
+                let time = r.cuts[k - 1].from_ + i.to_f64() / r.fps - r.cuts[k - 1].start
+                if last.is_empty() { last = st.take(r.cuts[k - 1].job, time)?.pixels } else {
+                    let (p, data) = st.while_encoding(r.cuts[k - 1].job, time, last)?
+                    out.frames.push(move data)
+                    last = move p.pixels
+                }
+                i += 1
+            }
+        }
+        if last.len() > 0 { out.frames.push(image.png_encode(image.Image { w: like.width, h: like.height, pixels: move last })?) }
+    }
+    r.tail = .Some(move out)
+}
+
+/// The picture below shot `k` at frame `i`, out of what `run_out` made.
+pub fn Montage.below(r: Montage, k: u64, i: u64) -> Option<Vec<u8>> fails { image.Error } {
+    let .Some(t) = r.tail else { return .None }
+    if t.cut != k || i < t.first { return .None }
+    // Nothing is below the first one, or a black one.
+    if t.frames.is_empty() { return .Some([]) }
+    if i - t.first >= t.frames.len() { return .None }
+    if t.plain { return .Some(t.frames[i - t.first].clone()) }
+    .Some(image.decode(t.frames[i - t.first], image.Caps { max_pixels: 1 << 28 })?.pixels)
+}
+
+// ---- What there is to say about it.
+
+@derive(std.Json)
+pub struct TitleReport {
+    name: str
+    at: f64, length: f64
+    /// Where its words are, once all are there, as shares of the picture: left, top, right and bottom.
+    @std.Json(omit_empty: true)
+    spot: Vec<f64>
+}
+
+pub fn Montage.titles_told(r: Montage) -> Vec<TitleReport> { [TitleReport { name: t.name.clone(), at: short(t.at.to_f32()), length: short(t.length.to_f32()), spot: [short(x.to_f32()) for x in t.spot] } for t in r.titles if !t.caption] }
+
+/// What may be wrong with the titles.
+pub fn Montage.title_warnings(r: Montage, mut out: Vec<str>) {
+    for i in 0..r.titles.len() {
+        let t = r.titles[i]
+        if t.caption { continue }
+        let who = "the title ${quote(t.name)}"
+        if t.at >= r.duration {
+            out.push("$who begins at ${number(short(t.at.to_f32()))} s, when the film is over; that is ${number(short(r.duration.to_f32()))} s long")
+            continue
+        }
+        let there = std.f64.min(t.length, r.duration - t.at)
+        if t.words.is_empty() { continue }
+        let many = 0.0f64
+        for w in t.words.replace("\n", " ").split(" ") { if !w.is_empty() { many += 1.0 } }
+        let needs_ = std.f64.max(many / READ_PACE, 0.8) + t.arrives * 0.5
+        if there + 0.05 < needs_ { out.push("$who is there for ${number(short(there.to_f32()))} s, and nobody reads it that fast: give it ${number(std.f64.ceil(needs_ * 10.0) / 10.0)} s") }
+        if t.spot[0] < -0.001 || t.spot[1] < -0.001 || t.spot[2] > 1.001 || t.spot[3] > 1.001 { out.push("$who doesn't fit in the picture: make it smaller, or put it elsewhere") }
+        for b in r.titles[..i] {
+            if b.words.is_empty() || b.at + b.length <= t.at || t.at + t.length <= b.at { continue }
+            if b.spot[0] < t.spot[2] && t.spot[0] < b.spot[2] && b.spot[1] < t.spot[3] && t.spot[1] < b.spot[3] { out.push("$who lies on ${quote(b.name)}, which is still there") }
+        }
+    }
+}

@@ -1,0 +1,31 @@
+name: Blood
+description: Installs Blood, with what it compiled last time.
+inputs:
+  job:
+    description: Jobs that compile different things each keep their own.
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache/restore@v5
+      with:
+        path: |
+          .blood
+          ~/.cache/blood
+        key: blood-${{ env.BLOOD }}-${{ runner.os }}-${{ inputs.job }}-${{ github.sha }}
+        restore-keys: |
+          blood-${{ env.BLOOD }}-${{ runner.os }}-${{ inputs.job }}-
+          blood-${{ env.BLOOD }}-${{ runner.os }}-
+    - shell: bash
+      run: |
+        case $RUNNER_OS in
+          Linux) kind=linux-x86_64 sum=84c56ebaf9043debfb346ecb1e1463bfe58f95ad533884f2b26b890d7d7d91c7 ;;
+          macOS) kind=macos-arm64 sum=37dc883a2d77a5331526331da3afc10ed796ebaae739c5d676e05614f3cd4d92 ;;
+        esac
+        cd "$RUNNER_TEMP"
+        curl -fsSL --retry 3 -o blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-$kind.tar.gz"
+        echo "$sum  blood.tar.gz" | shasum -a 256 -c
+        mkdir blood && tar xzf blood.tar.gz -C blood
+        echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+    - shell: bash
+      run: blood pkg fetch

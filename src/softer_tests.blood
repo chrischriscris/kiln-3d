@@ -1,0 +1,53 @@
+namespace kiln
+
+const SOFT_ROW: str = r##"{"materials": {"m": {"color": "#a8452f"}, "g": {"transmission": 1}}, "objects": [
+    {"name": "row", "shape": "box", "material": "m", "scale": [0.2, 0.1, 0.1], "repeat": {"count": [6, 1, 1], "spacing": [0.3, 0, 0]}},
+    {"name": "can", "shape": "cylinder", "material": "m", "scale": 3},
+    {"name": "pane", "shape": "box", "material": "g"}, {"name": "ball", "shape": "sphere", "material": "m"}]}"##
+
+priv fn stood_in(doc: std.json.Value) -> Vec<Instance> needs { std.sys.Fs, std.tasks.Tasks } fails { Invalid, BadMesh, std.sys.IoError } {
+    let st = Stage {}
+    let script = open_script(doc, ".", mut st.library)?
+    st.pose(script.at(0.0))?.instances
+}
+
+test "copies differ in colour, and always in the same way" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let doc = parse(SOFT_ROW)?
+        let all = stood_in(doc)?
+        let shades: Vec<u32> = [x.flags >> OWN_TINT for x in all if x.object == 0]
+        assert shades.len() == 6
+        for i in 0..6 { for k in 0..i { assert shades[i] != shades[k] } }
+        // Within what `vary` allows, and never the 0 that stands for none.
+        for x in shades { for b in [x & 255, x >> 8] { assert b >= 128 - 45 && b <= 128 + 45 } }
+        for x in all { if x.object > 0 { assert x.flags >> OWN_TINT == 0 } }
+        // Other things that come before it change nothing.
+        let row = if child(doc, "objects").at_view(0) is .Some(x) { x.encode() } else { "" }
+        let more = stood_in(assign(doc, "objects=[{\"name\": \"new\", \"shape\": \"sphere\", \"material\": \"m\"}, $row]")?)?
+        assert [x.flags >> OWN_TINT for x in more if x.object == 1] == shades
+        for change in ["objects.row.repeat.vary=0", "look.style=cel", "materials.m.emission_strength=2"] {
+            let changed = assign(doc, change)?
+            if change.contains("emission") { changed = assign(changed, "materials.m.emission=#ffffff")? }
+            for x in stood_in(changed)? { assert x.flags >> OWN_TINT == 0 }
+        }
+    }
+}
+
+test "edges go by the size, and can be sharp" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let doc = parse(SOFT_ROW)?
+        let wide = widths(stood_in(doc)?)
+        assert (wide[0] - 0.004).abs() < 1.0e-6 && (wide[1] - 0.02).abs() < 1.0e-6 && wide[2] == 0.0 && wide[3] == 0.0
+        assert widths(stood_in(assign(doc, "objects.row.edges=0")?)?)[0] == 0.0
+        // No wider than there is room for.
+        assert (widths(stood_in(assign(doc, "objects.row.edges=5")?)?)[0] - 0.05).abs() < 1.0e-6
+        assert widths(stood_in(assign(doc, "look.style=cel")?)?)[1] == 0.0
+    }
+}
+
+/// How wide the edges of each object are.
+priv fn widths(all: [Instance]) -> Vec<f32> {
+    let out: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+    for x in all { if x.flags & (BOXY | BARREL) != 0 { out[x.object.to_u64()] = std.f32.from_bits(x.paint) } }
+    move out
+}

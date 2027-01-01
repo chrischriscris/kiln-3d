@@ -1,0 +1,747 @@
+/// Inside a drawing: one shape of it in hand, with its points, its colours, and its place among the others.
+namespace kiln
+
+/// Rows of the card of one shape.
+pub const ROW_INNER: u32 = 50
+pub const ROW_FILL: u32 = 55
+pub const ROW_LINE: u32 = 56
+pub const ROW_WIDE: u32 = 57
+pub const ROW_SOLID: u32 = 58
+pub const ROW_PAINT: u32 = 59
+pub const ROW_FRONT: u32 = 60
+pub const ROW_BEHIND: u32 = 61
+pub const ROW_KNOTS: u32 = 62
+
+/// How a dot looks: a point, the one that is picked, a handle, a joint, one that a limb hangs from, the point that
+/// something turns around, and a picked joint.
+pub const DOT_POINT: u32 = 0
+pub const DOT_PICKED: u32 = 1
+pub const DOT_HANDLE: u32 = 2
+pub const DOT_JOINT: u32 = 3
+pub const DOT_END: u32 = 4
+pub const DOT_PIVOT: u32 = 5
+pub const DOT_JOINT_PICKED: u32 = 6
+/// One that is behind the thing.
+pub const DOT_FAR: u32 = 7
+
+/// How near one has to be to a dot, and to the line of a shape, in points.
+const NEAR_DOT: f32 = 11.0
+const NEAR_LINE: f32 = 6.0
+
+/// What a dot in the picture stands for.
+@derive(Copy, Eq)
+pub enum Means {
+    OfLine { knot: Nub }
+    /// Of the box around a shape: left or right, and bottom or top.
+    Corner { right: bool, top: bool }
+    Pivot
+    /// Of a figure, by its number among those that show.
+    Joint { i: u64 }
+    /// Of a part of a model: one of its sides, a point of its outline or its line, and how thick it is at one of those.
+    Side { axis: u64, far: bool }
+    Spot { i: u64 }
+    Thick { i: u64 }
+}
+
+@derive(Copy)
+pub struct Dot { x: f32, y: f32, look: u32, means: Means }
+
+/// A shape as it is right now, and where that is.
+pub struct Cutting {
+    mesh: str
+    name: str
+    kind: str
+    fields: std.json.Value
+    /// From its own lines to the drawing, and from the drawing to the scene.
+    to: Flat
+    here: math.Transform
+    /// Its own lines, if hands can change them, and the box around it.
+    traces: Vec<Trace> = []
+    lo: Pt = pt(0.0, 0.0)
+    hi: Pt = pt(0.0, 0.0)
+    places: u32 = 3
+}
+
+/// What a drag does to a shape.
+@derive(Copy, Eq)
+pub enum Doing { Shift, Turn, Size, Dot { means: Means } }
+
+pub struct ShapePull { cut: Cutting, doing: Doing, start: Pt, angle: f64 = 0.0, last: f64 = 0.0 }
+
+/// Whether there is something to get at in a thing: shapes in a drawing, or joints.
+pub fn Showing.has_shapes(s: Showing, i: u64) -> bool { drawing_of(s.plain, s.world.things[i].name) is .Some(_) }
+pub fn Showing.has_bones(s: Showing, i: u64) -> bool { if s.model_at(i) is .Some(m) { s.stage.library.models[m].bones.len() > 1 && s.stage.library.models[m].bones.len() < 600 } else { false } }
+pub fn Showing.model_at(s: Showing, i: u64) -> Option<u64> { if s.scene.objects[i].shape is .File(f) { s.scene.files[f].model } else { .None } }
+
+pub fn Showing.is_inside(s: Showing) -> bool { if s.touch is .Some(t) { t.inside } else { false } }
+/// The shape or the bone in hand, or nothing.
+pub fn Showing.part(s: Showing) -> str { if s.touch is .Some(t) { if t.inside { t.part.clone() } else { "" } } else { "" } }
+/// Whether joints are in hand, and not shapes.
+pub fn Showing.poses(s: Showing) -> bool { if s.touch is .Some(t) { t.inside && t.bones } else { false } }
+
+pub fn Showing.pick_part(mut s: Showing, part: str, knot: Option<Nub>) {
+    if s.touch.take() is .Some(t) {
+        let t = move t
+        t.part = part.clone()
+        t.knot = knot
+        s.touch = .Some(move t)
+    }
+    s.marked = false
+    s.course.told = ""
+    s.stir()
+}
+
+/// Goes into the touched thing, or out of it again.
+pub fn Showing.step_inside(mut s: Showing, yes: bool, bones: bool) needs { Window } {
+    if s.touch.take() is .Some(t) {
+        let t = move t
+        t.inside = yes
+        t.bones = yes && bones
+        t.part = ""
+        t.knot = .None
+        s.touch = .Some(move t)
+    }
+    s.course.picked = ""
+    s.hide_card()
+    s.unmark()
+    s.stir()
+}
+
+// ---- The shapes, as they are.
+
+/// The drawing of a thing as it shows.
+priv fn Showing.drawing_now(s: Showing, i: u64) -> std.json.Value {
+    if s.scene.objects[i].shape is .File(f) && s.scene.files[f].drawing is .Some(d) { return d.clone() }
+    let doc = s.as_shown()
+    child(child(doc, "meshes"), text(object_of(doc, s.world.things[i].name), .Null, "shape"))
+}
+
+/// Everything one sees of a drawing, and where the drawing is.
+priv fn Showing.sketched(mut s: Showing, i: u64) -> (std.json.Value, Vec<Ink>, math.Transform) needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let def = s.drawing_now(i)
+    let none: Vec<Issue> = []
+    let sticks = read_sticks(def, "", mut none)
+    let inks = sketch(def, s.stage.library.kit, s.stage.library.photos, keys_of(child(s.plain, "materials")), s.dir, sticks)
+    let past = s.scene.past.len()
+    let here = s.stage.spot(s.scene, past, i)?.sized(s.scene.objects[i].scale)
+    (def, inks, here)
+}
+
+/// How a bone has moved what is on it, in the drawing.
+pub fn Showing.carried(mut s: Showing, i: u64, bone: str) -> math.Transform needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let .Some(m) = s.model_at(i) else { return math.Transform.IDENTITY }
+    let .Some(k) = s.stage.library.models[m].bone(bone) else { return math.Transform.IDENTITY }
+    if bone.is_empty() { return math.Transform.IDENTITY }
+    let past = s.scene.past.len()
+    let q = s.stage.strike_pose(s.scene, past, i, m)?
+    let pose = s.stage.struck[q].pose[k]
+    let rest = s.stage.library.models[m].rest[k]
+    if rest.try_inverse() is .Some(back) { pose.mul(back) } else { math.Transform.IDENTITY }
+}
+
+/// The bone that an ink goes with, by name.
+priv fn bone_of(def: std.json.Value, ink: Ink) -> str {
+    let none: Vec<Issue> = []
+    let sticks = read_sticks(def, "", mut none)
+    if ink.bone is .Some(b) && b < sticks.len() { sticks[b].name.clone() } else { "" }
+}
+
+/// Where a pointer meets a drawing.
+pub fn to_paper(p: Params, x: f32, y: f32, here: math.Transform) -> Option<Pt> {
+    let .Some(back) = here.try_inverse() else { return .None }
+    let .Some(m) = meets(p, x, y, here.translation, here.y_axis.normalize_or_zero()) else { return .None }
+    let q = back.transform_point3(m)
+    .Some(pt(q.x.to_f64(), q.z.to_f64()))
+}
+pub fn off_paper(p: Params, at: Pt, here: math.Transform) -> Option<(f32, f32)> { place_of(p, here.transform_point3(v3(at.x.to_f32(), 0.0, at.y.to_f32()))) }
+
+/// How long a point of the screen is on a drawing.
+pub fn point_on(p: Params, density: f32, height: u32, here: math.Transform) -> f64 {
+    let at = here.translation
+    let far = if p.flat != 0 { 1.0f32 } else { std.f32.max(at.sub(p.cam_pos).dot(p.cam_fwd) / std.f32.max(p.cam_fwd.dot(p.cam_fwd), 1.0e-9), 1.0e-4) }
+    let k = std.f32.max((here.x_axis.length() + here.z_axis.length()) * 0.5, 1.0e-6)
+    (2.0 * p.cam_up.length() * far * density / height.to_f32() / k).to_f64()
+}
+
+/// The shape of a drawing that is under a pointer, the one in front if there are several.
+priv fn Showing.shape_under(mut s: Showing, i: u64, x: f32, y: f32, now: u64) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let p = s.params(s.view(now), s.width, s.height)
+    let (def, inks, here) = s.sketched(i)?
+    let list = shapes_of(def)
+    let beside: Option<u64> = .None
+    let near: f64 = 1.0e300
+    for b in 0..inks.len() {
+        let k = inks[inks.len() - 1 - b]
+        let there = here.mul(s.carried(i, bone_of(def, k))?)
+        let .Some(q) = to_paper(p, x, y, there) else { continue }
+        let cut = false
+        for r in k.inside { if !encloses(r.lines, r.odd, q) { cut = true } }
+        for r in k.outside { if encloses(r.lines, r.odd, q) { cut = true } }
+        if cut { continue }
+        if encloses(k.lines, k.odd, q) { return if list.at_view(k.shape) is .Some(o) { .Some(text(o, .Null, "name")) } else { .None } }
+        let d = off_lines(k.lines, q) / point_on(p, s.density, s.height, there)
+        if d < near {
+            near = d
+            beside = .Some(k.shape)
+        }
+    }
+    if near < NEAR_LINE.to_f64() && beside is .Some(k) && list.at_view(k) is .Some(o) { .Some(text(o, .Null, "name")) } else { .None }
+}
+
+/// The shape in hand, if there is one.
+pub fn Showing.cutting(mut s: Showing) -> Option<Cutting> needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let part = s.part()
+    if part.is_empty() || s.poses() { return .None }
+    let .Some(i) = s.touched() else { return .None }
+    let (def, inks, here) = s.sketched(i)?
+    let list = shapes_of(def)
+    let manual = s.stage.library.kit.manual.clone()
+    for k in 0..list.len() {
+        let .Some(o) = list.at_view(k) else { continue }
+        if text(o, .Null, "name") != part { continue }
+        let kind = text(o, .Null, "shape")
+        let to = placed_in(o, manual)
+        let bone = text(o, .Null, "bone")
+        let lines: Vec<Vec<Pt>> = []
+        for ink in inks { if ink.shape == k {
+            if bone.is_empty() { bone = bone_of(def, ink) }
+            for l in ink.lines { lines.push(l.clone()) }
+        } }
+        let there = here.mul(s.carried(i, bone)?)
+        let out = Cutting { mesh: text(object_of(s.plain, s.world.things[i].name), .Null, "shape"), name: part, kind: kind.clone(), fields: o.to_owned(), to, here: there }
+        let back = to.undone() ?? Flat {}
+        if kind == "path" || kind == "polygon" || kind == "line" { out.traces = with_edges(traces_of(o, manual, kind)) }
+        if kind == "rect" || kind == "ellipse" {
+            let half = pair(o, manual, "size").by(0.5)
+            out.lo = half.by(-1.0)
+            out.hi = half
+        } else {
+            let own: Vec<Vec<Pt>> = [[back.at(q) for q in l] for l in lines]
+            if lines.len() > 0 {
+                let around = box_of(own)
+                out.lo = around.0
+                out.hi = around.1
+            }
+        }
+        let all = box_of(lines)
+        let long = std.f64.max(std.f64.max(all.1.x - all.0.x, all.1.y - all.0.y), 1.0e-6)
+        out.places = places_for(math.Vec3.ONE.scale(long.to_f32())) + 1
+        return .Some(out)
+    }
+    .None
+}
+
+/// The parts of the picture that a shape takes, as lines there. Both sides of the picture are 1.
+pub fn Showing.shape_shown(mut s: Showing, p: Params) -> Vec<(Vec<Vec<Pt>>, bool)> needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let out: Vec<(Vec<Vec<Pt>>, bool)> = []
+    let part = s.part()
+    let .Some(i) = s.touched() else { return out }
+    if part.is_empty() { return out }
+    let (def, inks, here) = s.sketched(i)?
+    let list = shapes_of(def)
+    for k in inks {
+        if (if list.at_view(k.shape) is .Some(o) { text(o, .Null, "name") } else { "" }) != part { continue }
+        let there = here.mul(s.carried(i, bone_of(def, k))?)
+        let lines: Vec<Vec<Pt>> = []
+        for l in k.lines {
+            let line: Vec<Pt> = []
+            for q in l { if off_paper(p, q, there) is .Some(a) { line.push(pt(a.0.to_f64(), a.1.to_f64())) } }
+            lines.push(line)
+        }
+        out.push((lines, k.odd))
+    }
+    out
+}
+
+// ---- Dots and knobs.
+
+/// The dots of the shape in hand.
+pub fn Showing.shape_dots(s: Showing, c: Cutting, p: Params) -> Vec<Dot> {
+    let out: Vec<Dot> = []
+    let picked: Option<Nub> = if s.touch is .Some(t) { t.knot } else { .None }
+    let spots: Vec<(Pt, u32, Means)> = []
+    if c.traces.len() > 0 {
+        for t in 0..c.traces.len() { for i in 0..c.traces[t].points() {
+            let k: Nub = .Point { trace: t, i }
+            let on = picked == .Some(k)
+            if on {
+                // Its handles go first, so that the point is over them.
+                let (back, ahead) = c.traces[t].handles(i)
+                if back is .Some(h) { spots.push((h, DOT_HANDLE, .OfLine { knot: .Behind { trace: t, i } })) }
+                if ahead is .Some(h) { spots.push((h, DOT_HANDLE, .OfLine { knot: .Ahead { trace: t, i } })) }
+            }
+            spots.push((c.traces[t].point(i), if on { DOT_PICKED } else { DOT_POINT }, .OfLine { knot: k }))
+        } }
+    } else if c.hi != c.lo { for right in [false, true] { for top in [false, true] { spots.push((pt(if right { c.hi.x } else { c.lo.x }, if top { c.hi.y } else { c.lo.y }), DOT_POINT, .Corner { right, top })) } } }
+    spots.push((pair(c.fields, .Null, "pivot"), if picked == .Some(the_middle()) { DOT_PICKED } else { DOT_PIVOT }, .Pivot))
+    for q in spots { if off_paper(p, c.to.at(q.0), c.here) is .Some(a) { out.push(Dot { x: a.0, y: a.1, look: q.1, means: q.2 }) } }
+    out
+}
+
+/// The knobs of something that takes this part of the picture: one on a ring at its right, and one above it.
+pub fn box_knobs(r: (f32, f32, f32, f32), aspect: f32, point: f32) -> Vec<f32> {
+    let (cx, cy) = ((r.0 + r.2) * 0.5, (r.1 + r.3) * 0.5)
+    let far = std.f32.hypot((r.2 - r.0) * aspect, r.3 - r.1) * 0.5 + 16.0 * point
+    let part = std.f32.min(1.2, 0.3 / std.f32.max(far, 1.0e-4))
+    let arc: Vec<f32> = []
+    for k in 0u64..41 {
+        let angle = (k.to_f32() / 40.0 - 0.5) * part
+        arc.push(cx + std.f32.cos(angle) * far / aspect)
+        arc.push(cy - std.f32.sin(angle) * far)
+    }
+    let out: Vec<f32> = [cx + far / aspect, cy, cx, r.1 - 42.0 * point, cx, r.1 - 12.0 * point]
+    out.append_copy(arc)
+    out
+}
+
+/// Shows the dots, and remembers where they are.
+pub fn Showing.show_dots(mut s: Showing, move all: Vec<Dot>, lines: [f32]) needs { Window } {
+    let spots: Vec<f32> = []
+    for d in all { for x in [d.x, d.y, d.look.to_f32()] { spots.push(x) } }
+    if all.len() > 0 || s.dots.len() > 0 { Window.dots(spots, lines) }
+    s.dots = move all
+}
+
+/// The dot under a finger. Those that lie over others count first.
+pub fn Showing.dot_under(s: Showing, x: f32, y: f32) -> Option<Dot> {
+    let best: Option<Dot> = .None
+    let far = NEAR_DOT
+    for d in s.dots {
+        // The turning point is there for those who look for it.
+        let off = s.points_off((d.x, d.y), x, y) + (if d.look == DOT_PIVOT { 3.0 } else { 0.0 })
+        if off <= far {
+            far = off
+            best = .Some(d)
+        }
+    }
+    best
+}
+
+// ---- Hands.
+
+/// What a tap does while one is inside. Gives whether it was about that.
+pub fn Showing.tap_inside(mut s: Showing, e: Deed, a: Args, now: u64) -> bool needs { Gpu, Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    let .Some(i) = s.touched() else { return false }
+    if s.has_parts_out() { return s.tap_parts(e, i, a, now)? }
+    if s.has_pieces_out() { return s.tap_pieces(i, e, now)? }
+    if s.dot_under(e.x, e.y) is .Some(d) {
+        if d.means is .Joint { i: k } {
+            let name = s.joint_name(i, k)
+            s.pick_part(if s.part() == name { "" } else { name }, .None)
+        } else if d.means is .OfLine { knot } { s.pick_part(s.part(), if knot is .Point { .. } { .Some(knot) } else if s.touch is .Some(t) { t.knot } else { .None }) } else if d.means is .Pivot { s.pick_part(s.part(), .Some(the_middle())) } else { return true }
+        s.show_card(now)
+        return true
+    }
+    if s.poses() {
+        if s.under(e.x, e.y, now)? == .Some(i) {
+            // A tap on the body itself lets go of the joint.
+            s.pick_part("", .None)
+            s.show_card(now)
+            return true
+        }
+        return false
+    }
+    // On the line of the shape in hand there will be another point.
+    if s.cutting()? is .Some(c) && c.traces.len() > 0 {
+        let p = s.params(s.view(now), s.width, s.height)
+        if to_paper(p, e.x, e.y, c.here) is .Some(q) && c.to.undone() is .Some(back) && nearest_on(c.traces, back.at(q)) is .Some(n) {
+            if n.3 * c.to.grows() / point_on(p, s.density, s.height, c.here) < NEAR_LINE.to_f64() && n.2 > 0.02 && n.2 < 0.98 {
+                let make = s.redrawn_as(c, split_at(c.traces, n.0, n.1, n.2), now)
+                if s.make("Add Point to ${said(c.name)}", s.hand_object(), make, a, now) { s.pick_part(c.name, .Some(.Point { trace: n.0, i: n.1 + 1 })) }
+                return true
+            }
+        }
+    }
+    let .Some(part) = s.shape_under(i, e.x, e.y, now)? else { return false }
+    s.pick_part(part, .None)
+    s.show_card(now)
+    true
+}
+
+/// Whether the shape in hand is still there.
+pub fn Showing.has_part(s: Showing) -> bool {
+    let .Some(t) = s.touch else { return false }
+    if t.part.is_empty() { return true }
+    if s.has_parts_out() { return parts_in(s.plain, t.name) is .Some(m) && part_named(m.parts, t.part) is .Some(_) }
+    if s.has_pieces_out() { return s.touched() is .Some(i) && position_of(s.pieces_of(i), t.part) is .Some(_) }
+    let .Some(d) = drawing_of(s.plain, t.name) else { return false }
+    for i in 0..d.1.len() { if d.1.at_view(i) is .Some(o) && text(o, .Null, "name") == t.part { return true } }
+    false
+}
+
+/// Shows what is in hand inside of a thing: a shape with its line, its dots and its knobs, or joints.
+pub fn Showing.mark_inside(mut s: Showing, i: u64, p: Params, well: bool) needs { Window, std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    if s.poses() {
+        Window.outline([], 0, 0, 0.0, 0.0, 0.0, 0.0)
+        s.knobs = []
+        Window.knobs([])
+        let (dots, lines) = s.joint_dots(i, p)?
+        s.show_dots(dots, lines)
+        return
+    }
+    let all = s.shape_shown(p)?
+    let r: (f32, f32, f32, f32) = (1.0e9, 1.0e9, -1.0e9, -1.0e9)
+    for a in all { for l in a.0 { for q in l { r = (std.f32.min(r.0, q.x.to_f32()), std.f32.min(r.1, q.y.to_f32()), std.f32.max(r.2, q.x.to_f32()), std.f32.max(r.3, q.y.to_f32())) } } }
+    s.knobs = []
+    if r.0 <= r.2 && s.grid_for(r, well) is .Some(g) {
+        let in_: Vec<bool> = Vec.filled(g.w.to_u64() * g.h.to_u64(), false)
+        let to = Flat { a: (g.w.to_f32() / (g.x1 - g.x0)).to_f64(), b: 0.0, c: 0.0, d: (g.h.to_f32() / (g.y1 - g.y0)).to_f64(), e: (-g.x0 * g.w.to_f32() / (g.x1 - g.x0)).to_f64(), f: (-g.y0 * g.h.to_f32() / (g.y1 - g.y0)).to_f64() }
+        for a in all { stamp(mut in_, g.w.to_u64(), g.h.to_u64(), a.0, a.1, to) }
+        s.draw_outline(in_, g, well)
+        s.knobs = box_knobs(r, s.width.to_f32() / s.height.to_f32(), s.density / s.height.to_f32())
+    } else { Window.outline([], 0, 0, 0.0, 0.0, 0.0, 0.0) }
+    Window.knobs(s.knobs)
+    let dots: Vec<Dot> = if s.cutting()? is .Some(c) { s.shape_dots(c, p) } else { [] }
+    s.show_dots(dots, [])
+}
+
+/// Fills in the card of what is in hand inside, and shows it beside that.
+pub fn Showing.show_inner_card(mut s: Showing, now: u64) needs { Window, std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let .Some(i) = s.touched() else { return }
+    let json = if s.poses() { s.joint_card(i) } else if s.has_parts_out() { s.parts_card(i)? } else if s.has_pieces_out() { s.pieces_card(i) } else { s.shape_card(i)? }
+    let r = room_of(s.params(s.view(now), s.width, s.height), s.world.things[i].bounds) ?? (0.4, 0.4, 0.6, 0.6)
+    s.recard = s.due
+    Window.card(std.bytes.of_str(json), r.0, r.1, r.2 - r.0, r.3 - r.1)
+    s.card_out = true
+}
+
+/// Before hands change something at a moment, that moment is a round one, or that of the key right beside it.
+pub fn Showing.settle_moment(mut s: Showing, group: str, now: u64) needs { Window, std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let marks = marks_of(s.plain, group)
+    if marks.len() == 0 { return }
+    let to = tidy(s.time, 2)
+    for m in marks { if (m.time - s.time).abs() < 0.02 { to = m.time } }
+    if (to - s.time).abs() < 1.0e-9 { return }
+    s.go_to(std.f64.min(to, s.job.script.duration), now)
+    s.stand_up()?
+}
+
+/// Makes a point round, or a corner of it. Gives whether there was one.
+pub fn Showing.turn_knot(mut s: Showing, e: Deed, a: Args, now: u64) -> bool needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    if !s.is_inside() { return false }
+    let .Some(d) = s.dot_under(e.x, e.y) else { return false }
+    let .OfLine { knot } = d.means else { return false }
+    let .Point { trace, i } = knot else { return false }
+    let .Some(c) = s.cutting()? else { return false }
+    if c.kind != "path" { return true }
+    let make = s.redrawn_as(c, turned_over(c.traces, trace, i), now)
+    let _ = s.make(if c.traces[trace].is_round(i) { "Make a Corner in ${said(c.name)}" } else { "Round ${said(c.name)}" }, s.hand_object(), make, a, now)
+    s.pick_part(c.name, .Some(knot))
+    true
+}
+
+/// Finds out what a drag inside of a drawing is about.
+pub fn Showing.grasp_shape(mut s: Showing, mut q: Pull, i: u64, e: Deed, now: u64) -> bool needs { Gpu, Window, std.sys.Fs, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    let doing: Doing = .Shift
+    let found = false
+    // The middle is in the way of whoever wants to move the shape, unless it was picked first.
+    if s.dot_under(e.x, e.y) is .Some(d) && (d.means != .Pivot || d.look == DOT_PICKED) {
+        doing = .Dot { means: d.means }
+        found = true
+        if d.means is .OfLine { knot } && knot is .Point { .. } { s.pick_part(s.part(), .Some(knot)) }
+    } else if !s.part().is_empty() && s.knobs.len() > 0 {
+        for k in 0u64..2 {
+            let dx = (s.knobs[k * 2] - e.x) * s.width.to_f32()
+            let dy = (s.knobs[k * 2 + 1] - e.y) * s.height.to_f32()
+            if std.f32.hypot(dx, dy) < REACH * s.density {
+                doing = if k == 0 { .Turn } else { .Size }
+                found = true
+            }
+        }
+    }
+    if !found {
+        let .Some(part) = s.shape_under(i, e.x, e.y, now)? else { return false }
+        // Whoever moves all of it no longer has one of its points in hand.
+        if part != s.part() || s.touch is .Some(t) && t.knot is .Some(_) { s.pick_part(part, .None) }
+    }
+    let .Some(c) = s.cutting()? else { return false }
+    let .Some(at) = to_paper(q.p, e.x, e.y, c.here) else { return false }
+    q.how = .Shape
+    q.name = s.world.things[i].name.clone()
+    let mid = c.to.at(pair(c.fields, .Null, "pivot"))
+    let from_ = at.less(mid)
+    q.shape = .Some(ShapePull { cut: move c, doing, start: at, last: std.f64.atan2(from_.y, from_.x) * 180.0 / std.f64.PI })
+    true
+}
+
+/// The value of a field of a shape that is a pair or one number for both.
+priv fn pair_text(p: Pt, places: u32) -> str { listed_text([tidy(p.x, places), tidy(p.y, places)]) }
+
+/// Goes on with it.
+pub fn Showing.pull_shape(mut s: Showing, mut q: Pull, e: Deed, now: u64) {
+    let shift = e.held & 1 == 1
+    let .Some(h) = q.shape.take() else { return }
+    let h = move h
+    let c = h.cut
+    if to_paper(q.p, e.x, e.y, c.here) is .Some(p) {
+        let by = p.less(h.start)
+        let at = pair(c.fields, .Null, "position")
+        let nice = said(c.name)
+        let sets: Vec<(str, str)> = []
+        let what = "Move $nice"
+        match h.doing {
+            .Shift => {
+                if shift { by = if by.x.abs() > by.y.abs() { pt(by.x, 0.0) } else { pt(0.0, by.y) } }
+                sets.push(("position", pair_text(at.plus(by), c.places)))
+            }
+            .Turn => {
+                let from_ = p.less(c.to.at(pair(c.fields, .Null, "pivot")))
+                let to = std.f64.atan2(from_.y, from_.x) * 180.0 / std.f64.PI
+                h.angle -= to - h.last - 360.0 * std.f64.round((to - h.last) / 360.0)
+                h.last = to
+                let r = (number_at(c.fields, "rotation") ?? 0.0) + h.angle
+                what = "Turn $nice"
+                sets.push(("rotation", number(if shift { std.f64.round(r / 15.0) * 15.0 } else { tidy(r, 1) })))
+            }
+            .Size => {
+                let f = off_paper(q.p, c.to.at(pair(c.fields, .Null, "pivot")), c.here) ?? (q.x, q.y + 0.2)
+                let high = std.f32.max(f.1 - q.y, 0.08)
+                let k = std.f32.clamp((high + q.y - e.y) / high, 0.02, 50.0).to_f64()
+                let was = if c.fields.get_view("scale") is .Some(_) { pair(c.fields, .Null, "scale") } else { pt(1.0, 1.0) }
+                what = "Resize $nice"
+                sets.push(("scale", if was.x == was.y { number(precise(was.x * k)) } else { listed_text([precise(was.x * k), precise(was.y * k)]) }))
+            }
+            .Dot { means } => {
+                // Seen from the shape's own lines.
+                let turn = Flat { e: 0.0, f: 0.0, ..c.to }
+                let own = (turn.undone() ?? Flat {}).at(by)
+                what = "Shape $nice"
+                match means {
+                    .OfLine { knot } => {
+                        if shift && knot is .Point { .. } { own = if own.x.abs() > own.y.abs() { pt(own.x, 0.0) } else { pt(0.0, own.y) } }
+                        sets = lines_text(c, dragged(c.traces, knot, own, shift))
+                    }
+                    .Pivot => {
+                        let was = pair(c.fields, .Null, "pivot")
+                        what = "Move the Middle of $nice"
+                        sets.push(("pivot", pair_text(was.plus(own), c.places)))
+                        // It stays where it is, whatever it turns around from now on.
+                        sets.push(("position", pair_text(at.less(own).plus(turn.at(own)), c.places)))
+                    }
+                    .Corner { right, top } => {
+                        let still = pt(if right { c.lo.x } else { c.hi.x }, if top { c.lo.y } else { c.hi.y })
+                        let was = pt(if right { c.hi.x } else { c.lo.x }, if top { c.hi.y } else { c.lo.y })
+                        let to = was.plus(own)
+                        let long = was.less(still)
+                        what = "Resize $nice"
+                        let k = std.f64.max(to.less(still).along(long) / std.f64.max(long.along(long), 1.0e-300), 0.02)
+                        if c.kind == "rect" || c.kind == "ellipse" {
+                            if shift { to = still.plus(long.by(k)) }
+                            let size = pt(std.f64.max((to.x - still.x).abs(), long.x.abs() * 0.02), std.f64.max((to.y - still.y).abs(), long.y.abs() * 0.02))
+                            let mid = still.plus(pt(if right { size.x } else { -size.x }, if top { size.y } else { -size.y }).by(0.5))
+                            sets.push(("size", pair_text(size, c.places)))
+                            sets.push(("position", pair_text(at.plus(turn.at(mid)), c.places)))
+                        } else {
+                            let v = child(c.fields, "size")
+                            sets.push(("size", if v.is_array() { pair_text(pair(c.fields, .Null, "size").by(k), c.places) } else { number(precise((v.as_f64() ?? 1.0) * k)) }))
+                            sets.push(("position", pair_text(at.plus(turn.at(still.by(1.0 - k))), c.places)))
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if sets.len() > 0 {
+            let make = s.shape_given(c.name, sets)
+            s.try_out(what, q.name, move make, now)
+        }
+    }
+    h.cut = c
+    q.shape = .Some(move h)
+}
+
+/// How a shape says that it has these lines.
+priv fn lines_text(c: Cutting, all: [Trace]) -> Vec<(str, str)> {
+    if c.kind == "path" { return [("path", quote(write_path(rounded_off(all, c.places))))] }
+    let t = all[0]
+    [("points", "[${std.text.join([pair_text(t.point(i), c.places) for i in 0..t.points()], ", ")}]")]
+}
+/// What a field is that nobody wrote.
+priv fn usual(field: str) -> str { if field == "position" || field == "pivot" { "[0, 0]" } else if field == "scale" || field == "opacity" || field == "size" { "1" } else if field == "rotation" || field == "round" { "0" } else if field == "width" { "0.02" } else { "\"none\"" } }
+
+/// Sets fields of a shape: for good, or at this moment if the shape moves. Only the touched thing changes.
+pub fn Showing.shape_given(s: Showing, part: str, fields: [(str, str)]) -> Vec<Change> {
+    let name = s.hand_object()
+    let .Some(d) = drawing_of(s.plain, name) else { return [] }
+    let (mesh, out) = own_mesh(s.written, s.plain, name, d.0)
+    let out = move out
+    let doc = s.plain.clone()
+    if out.len() > 0 { doc = try { parse(edited(s.written, out)?.0)? } catch { Issue { .. } => return [] } }
+    let all: Vec<Given> = []
+    for f in fields {
+        let path = ["meshes", mesh.clone(), "drawing", part.clone(), f.0.clone()]
+        all.push(Given { path: [k.clone() for k in path], was: value_now(doc, s.job.script.root, path, s.time) ?? usual(f.0), now: f.1.clone() })
+    }
+    for c in given_at(doc, shape_group(mesh, part), all, s.time) { out.push(Change { path: c.path.clone(), text: c.text.clone(), at: c.at }) }
+    out
+}
+
+priv fn Showing.redrawn_as(s: Showing, c: Cutting, all: [Trace], now: u64) -> Vec<Change> {
+    let sets = lines_text(c, all)
+    s.shape_given(c.name, sets)
+}
+
+/// Takes out the point in hand, or else the shape. Gives whether there was one.
+pub fn Showing.delete_inside(mut s: Showing, a: Args, now: u64) -> bool needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    if s.poses() { return s.straighten(a, now) }
+    if s.part().is_empty() { return true }
+    if s.has_parts_out() { return s.delete_chunk(a, now)? }
+    if s.has_pieces_out() { return s.delete_piece(a, now) }
+    let .Some(c) = s.cutting()? else { return false }
+    let name = s.hand_object()
+    if s.touch is .Some(t) && t.knot is .Some(.Point { trace, i }) && trace < c.traces.len() {
+        if without_point(c.traces, trace, i) is .Some(left) {
+            let make = s.redrawn_as(c, left, now)
+            s.pick_part(c.name, .None)
+            let _ = s.make("Delete Point of ${said(c.name)}", name, make, a, now)
+            return true
+        }
+    }
+    let .Some(d) = drawing_of(s.plain, name) else { return false }
+    if d.1.len() < 2 { return false }
+    let (mesh, out) = own_mesh(s.written, s.plain, name, d.0)
+    let make = move out
+    make.push(Change { path: ["meshes", mesh.clone(), "drawing", c.name.clone()], text: .None })
+    let keys = keys_of(child(s.plain, "animate"))
+    let gone: Vec<str> = [k.clone() for k in keys if k.starts_with("meshes.$mesh.drawing.${c.name}.")]
+    if gone.len() > 0 && gone.len() == keys.len() { make.push(Change { path: ["animate"], text: .None }) } else { for k in gone { make.push(Change { path: ["animate", k.clone()], text: .None }) } }
+    s.pick_part("", .None)
+    if !s.make("Delete ${said(c.name)}", name, make, a, now) { s.pick_part(c.name, .None) }
+    true
+}
+
+/// Another one of the shape in hand, a little beside it.
+pub fn Showing.copy_shape(mut s: Showing, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    if s.has_parts_out() {
+        s.copy_chunk(a, now)?
+        return
+    }
+    if s.has_pieces_out() {
+        s.take_piece(true, a, now)
+        return
+    }
+    let .Some(c) = s.cutting()? else { return }
+    let name = s.hand_object()
+    let .Some(d) = drawing_of(s.plain, name) else { return }
+    let (mesh, out) = own_mesh(s.written, s.plain, name, d.0)
+    let make = move out
+    let names: Vec<str> = [if d.1.at_view(i) is .Some(o) { text(o, .Null, "name") } else { "" } for i in 0..d.1.len()]
+    let new = free_name(names, c.name)
+    let side = c.to.at(c.hi).less(c.to.at(c.lo)).long() * 0.12
+    let at = pair(c.fields, .Null, "position").plus(pt(side, -side))
+    let written = written_at(s.written, ["meshes", d.0.clone(), "drawing", c.name.clone()]) ?? return
+    let own = try { edited(written, [change(["name"], quote(new)), change(["position"], pair_text(at, c.places))])?.0 } catch { Issue { .. } => return }
+    make.push(Change { path: ["meshes", mesh.clone(), "drawing", new.clone()], text: .Some(own), at: .Some((position_of(names, c.name) ?? names.len()) + 1) })
+    let stem = "meshes.${d.0}.drawing.${c.name}."
+    // Whatever moves goes along, except for its place, which is another one.
+    for k in keys_of(child(s.plain, "animate")) { if k.starts_with(stem) && k[stem.len()..] != "position" { make.push(change(["animate", "meshes.$mesh.drawing.$new.${k[stem.len()..]}"], written_at(s.written, ["animate", k.clone()]) ?? "{}")) } }
+    if s.make("Duplicate ${said(c.name)}", name, make, a, now) { s.pick_part(new, .None) }
+}
+
+// ---- The card.
+
+priv fn color_text(o: std.json.Value, k: str) -> Option<str> {
+    let v = child(o, k)
+    if v.as_str() is .Some(h) { return if hex_color(h) is .Some(c) { .Some(hex_of(c)) } else { .None } }
+    if v.is_array() && v.len() == 3 { .Some(hex_of(color(o, .Null, k))) } else { .None }
+}
+priv fn color_row(id: u32, name: str, value: str) -> str { "{\"id\": $id, \"kind\": \"color\", \"name\": ${quote(name)}, \"value\": ${quote(value)}}" }
+pub fn button_row(name: str, items: [(u32, str)]) -> str { "{\"id\": 0, \"kind\": \"buttons\", \"name\": ${quote(name)}, \"items\": [${std.text.join(["{\"id\": ${b.0}, \"name\": ${quote(b.1)}}" for b in items], ", ")}]}" }
+pub fn card_text(title: str, about: str, note: str, rows: [str], tools: str, moves: bool) -> str {
+    "{\"title\": ${quote(title)}, \"about\": ${quote(about)}, \"note\": ${quote(note)}, \"balls\": [], \"rows\": [${std.text.join(rows.to_vec(), ", ")}], \"numbers\": [], \"open\": false, \"tools\": ${quote(tools)}, \"moves\": $moves, \"alone\": true, \"write\": false}"
+}
+
+priv fn is_painted(o: std.json.Value, k: str) -> bool { !child(o, k).is_null() && child(o, k).as_str() != .Some("none") }
+
+/// Whether a shape is filled, has a line, or both.
+priv fn paint_of(c: Cutting) -> (bool, bool) {
+    let (fill, line) = (is_painted(c.fields, "fill"), is_painted(c.fields, "stroke"))
+    let open = c.kind == "line" || (c.traces.len() > 0 && all_open(c.traces))
+    if !fill && !line { (!open, open) } else { (fill, line) }
+}
+
+/// What the card says about the shape in hand.
+pub fn Showing.shape_card(mut s: Showing, i: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let nice = said(s.world.things[i].name)
+    let .Some(c) = s.cutting()? else { return card_text("Shapes", nice, "Click a shape to change it", [], "none", false) }
+    let rows: Vec<str> = []
+    let doc = s.plain.clone()
+    let words = if drawing_of(doc, s.world.things[i].name) is .Some(d) { texts_in(d.1) } else { [] }
+    for k in 0..std.num.min(words.len(), 10) { if words[k].0 == c.name { rows.push("{\"id\": ${ROW_WORDS.to_u64() + k}, \"kind\": \"words\", \"name\": \"Words\", \"value\": ${quote(words[k].1)}}") } }
+    let whole = c.kind == "svg" || c.kind == "picture"
+    let (fill, line) = paint_of(c)
+    if !whole {
+        if c.kind != "line" { rows.push(pick_row(ROW_PAINT, "Paint", ["Filled", "Outline", "Both"], if fill && line { 2 } else if line { 1 } else { 0 })) }
+        if fill { if color_text(c.fields, "fill") is .Some(h) { rows.push(color_row(ROW_FILL, "Fill", h)) } else if c.fields.get_view("fill") is .None { rows.push(color_row(ROW_FILL, "Fill", "#000000")) } }
+        if line {
+            if color_text(c.fields, "stroke") is .Some(h) { rows.push(color_row(ROW_LINE, "Line", h)) } else if c.fields.get_view("stroke") is .None { rows.push(color_row(ROW_LINE, "Line", "#000000")) }
+            let wide = number_at(c.fields, "width") ?? 0.02
+            rows.push(slide(ROW_WIDE, "Thin", "Thick", (std.f64.log2(std.f64.max(wide, 1.0e-9) / line_middle(c)) / 8.0 + 0.5).to_f32(), length_said(wide.to_f32())))
+        }
+    }
+    let much = number_at(c.fields, "opacity") ?? 1.0
+    rows.push(slide(ROW_SOLID, "Clear", "Solid", much.to_f32(), "${number(std.f64.round(much * 100.0))}%"))
+    let order: Vec<(u32, str)> = [(ROW_FRONT, "To Front"), (ROW_BEHIND, "To Back")]
+    if c.kind == "rect" || c.kind == "ellipse" { order.push((ROW_KNOTS, "Points")) }
+    rows.push(button_row("order", order))
+    let moves = marks_of(doc, shape_group(c.mesh, c.name)).len() > 0
+    let picked = if s.touch is .Some(t) { t.knot is .Some(.Point { trace, .. }) && trace < c.traces.len() } else { false }
+    let note = if picked { "Double-click a point to make it round or sharp" } else if moves { "Changes are for ${number(tidy(s.time, 2))} s" } else { "" }
+    card_text(said(c.name), nice, note, rows, "shape", moves)
+}
+
+/// A line in the middle of the slider suits the size of the shape.
+priv fn line_middle(c: Cutting) -> f64 { std.f64.max(round_length((c.hi.less(c.lo).long() * 0.03).to_f32()).to_f64(), 1.0e-6) }
+
+/// Does what someone set on the card of a shape.
+pub fn Showing.set_shape(mut s: Showing, e: Deed, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let .Some(c) = s.cutting()? else { return }
+    let name = s.hand_object()
+    let nice = said(c.name)
+    let hex = quote(hex_of(v3(e.x, e.y, e.dx)))
+    let fields: Vec<(str, str)> = []
+    let what = "Colour $nice"
+    if e.held == ROW_FILL { fields.push(("fill", hex)) } else if e.held == ROW_LINE { fields.push(("stroke", hex)) } else if e.held == ROW_WIDE {
+        what = "Line of $nice"
+        fields.push(("width", number(precise(line_middle(c) * std.f64.exp2((e.x.to_f64() - 0.5) * 8.0)))))
+    } else if e.held == ROW_SOLID {
+        what = "Fade $nice"
+        fields.push(("opacity", number(tidy(e.x.to_f64(), 2))))
+    } else if e.held == ROW_PAINT {
+        let k = e.x.to_u64()
+        let ink = color_text(c.fields, "fill") ?? (color_text(c.fields, "stroke") ?? "#1d1d1f")
+        let (fill, line) = paint_of(c)
+        what = "Paint $nice"
+        if (k != 1) != fill || c.fields.get_view("fill") is .None { fields.push(("fill", if k == 1 { "\"none\"" } else { quote(ink) })) }
+        if (k != 0) != line || c.fields.get_view("stroke") is .None { fields.push(("stroke", if k == 0 { "\"none\"" } else { quote(if k == 2 && ink == "#1d1d1f" { "#ffffff" } else { "#1d1d1f" }) })) }
+        if k != 0 && c.fields.get_view("width") is .None { fields.push(("width", number(line_middle(c)))) }
+        // The line comes with it, so there is no half way.
+        let _ = s.make(what, name, s.shape_given(c.name, fields), a, now)
+        return
+    } else if e.held == ROW_FRONT || e.held == ROW_BEHIND {
+        let .Some(d) = drawing_of(s.plain, name) else { return }
+        let (mesh, out) = own_mesh(s.written, s.plain, name, d.0)
+        let make = move out
+        let path = ["meshes", mesh, "drawing", c.name.clone()]
+        let .Some(own) = written_at(s.written, ["meshes", d.0.clone(), "drawing", c.name.clone()]) else { return }
+        make.push(Change { path: [k.clone() for k in path], text: .None })
+        make.push(Change { path: [k.clone() for k in path], text: .Some(own), at: .Some(if e.held == ROW_FRONT { d.1.len() } else { 0 }) })
+        let _ = s.make(if e.held == ROW_FRONT { "$nice to Front" } else { "$nice to Back" }, name, make, a, now)
+        return
+    } else if e.held == ROW_KNOTS {
+        let half = c.hi
+        let round = number_at(c.fields, "round") ?? 0.0
+        let line = if c.kind == "rect" { rounded(half.by(-1.0), half, round, round) } else { ellipse_at(pt(0.0, 0.0), half.x, half.y) }
+        let .Some(d) = drawing_of(s.plain, name) else { return }
+        let (mesh, out) = own_mesh(s.written, s.plain, name, d.0)
+        let make = move out
+        let path: Vec<str> = ["meshes", mesh.clone(), "drawing", c.name.clone()]
+        make.push(change(with_key(path, "shape"), "\"path\""))
+        make.push(change(with_key(path, "path"), quote(write_path(rounded_off([line], c.places)))))
+        for k in ["size", "round"] { if c.fields.get_view(k) is .Some(_) { make.push(Change { path: with_key(path, k), text: .None }) } }
+        let _ = s.make("Points of $nice", name, make, a, now)
+        return
+    } else { return }
+    s.try_out(what, name, s.shape_given(c.name, fields), now)
+    if e.dy > 0.5 { s.settle_trial(a, now, true) }
+}

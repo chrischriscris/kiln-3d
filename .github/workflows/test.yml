@@ -1,0 +1,114 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Only the newest push of a branch matters.
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD: 0.0.20
+
+jobs:
+  # Blood runs tests one after the other, so several machines share them. Each keeps what it compiled, and only `main` saves that,
+  # so that branches find it and don't push it out.
+  # Vulkan, on the processor: these machines have no graphics card.
+  linux:
+    name: linux ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/apt
+        with:
+          packages: ffmpeg libvulkan-dev mesa-vulkan-drivers
+      - uses: ./.github/actions/blood
+        with:
+          job: test-${{ matrix.part }}
+      - run: ./tests.sh ${{ matrix.part }} 8 --timeout 300 --slowest 10
+      - if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            .blood
+            ~/.cache/blood
+          key: blood-${{ env.BLOOD }}-${{ runner.os }}-test-${{ matrix.part }}-${{ github.sha }}
+
+  # Metal, on a virtual Mac. This label is the one with macOS 27.
+  mac:
+    name: mac ${{ matrix.part }}
+    runs-on: xcode-27
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/blood
+        with:
+          job: test-${{ matrix.part }}
+      - run: ./tests.sh ${{ matrix.part }} 4 --timeout 300 --slowest 10
+      - if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            .blood
+            ~/.cache/blood
+          key: blood-${{ env.BLOOD }}-${{ runner.os }}-test-${{ matrix.part }}-${{ github.sha }}
+
+  # The whole program, with its window.
+  build:
+    name: build on ${{ matrix.on }}
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        on: [ubuntu-24.04, xcode-27]
+    steps:
+      - uses: actions/checkout@v7
+      - run: native/build_vulkan.sh --check
+      - if: runner.os == 'Linux'
+        uses: ./.github/actions/apt
+        with:
+          packages: libvulkan-dev libgtk-4-dev libadwaita-1-dev
+      - if: runner.os == 'Linux'
+        run: sh linux/headers.sh
+      - uses: ./.github/actions/blood
+        with:
+          job: build
+      - run: blood build --opt 1 -o kiln
+      - run: ./kiln example > scene.json && ./kiln check scene.json
+      - if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            .blood
+            ~/.cache/blood
+          key: blood-${{ env.BLOOD }}-${{ runner.os }}-build-${{ github.sha }}
+
+  kit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: kit
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - run: bun run check
+      - run: bun test

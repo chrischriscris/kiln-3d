@@ -1,0 +1,126 @@
+namespace kiln
+
+/// A scene with a figure `a` made of limbs, and more objects.
+priv fn staging(fields: str, more: str, animate: str) -> str { "{\"materials\": {\"red\": {}}, \"meshes\": {\"m\": {$LIMBS, $BODY}, \"p\": {\"file\": \"pole.glb\"}}, \"objects\": [{\"name\": \"a\", \"shape\": \"m\", \"material\": \"red\"$fields}$more], \"animate\": {$animate}}" }
+
+/// The bounds of every object at some moments, one after the other on the same stage.
+priv fn watched(text: str, times: [f64]) -> Vec<Vec<Box3>> needs { std.sys.Fs, std.tasks.Tasks } fails { Issue, Invalid, BadMesh, std.sys.IoError } {
+    std.sys.Fs.write("pole.glb", pole("", "rig:LeftArm"))?
+    let st = Stage {}
+    let script = open_script(parse(text)?, ".", mut st.library)?
+    let out: Vec<Vec<Box3>> = []
+    for t in times { out.push([x.bounds for x in st.pose(script.at(t))?.things]) }
+    move out
+}
+priv fn at_once(text: str) -> Vec<Box3> needs { std.sys.Fs, std.tasks.Tasks } fails { Issue, Invalid, BadMesh, std.sys.IoError } { watched(text, [0.0])?[0].clone() }
+
+const LOAD_B: str = ", {\"name\": \"b\", \"shape\": \"box\", \"material\": \"red\", \"scale\": [0.1, 0.2, 0.3]@}"
+
+test "attach: things go along with a hand, and keep their size" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // The arm points forward, so what was in front of the hand is now above it.
+        let held = LOAD_B.replace("@", ", \"on\": \"a.left_forearm\", \"position\": [0, -0.1, 0]")
+        let up = ", \"bones\": {\"left_arm\": {\"rotation\": [-90, 0, 0]}}"
+        let b = at_once(staging(up, held, ""))?[1]
+        assert near_to(b.min, v3(0.15, -0.7, 1.4), 1.0e-4) && near_to(b.max, v3(0.25, -0.4, 1.6), 1.0e-4)
+        // Twice the figure, turned to face +x: the hand is further away, and the brick is what it was.
+        let c = at_once(staging("$up, \"scale\": 2, \"rotation\": [0, 0, 90], \"position\": [5, 0, 0]", held, ""))?[1]
+        assert near_to(c.center(), v3(6.1, 0.4, 2.9), 1.0e-4) && near_to(c.size(), v3(0.3, 0.1, 0.2), 1.0e-4)
+        // By a point of its own, which works on nothing too.
+        let d = at_once(staging(up, held.replace("[0, -0.1, 0]", "[0, 0, 0], \"grip\": [0, 0, -0.5]"), ""))?[1]
+        assert near_to(d.center(), v3(0.2, -0.4, 1.4), 1.0e-4)
+        assert near_to(at_once(staging("", LOAD_B.replace("@", ", \"position\": [1, 0, 0], \"grip\": [0, 0, -0.5]"), ""))?[1].center(), v3(1.0, 0.0, 0.15), 1.0e-5)
+        // Through the hand of a model from a file, in its own directions.
+        let pole_ = ", {\"name\": \"p\", \"shape\": \"p\", \"position\": [3, 0, 0]#}"
+        let on = LOAD_B.replace("@", ", \"on\": \"p.left_arm\", \"position\": [0, 0, 0.5]")
+        assert near_to(at_once(staging("", "${pole_.replace("#", "")}$on", ""))?[2].center(), v3(3.0, 0.0, 1.5), 1.0e-4)
+        let tipped = at_once(staging("", "${pole_.replace("#", ", \"bones\": {\"left_arm\": {\"rotation\": [0, 90, 0]}}")}$on", ""))?[2]
+        assert near_to(tipped.center(), v3(3.5, 0.0, 1.0), 1.0e-4) && near_to(tipped.size(), v3(0.3, 0.2, 0.1), 1.0e-4)
+    }
+}
+
+test "attach: trays carry cups, and trays can be carried" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let tray = ", {\"name\": \"my.tray\", \"shape\": \"box\", \"material\": \"red\", \"scale\": [1, 1, 0.1]@}"
+        let cup = ", {\"name\": \"cup\", \"shape\": \"cone\", \"material\": \"red\", \"scale\": 0.2, \"anchor\": \"bottom\", \"on\": \"my.tray\", \"position\": [0.3, 0, 0.05]}"
+        // The cup comes first in the list, which makes no difference.
+        let b = at_once(staging("", "$cup${tray.replace("@", ", \"position\": [1, 0, 1], \"rotation\": [0, 0, 90]")}", ""))?[1]
+        assert near_to(b.min, v3(0.9, 0.2, 1.05), 1.0e-4) && near_to(b.max, v3(1.1, 0.4, 1.25), 1.0e-4)
+        let c = at_once(staging(", \"position\": [0, 0, 1]", "$cup${tray.replace("@", ", \"on\": \"a.left_hand\"")}", "").replace("left_hand", "left_forearm"))?[1]
+        assert near_to(c.min, v3(0.4, -0.1, 1.9), 1.0e-4)
+    }
+}
+
+test "attach: picking up and putting down never makes a jump" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let walk = "\"objects.a.position\": {\"0s\": [0, 0, 0], \"4s\": {\"value\": [4, 0, 0], \"ease\": \"linear\"}}, \"objects.a.bones.left_arm.rotation\": {\"0s\": [0, 0, 0], \"4s\": {\"value\": [-180, 0, 40], \"ease\": \"linear\"}}"
+        let brick = LOAD_B.replace("@", ", \"on\": \"a.left_forearm\", \"position\": [1, -0.3, 1], \"rotation\": [10, 20, 30]#")
+        let cup = ", {\"name\": \"cup\", \"shape\": \"sphere\", \"material\": \"red\", \"scale\": 0.05, \"on\": \"b\", \"on_from\": 1.5, \"on_until\": 2, \"position\": [1.2, 0, 1.5]}"
+        let e = 0.0005
+        // Moments out of order, because nothing may depend on what was shown before.
+        let w = watched(staging("", "${brick.replace("#", ", \"on_from\": 1, \"on_until\": 3")}$cup", walk), [4.0, 0.0, 1.0, 1.0 + e, 2.0, 3.0 - e, 3.0, 3.0 + e, 1.5, 1.5 + e, 2.0 + e])?
+        assert near_to(w[1][1].center(), v3(1.0, -0.3, 1.0), 1.0e-5) && w[1][1].min == w[2][1].min
+        assert near_to(w[2][1].center(), w[3][1].center(), 0.002) && near_to(w[2][1].size(), w[3][1].size(), 0.002)
+        assert !near_to(w[4][1].center(), w[2][1].center(), 0.5)
+        assert near_to(w[5][1].center(), w[6][1].center(), 0.002) && near_to(w[6][1].center(), w[7][1].center(), 1.0e-5) && near_to(w[0][1].center(), w[6][1].center(), 1.0e-5)
+        // Its distance to the hand is what it was when it was taken.
+        let bare = watched(staging("", LOAD_B.replace("@", ", \"on\": \"a.left_forearm\""), walk), [1.0, 2.0, 3.0])?
+        let far = bare[0][1].center().sub(w[2][1].center()).length()
+        assert (bare[1][1].center().sub(w[4][1].center()).length() - far).abs() < 1.0e-4 && (bare[2][1].center().sub(w[6][1].center()).length() - far).abs() < 1.0e-4
+        // The cup rides on the brick for a while.
+        assert near_to(w[8][2].center(), v3(1.2, 0.0, 1.5), 1.0e-5) && near_to(w[9][2].center(), w[8][2].center(), 0.002)
+        assert !near_to(w[4][2].center(), w[8][2].center(), 0.1) && near_to(w[10][2].center(), w[4][2].center(), 1.0e-5) && near_to(w[0][2].center(), w[4][2].center(), 1.0e-5)
+        // Changing hands with keys, and then nobody holds it.
+        let keys = "\"objects.b.on\": {\"0s\": \"a.left_forearm\", \"1s\": \"a.right_forearm\", \"2s\": \"\"}"
+        let k = watched(staging("", LOAD_B.replace("@", ""), keys), [0.5, 1.5, 2.5])?
+        assert near_to(k[0][1].center(), v3(0.2, 0.0, 0.85), 1.0e-4) && near_to(k[1][1].center(), v3(-0.2, 0.0, 0.85), 1.0e-4) && near_to(k[2][1].center(), math.Vec3.ZERO, 1.0e-5)
+    }
+}
+
+test "attach: one hand reaches for what the other one holds" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let held = LOAD_B.replace("@", ", \"on\": \"a.left_forearm\", \"position\": [-0.05, 0, 0]")
+        for more in ["", ", \"joints\": 3"] {
+            // With three joints the back bends too, which moves the hand that holds the brick, and so the brick.
+            let text = staging(", \"bones\": {\"left_arm\": {\"rotation\": [-60, 0, 0]}, \"left_forearm\": {\"rotation\": [0, 40, -50]}, \"right_forearm\": {\"reach\": \"b\", \"grip\": [-0.5, 0, 0]$more}}", held, "")
+            let st = Stage {}
+            std.sys.Fs.write("pole.glb", pole("", "rig:LeftArm"))?
+            let script = open_script(parse(text)?, ".", mut st.library)?
+            let w = st.pose(script.at(0.0))?
+            assert w.things[0].misses.len() == 0
+            let m = st.library.models[script.models[0] ?? 0]
+            let hand = end_of(m, st.struck[0].pose, "right_forearm")
+            let brick = w.things[1].bounds
+            assert hand.x > brick.min.x - 1.0e-3 && hand.x < brick.max.x && hand.z > brick.min.z - 1.0e-3 && hand.z < brick.max.z + 1.0e-3
+        }
+        // Two figures that each reach for what the other holds have no exact answer, but do get one.
+        let other = ", {\"name\": \"c\", \"shape\": \"m\", \"material\": \"red\", \"position\": [0, -0.8, 0], \"rotation\": [0, 0, 180], \"bones\": {\"left_forearm\": {\"reach\": \"b\"}}}, {\"name\": \"d\", \"shape\": \"sphere\", \"material\": \"red\", \"scale\": 0.1, \"on\": \"c.left_forearm\"}"
+        let both = at_once(staging(", \"bones\": {\"left_forearm\": {\"reach\": \"d\"}}", "$held$other", ""))?
+        for b in both { assert b.center().length() < 5.0 }
+    }
+}
+
+test "attach: mistakes are explained" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("pole.glb", pole("", "rig:LeftArm"))?
+        let two = ", {\"name\": \"b\", \"shape\": \"box\", \"material\": \"red\"@}, {\"name\": \"c\", \"shape\": \"box\", \"material\": \"red\", \"on\": \"b\"}"
+        let cases = [
+            ("\"on\": \"a.left_hnd\"", "no bone called"), ("\"on\": \"a.left_fot\"", "did you mean \"left_foot\"?"), ("\"on\": \"q.hand\"", "no object called \"q\""), ("\"on\": \"b\"", "is the object itself")
+            ("\"on\": \"c\"", "would hang from itself"), ("\"on\": \"c.hand\"", "\"c\" has no bones"), ("\"on_from\": 2", "needs `on`"), ("\"on\": \"a\", \"on_from\": 2, \"on_until\": 1", "comes before `on_from`")
+            ("\"grip\": [0, 0, 1], \"anchor\": \"bottom\"", "keep one"), ("\"parent\": \"a\"", "did you mean \"on\"?"), ("\"on\": \"a\", \"repeat\": {\"count\": [2, 1, 1], \"spacing\": [1, 1, 1]}", "doesn't work on something"),
+            ("\"repeat\": {\"count\": [2, 1, 1], \"spacing\": [1, 1, 1]}", "isn't in one place"), ("\"on\": \"\"", "none"), ("\"on\": \"a.left_foot\", \"on_from\": 1", "none"),
+        ]
+        for c in cases { assert complaints(staging("", two.replace("@", ", ${c.0}"), "")).contains(c.1) }
+        let keyed = staging("", two.replace("@", ""), "\"objects.b.on\": {\"0s\": \"a\", \"1s\": \"@\"}")
+        assert complaints(keyed.replace("@", "a.left_foot")) == "none"
+        assert !complaints("{\"materials\": {\"m\": {}}, \"objects\": [{\"shape\": \"box\", \"material\": \"m\"}]}").contains("hang")
+        assert complaints(keyed.replace("@", "c")).contains("on.1s: \"b\" would hang from itself")
+        assert complaints(keyed.replace("@", "a.left_fot")).contains("did you mean \"left_foot\"?")
+        assert complaints(staging("", two.replace("@", ", \"on_from\": 1"), "\"objects.b.on\": {\"0s\": \"a\"}")).contains("keep one")
+        assert complaints(staging("", two.replace("@", ", \"on\": \"a\", \"on_from\": 1"), "\"objects.b.on_from\": {\"0s\": 1}")).contains("can't change over time")
+        // By itself, it is on nothing and reaches for nobody.
+        let doc = parse(staging(", \"bones\": {\"left_foot\": {\"reach\": \"b\", \"rotation\": [0, 0, 5]}}", two.replace("@", ", \"on\": \"a\", \"on_from\": 1"), "\"objects.a.bones.left_foot.reach\": {\"0s\": \"b\"}, \"objects.b.on\": {\"0s\": \"a\"}"))?
+        for n in ["a", "b", "c"] { assert complaints(only_object(doc, n)?.encode()) == "none" }
+        assert only_object(doc, "a")?.encode().contains("\"rotation\":[0,0,5]")
+    }
+}

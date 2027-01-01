@@ -1,0 +1,345 @@
+/// What hands can do to the parts of a model, as changes to the scene's text: giving a part other numbers, adding,
+/// taking out, joining. Nothing here knows about a window or a picture.
+namespace kiln
+
+/// The shapes that come with Kiln and that a part can be as well.
+const PLAIN_SHAPES: [str; 5] = ["box", "sphere", "cylinder", "cone", "torus"]
+
+/// What there is to get at in a thing: the shapes of a drawing, the parts of a model, the one part that a plain shape
+/// is, the pieces of a .glb file, or nothing.
+@derive(Copy, Eq)
+pub enum Makeup { Whole, Shapes, Parts, Plain, Pieces }
+
+pub fn makeup(doc: std.json.Value, name: str) -> Makeup {
+    let shape = text(object_of(doc, name), .Null, "shape")
+    let m = child(child(doc, "meshes"), shape)
+    if child(m, "drawing").len() > 0 { return .Shapes }
+    if child(m, "parts").len() > 0 { return .Parts }
+    if m.is_null() { return if position_of(PLAIN_SHAPES, shape) is .Some(_) { .Plain } else { .Whole } }
+    if text(m, .Null, "file").ends_with(".glb") { .Pieces } else { .Whole }
+}
+
+/// The parts of a thing as its text has them.
+pub struct PartList {
+    /// What the mesh is called, or will be.
+    mesh: str
+    parts: std.json.Value
+    /// Whether the size of the thing went into its part. Then the thing itself has none.
+    baked: bool = false
+}
+
+pub fn parts_in(doc: std.json.Value, name: str) -> Option<PartList> {
+    let o = object_of(doc, name)
+    let shape = text(o, .Null, "shape")
+    match makeup(doc, name) {
+        .Parts => .Some(PartList { mesh: shape, parts: child(child(child(doc, "meshes"), shape), "parts") })
+        .Plain => {
+            let size = as_list(child(o, "scale"), 1.0)
+            if size.len() == 1 { size = [size[0], size[0], size[0]] }
+            let even = size[0] == size[1] && size[1] == size[2]
+            let baked = track_of(doc, name, "scale") is .None && (even || shape != "torus") && size[0] > 0.0 && size[1] > 0.0 && size[2] > 0.0
+            if !baked { size = [1.0, 1.0, 1.0] }
+            if shape == "torus" { size = [size[0], size[0], precise(size[0] * 0.25)] }
+            let taken = keys_of(child(doc, "meshes"))
+            for k in PART_SHAPES { taken.push(k.clone()) }
+            for k in BUILT_IN { taken.push(k.clone()) }
+            // A dot in a name would end it.
+            let mesh = free_name(taken, name.replace(".", "_"))
+            let whole = try { parse("[{\"name\": ${quote(shape)}, \"shape\": ${quote(shape)}, \"size\": ${listed_text(size)}}]")? } catch { Issue { .. } => return .None }
+            .Some(PartList { mesh, parts: move whole, baked })
+        }
+        _ => .None
+    }
+}
+
+/// Whether a thing has no more than one part.
+pub fn one_piece(doc: std.json.Value, name: str) -> bool { parts_in(doc, name) is .Some(m) && m.parts.len() == 1 }
+
+pub fn part_named(parts: std.json.Value, name: str) -> Option<std.json.Value> {
+    for i in 0..parts.len() { if parts.at_view(i) is .Some(p) && text(p, .Null, "name") == name { return .Some(p.to_owned()) } }
+    .None
+}
+pub fn part_names(parts: std.json.Value) -> Vec<str> { [if parts.at_view(i) is .Some(p) { text(p, .Null, "name") } else { "" } for i in 0..parts.len()] }
+
+/// How many things have this model, themselves or in one of their parts.
+pub fn sharers(doc: std.json.Value, mesh: str) -> u64 {
+    let n: u64 = 0
+    let all = child(doc, "objects")
+    for i in 0..all.len() { if all.at_view(i) is .Some(o) && text(o, .Null, "shape") == mesh { n += 1 } }
+    let meshes = child(doc, "meshes")
+    for k in keys_of(meshes) {
+        let parts = child(child(meshes, k), "parts")
+        for i in 0..parts.len() { if parts.at_view(i) is .Some(p) && text(p, .Null, "shape") == mesh { n += 1 } }
+    }
+    n
+}
+
+/// The model whose parts hands may change, and what makes it one: a plain shape becomes a model of one part, and one
+/// that others have too is copied, unless `every` one of them should change.
+pub fn own_parts(scene: str, doc: std.json.Value, name: str, every: bool) -> Option<(str, Vec<Change>)> {
+    let .Some(m) = parts_in(doc, name) else { return .None }
+    let out: Vec<Change> = []
+    if makeup(doc, name) == .Plain {
+        let shape = text(object_of(doc, name), .Null, "shape")
+        let size = if m.parts.at_view(0) is .Some(p) { listed_text(as_list(child(p, "size"), 1.0)) } else { "[1, 1, 1]" }
+        out.push(change(["meshes", m.mesh.clone()], "{\"parts\": [\n      {\"name\": ${quote(shape)}, \"shape\": ${quote(shape)}, \"size\": $size}\n    ]}"))
+        out.push(change(["objects", name.clone(), "shape"], quote(m.mesh)))
+        if m.baked && object_of(doc, name).get_view("scale") is .Some(_) { out.push(Change { path: ["objects", name.clone(), "scale"], text: .None }) }
+        return .Some((m.mesh.clone(), move out))
+    }
+    if every { return .Some((m.mesh.clone(), move out)) }
+    if sharers(doc, m.mesh) < 2 { return .Some((m.mesh.clone(), move out)) }
+    let (mesh, make) = own_mesh(scene, doc, name, m.mesh)
+    if mesh != m.mesh { return .Some((mesh, make)) }
+    // Only others' parts have it, and they keep the one there is.
+    let new = free_name(keys_of(child(doc, "meshes")), m.mesh)
+    out.push(change(["meshes", new.clone()], written_at(scene, ["meshes", m.mesh.clone()]) ?? "{}"))
+    out.push(change(["objects", name.clone(), "shape"], quote(new)))
+    .Some((new, move out))
+}
+
+pub fn part_group(mesh: str, part: str) -> str { "meshes.$mesh.parts.$part.*" }
+
+/// What a field of a part is that nobody wrote.
+priv fn usual_of(shape: str, field: str) -> str {
+    if field == "position" || field == "rotation" { "[0, 0, 0]" } else if field == "size" { if shape == "torus" { "[1, 1, 0.25]" } else { "[1, 1, 1]" } } else if field == "top" { if shape == "cone" { "0" } else { "1" } } else if field == "scale" || field == "height" { "1" } else if field == "radius" { "0.1" } else { "0" }
+}
+
+/// Fields that say how a part is, one way or the other. The rest is about how it looks at a moment.
+priv fn is_choice(field: str) -> bool { position_of(["op", "curve", "closed", "material", "shape", "bone", "mirror"], field) is .Some(_) }
+
+/// Sets fields of a part: for good, or at this moment if the part changes over time. An empty text takes a field away.
+pub fn part_given(scene: str, doc: std.json.Value, root: std.json.Value, name: str, part: str, fields: [(str, str)], time: f64, every: bool) -> Vec<Change> {
+    let .Some((mesh, out)) = own_parts(scene, doc, name, every) else { return [] }
+    let out = move out
+    let now = doc.clone()
+    if out.len() > 0 { now = try { parse(edited(scene, out)?.0)? } catch { Issue { .. } => return [] } }
+    let shape = text(part_named(child(child(child(now, "meshes"), mesh), "parts"), part) ?? std.json.Value.Null, .Null, "shape")
+    let all: Vec<Given> = []
+    for f in fields {
+        let path: Vec<str> = ["meshes", mesh.clone(), "parts", part.clone(), f.0.clone()]
+        if f.1.is_empty() {
+            out.push(Change { path: move path, text: .None })
+            continue
+        }
+        if is_choice(f.0) {
+            out.push(change(path, f.1))
+            continue
+        }
+        all.push(Given { path: [k.clone() for k in path], was: value_now(now, root, path, time) ?? usual_of(shape, f.0), now: f.1.clone() })
+    }
+    for c in given_at(now, part_group(mesh, part), all, time) { out.push(Change { path: c.path.clone(), text: c.text.clone(), at: c.at }) }
+    out
+}
+
+/// Adds a part, after `after` or at the end. `fields` is all of it but its name. Gives that as well.
+pub fn part_added(scene: str, doc: std.json.Value, name: str, wanted: str, fields: str, after: str, every: bool) -> (str, Vec<Change>) {
+    let .Some(m) = parts_in(doc, name) else { return ("", []) }
+    let .Some((mesh, out)) = own_parts(scene, doc, name, every) else { return ("", []) }
+    let out = move out
+    let names = part_names(m.parts)
+    let new = free_name(names, wanted)
+    out.push(Change { path: ["meshes", mesh, "parts", new.clone()], text: .Some("{\"name\": ${quote(new)}, $fields}"), at: if position_of(names, after) is .Some(i) { .Some(i + 1) } else { .None } })
+    (new, out)
+}
+
+/// The tracks that belong to a part.
+priv fn part_tracks(doc: std.json.Value, mesh: str, part: str) -> Vec<str> { [k.clone() for k in keys_of(child(doc, "animate")) if k.starts_with("meshes.$mesh.parts.$part.")] }
+
+/// Takes a part away, with whatever moves it. None if there would be nothing left.
+pub fn part_removed(scene: str, doc: std.json.Value, name: str, part: str, every: bool) -> Option<Vec<Change>> {
+    let .Some(m) = parts_in(doc, name) else { return .None }
+    if m.parts.len() < 2 { return .None }
+    let .Some((mesh, out)) = own_parts(scene, doc, name, every) else { return .None }
+    let out = move out
+    out.push(Change { path: ["meshes", mesh.clone(), "parts", part.clone()], text: .None })
+    // Those of a copy that is only being made are in it by now.
+    let gone: Vec<str> = ["meshes.$mesh.parts.${k["meshes.${m.mesh}.parts.".len()..]}" for k in part_tracks(doc, m.mesh, part)]
+    if gone.len() > 0 && gone.len() == keys_of(child(doc, "animate")).len() && mesh == m.mesh { out.push(Change { path: ["animate"], text: .None }) } else { for k in gone { out.push(Change { path: ["animate", k.clone()], text: .None }) } }
+    .Some(move out)
+}
+
+/// Another part like this one, at `at`, right after it. Gives its name.
+pub fn part_copied(scene: str, doc: std.json.Value, name: str, part: str, at: str, every: bool) -> (str, Vec<Change>) fails { Issue } {
+    let .Some(m) = parts_in(doc, name) else { return ("", []) }
+    let .Some((mesh, out)) = own_parts(scene, doc, name, every) else { return ("", []) }
+    let out = move out
+    let names = part_names(m.parts)
+    let new = free_name(names, part)
+    let p = part_named(m.parts, part) ?? return ("", [])
+    let written = written_at(scene, ["meshes", m.mesh.clone(), "parts", part.clone()]) ?? p.encode()
+    let own = edited(written, [change(["name"], quote(new)), change(["position"], at)])?.0
+    out.push(Change { path: ["meshes", mesh.clone(), "parts", new.clone()], text: .Some(own), at: .Some((position_of(names, part) ?? names.len()) + 1) })
+    // Whatever moves goes along, except for its place, which is another one.
+    let stem = "meshes.${m.mesh}.parts.$part."
+    for k in part_tracks(doc, m.mesh, part) { if k[stem.len()..] != "position" { out.push(change(["animate", "meshes.$mesh.parts.$new.${k[stem.len()..]}"], written_at(scene, ["animate", k.clone()]) ?? "{}")) } }
+    (new, out)
+}
+
+/// Where a thing stands, for one that is put there by itself. Nothing but its place counts.
+pub struct Standing { at: math.Vec3, turn: math.Quat, size: math.Vec3, places: u32 }
+
+priv fn standing_text(w: Standing) -> str {
+    let out = "\"position\": ${spoken_vec(w.at, w.places)}"
+    let turn = degrees_of(w.turn, math.Vec3.ZERO)
+    if turn.length() > 0.005 { out.push(", \"rotation\": ${spoken_vec(turn, 2)}") }
+    if w.size != math.Vec3.ONE { out.push(", \"scale\": ${if w.size.x == w.size.y && w.size.y == w.size.z { number(precise(w.size.x.to_f64())) } else { listed_text([precise(w.size.x.to_f64()), precise(w.size.y.to_f64()), precise(w.size.z.to_f64())]) }}") }
+    out
+}
+
+/// Makes a part a thing of its own that stands where it is. With `alone` that is where the part is, or else its model.
+/// Gives its name.
+pub fn part_taken_out(scene: str, doc: std.json.Value, name: str, part: str, stands: Standing, alone: bool, every: bool) -> Option<(str, Vec<Change>)> {
+    let .Some(m) = parts_in(doc, name) else { return .None }
+    let .Some(p) = part_named(m.parts, part) else { return .None }
+    let .Some(make) = part_removed(scene, doc, name, part, every) else { return .None }
+    let make = move make
+    let new = free_name(names_of(doc), part.replace(".", "_"))
+    let taken = keys_of(child(doc, "meshes"))
+    for k in PART_SHAPES { taken.push(k.clone()) }
+    for k in BUILT_IN { taken.push(k.clone()) }
+    let mesh = free_name(taken, new)
+    let own = object_of(doc, name)
+    let wears = text(p, .Null, "material")
+    if wears.is_empty() { wears = text(own, .Null, "material") }
+    let off: Vec<Change> = [Change { path: [k.clone()], text: .None } for k in (if alone { ["op", "bone", "blend", "material", "position", "rotation", "scale"][..] } else { ["op", "bone", "blend", "material"][..] }) if p.get_view(k) is .Some(_)]
+    let bare = try { edited(written_at(scene, ["meshes", m.mesh.clone(), "parts", part.clone()]) ?? p.encode(), off)?.0 } catch { Issue { .. } => return .None }
+    make.push(change(["meshes", mesh.clone()], "{\"parts\": [\n      $bare\n    ]}"))
+    let worn = if wears.is_empty() { "" } else { "\"material\": ${quote(wears)}, " }
+    let shading = if own.get_view("shading") is .Some(v) { ", \"shading\": ${v.encode()}" } else { "" }
+    make.push(change(["objects", new.clone()], "{\"name\": ${quote(new)}, \"shape\": ${quote(mesh)}, $worn${standing_text(stands)}$shading}"))
+    let stem = "meshes.${m.mesh}.parts.$part."
+    for k in part_tracks(doc, m.mesh, part) { make.push(change(["animate", "meshes.$mesh.parts.$part.${k[stem.len()..]}"], written_at(scene, ["animate", k.clone()]) ?? "{}")) }
+    .Some((new, move make))
+}
+
+/// The things that can go together with this one as one model.
+pub fn joinable(doc: std.json.Value, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let kind = makeup(doc, name)
+    if kind != .Parts && kind != .Plain { return out }
+    let meshes = child(doc, "meshes")
+    let mine = text(object_of(doc, name), .Null, "shape")
+    // What is inside another model keeps still.
+    if child(child(meshes, mine), "bones").len() > 0 { return out }
+    for n in names_of(doc) {
+        let k = makeup(doc, n)
+        if n == name || k != .Parts && k != .Plain { continue }
+        let other = text(object_of(doc, n), .Null, "shape")
+        if k == .Parts && kind == .Parts && position_of(made_from(meshes, mine), other) is .Some(_) { continue }
+        out.push(n.clone())
+    }
+    out
+}
+
+/// Where a part goes that stands like this in its model. None if that takes more than turning and an even size.
+pub struct SetIn { at: math.Vec3, turn: math.Quat, size: f32 }
+pub fn set_in(t: math.Transform) -> Option<SetIn> {
+    let (x, y, z) = (t.x_axis.length(), t.y_axis.length(), t.z_axis.length())
+    let k = (x + y + z) / 3.0
+    if k < 1.0e-9 || (x - y).abs() > k * 2.0e-3 || (y - z).abs() > k * 2.0e-3 { return .None }
+    let m = math.Mat3.from_cols(t.x_axis.scale(1.0 / x), t.y_axis.scale(1.0 / y), t.z_axis.scale(1.0 / z))
+    if m.x_axis.dot(m.y_axis).abs() > 2.0e-3 || m.y_axis.dot(m.z_axis).abs() > 2.0e-3 || m.x_axis.cross(m.y_axis).dot(m.z_axis) < 0.0 { return .None }
+    .Some(SetIn { at: t.translation, turn: quat_of(m), size: k })
+}
+
+/// Makes a thing a part of another one. `to` goes from the model of the first to that of the other, whose own size is
+/// in it. Fails with why it can't be.
+pub fn joined_to(scene: str, doc: std.json.Value, name: str, into: str, to: math.Transform, places: u32, every: bool) -> (str, Vec<Change>) fails { Issue } {
+    let .Some(m) = parts_in(doc, name) else { fail Issue { path: "", message: "${said(name)} is no model" } }
+    let kind = makeup(doc, name)
+    let wears = text(object_of(doc, name), .Null, "material")
+    let copies = false
+    let bare = 0u64
+    for i in 0..m.parts.len() { if m.parts.at_view(i) is .Some(p) {
+        for k in ["repeat", "around", "mirror"] { if p.get_view(k) is .Some(_) { copies = true } }
+        if text(p, .Null, "material").is_empty() { bare += 1 }
+    } }
+    let made: Vec<Change> = []
+    let fields = ""
+    let single = m.parts.len() == 1 && !copies && part_tracks(doc, m.mesh, part_names(m.parts)[0]).len() == 0
+    let t = to
+    if single && m.parts.at_view(0) is .Some(p) { t = to.mul(placements(p.to_owned())[0]) }
+    let .Some(w) = set_in(t) else { fail Issue { path: "", message: "${said(name)} is stretched, and a part has the same size in all directions" } }
+    let where_ = "\"position\": ${spoken_vec(w.at, places)}"
+    let turn = degrees_of(w.turn, math.Vec3.ZERO)
+    if turn.length() > 0.005 { where_.push(", \"rotation\": ${spoken_vec(turn, 2)}") }
+    let size = precise(w.size.to_f64())
+    if (w.size - 1.0).abs() > 1.0e-4 { where_.push(", \"scale\": ${number(size)}") }
+    if single && m.parts.at_view(0) is .Some(p) {
+        // It keeps all else that it says about itself.
+        for k in keys_of(p.to_owned()) { if position_of(["name", "position", "rotation", "scale", "op", "bone"], k) is .None { fields.push("${quote(k)}: ${written_at(scene, ["meshes", m.mesh.clone(), "parts", "0", k.clone()]) ?? child(p.to_owned(), k).encode()}, ") } }
+        if bare > 0 && !wears.is_empty() { fields.push("\"material\": ${quote(wears)}, ") }
+        if kind == .Parts && sharers(doc, m.mesh) == 1 { made.push(Change { path: ["meshes", m.mesh.clone()], text: .None }) }
+    } else {
+        fields.push("\"shape\": ${quote(m.mesh)}, ")
+        // One material for all of it, or each part says its own.
+        if bare == m.parts.len() && !wears.is_empty() { fields.push("\"material\": ${quote(wears)}, ") } else if bare > 0 && !wears.is_empty() {
+            for n in part_names(m.parts) { if text(part_named(m.parts, n) ?? std.json.Value.Null, .Null, "material").is_empty() { made.push(change(["meshes", m.mesh.clone(), "parts", n.clone(), "material"], quote(wears))) } }
+        }
+    }
+    let (new, out) = part_added(scene, doc, into, if single && kind == .Parts { part_names(m.parts)[0].clone() } else { name.replace(".", "_") }, "$fields$where_", "", every)
+    let out = move out
+    if new.is_empty() { fail Issue { path: "", message: "${said(into)} is no model" } }
+    for c in made { if c.text is .Some(_) { out.push(Change { path: c.path.clone(), text: c.text.clone() }) } }
+    for c in removed_from(scene, doc, name) { out.push(Change { path: c.path.clone(), text: c.text.clone(), at: c.at }) }
+    for c in made { if c.text is .None { out.push(Change { path: c.path.clone(), text: .None }) } }
+    (new, out)
+}
+
+// ---- Seeing what is inside.
+
+/// How far to put each part from where it is, so that one sees all of them. Whatever cuts goes along with what it cuts.
+pub fn spread_out(meshes: std.json.Value, mesh: str, much: f32) -> Vec<(str, math.Vec3)> {
+    let none: Vec<Issue> = []
+    let g = read_solid(meshes, mesh, [], mut none)
+    let n = g.parts.len()
+    let boxes: Vec<Box3> = Vec.filled(n, Box3 {})
+    let adds: Vec<bool> = Vec.filled(n, false)
+    let all = Box3 {}
+    for i in g.first..g.leaves.len() {
+        let l = g.leaves[i]
+        let k = l.part.to_u64()
+        // The first copy of each. A line comes in stretches, which are all of one copy.
+        if boxes[k].min.x > boxes[k].max.x || l.body is .Path { .. } { boxes[k] = boxes[k].join(l.bounds) }
+        if l.op == .Add {
+            adds[k] = true
+            all = all.join(l.bounds)
+        }
+    }
+    let out: Vec<math.Vec3> = Vec.filled(n, math.Vec3.ZERO)
+    if all.min.x > all.max.x { return [] }
+    let long = all.size().length()
+    let seen: Vec<math.Vec3> = []
+    for k in 0..n {
+        if !adds[k] { continue }
+        let c = boxes[k].center()
+        let way = c.sub(all.center())
+        let same = 0u64
+        for q in seen { if q.sub(c).length() < long * 0.04 { same += 1 } }
+        seen.push(c)
+        // Things around the same middle would stay in each other.
+        if same > 0 {
+            let (sin, cos) = std.f32.sin_cos((same - 1).to_f32() * 2.4)
+            way = way.add(v3(cos, 0.0, sin).scale(long * 0.4))
+        }
+        out[k] = way.scale(much * 1.6)
+    }
+    for k in 0..n {
+        if adds[k] { continue }
+        let best: f32 = -1.0
+        for j in 0..k {
+            if !adds[j] { continue }
+            let a = boxes[k]
+            let b = boxes[j]
+            let w = v3(std.f32.min(a.max.x, b.max.x) - std.f32.max(a.min.x, b.min.x), std.f32.min(a.max.y, b.max.y) - std.f32.max(a.min.y, b.min.y), std.f32.min(a.max.z, b.max.z) - std.f32.max(a.min.z, b.min.z))
+            if w.x < 0.0 || w.y < 0.0 || w.z < 0.0 { continue }
+            let much_ = w.x * w.y * w.z
+            if much_ > best {
+                best = much_
+                out[k] = out[j]
+            }
+        }
+    }
+    [(g.parts[k].clone(), out[k]) for k in 0..n]
+}

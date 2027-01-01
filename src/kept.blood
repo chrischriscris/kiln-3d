@@ -1,0 +1,301 @@
+/// Models made from parts, and how things fell, kept on disk so that the next picture doesn't have to work them out again. A file is found by a
+/// hash of what the model comes out of and of the program that built it, so none is ever out of date: at worst nobody
+/// asks for it any more, and then it makes room for newer ones.
+namespace kiln
+
+/// What building finds out. The rest of a model takes no time.
+pub struct Kept { pieces: Vec<Piece>, parts: Vec<Part>, built: Built }
+
+/// All of them together, and one of them alone, in bytes.
+const SHELF_ROOM: u64 = 128 << 20
+const ONE_ROOM: u64 = 32 << 20
+
+/// The folder for them, and in a second line what tells this program from others. Empty if there is no place for it.
+pub fn shelf() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let mac = std.os.target() is .MacOs
+    let caches: Option<str> = if std.sys.Env.var("KILN_MEMORY") is .Some(m) { .Some(m) } else {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let usual = if home.is_empty() { Option<str>.None } else { Option<str>.Some(std.path.join(home, if mac { "Library/Caches/Kiln" } else { ".cache/kiln" })) }
+        if mac { usual } else if std.sys.Env.var("XDG_CACHE_HOME") is .Some(x) && x.starts_with("/") { .Some(std.path.join(x, "kiln")) } else { usual }
+    }
+    let .Some(folder) = caches else { return "" }
+    try {
+        let me = std.sys.Process.self_path()?
+        let s = std.sys.Fs.stat(me)?
+        "${std.path.join(folder, "Models")}\n$me ${s.len} ${s.modified.ns} ${s.changed.ns} ${s.inode}"
+    } catch { std.sys.IoError { .. } => "" }
+}
+
+priv fn Library.place_of(l: Library, name: str, recipe: str) -> str {
+    let lines = l.shelf.split("\n")
+    let key = "${l.shelf}\n${quote(name)}\n$recipe"
+    std.path.join(lines[0], std.enc.hex_32(std.hash.blake3(std.bytes.of_str(key))))
+}
+
+/// The file about it, or nothing.
+pub fn Library.taken_down(l: Library, name: str, recipe: str) -> Vec<u8> needs { std.sys.Fs } {
+    if l.shelf.is_empty() { return [] }
+    try { std.sys.Fs.read(l.place_of(name, recipe))? } catch { std.sys.IoError { .. } => [] }
+}
+
+/// Keeps it for next time. If that doesn't work, it is only built again.
+pub fn Library.put_up(l: Library, name: str, recipe: str, data: [u8]) needs { std.sys.Fs } {
+    if l.shelf.is_empty() || data.len() == 0 || data.len() > ONE_ROOM { return }
+    let path = l.place_of(name, recipe)
+    try {
+        let folder = std.path.parent(path) ?? "."
+        std.sys.Fs.make_dir_all(folder)?
+        clear_shelf(folder, data.len())?
+        // Should two write it at once, they write the same, and the sum tells if someone reads half of it.
+        let next = "$path.part"
+        let fd = std.sys.Fs.open(next, .Truncate)?
+        let wrote = try { std.sys.Fs.write_all(fd, data)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.close(move fd)?
+        if wrote { std.sys.Fs.rename(next, path)? } else { std.sys.Fs.remove(next)? }
+    } catch { std.sys.IoError { .. } => {} }
+}
+
+/// Drops the oldest until `more` fits.
+priv fn clear_shelf(folder: str, more: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: Vec<(i64, u64, str)> = []
+    let sum = more
+    for e in std.sys.Fs.list(folder)? {
+        if !(e.kind is .File) { continue }
+        let path = std.path.join(folder, e.name)
+        let s = std.sys.Fs.stat(path) catch { _ => continue }
+        sum += s.len
+        all.push((s.modified.ns, s.len, path))
+    }
+    if sum <= SHELF_ROOM { return }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    for a in all {
+        // Down to three quarters, so that this isn't for every model.
+        if sum <= SHELF_ROOM / 4 * 3 { break }
+        let _ = try { std.sys.Fs.remove(a.2)?; true } catch { std.sys.IoError { .. } => false }
+        sum -= a.1
+    }
+}
+
+priv struct Packer { out: Vec<u8> = [] }
+
+@inline(always)
+priv fn Packer.n(mut p: Packer, x: u32) { for b in 0u32..4 { p.out.push(((x >> (b * 8)) & 255).to_u8()) } }
+priv fn Packer.long(mut p: Packer, x: u64) {
+    p.n((x & 0xffff_ffff).to_u32())
+    p.n((x >> 32).to_u32())
+}
+priv fn Packer.count(mut p: Packer, x: u64) { p.long(x) }
+priv fn Packer.real(mut p: Packer, x: f64) { p.long(x.to_bits()) }
+priv fn Packer.word(mut p: Packer, s: str) {
+    p.count(s.len())
+    p.out.append_copy(std.bytes.of_str(s))
+}
+priv fn Packer.words(mut p: Packer, all: [str]) {
+    p.count(all.len())
+    for s in all { p.word(s) }
+}
+priv fn Packer.points(mut p: Packer, all: [math.Vec3]) {
+    p.count(all.len())
+    p.out.reserve(all.len() * 12)
+    for v in all {
+        p.n(v.x.to_bits())
+        p.n(v.y.to_bits())
+        p.n(v.z.to_bits())
+    }
+}
+priv fn Packer.corners(mut p: Packer, all: [Corners]) {
+    p.count(all.len())
+    p.out.reserve(all.len() * 12)
+    for t in all {
+        p.n(t.a)
+        p.n(t.b)
+        p.n(t.c)
+    }
+}
+
+/// What `kept_in` reads.
+pub fn packed(m: Model) -> Vec<u8> {
+    let .Some(b) = m.built else { return [] }
+    let p = Packer {}
+    p.long(0)
+    p.count(m.pieces.len())
+    for k in m.pieces {
+        p.points(k.mesh.verts)
+        p.points(k.mesh.normals)
+        p.corners(k.mesh.tris)
+        p.corners(k.mesh.normal_idx)
+        p.count(k.uv.len())
+        for u in k.uv {
+            p.n(u.0.to_bits())
+            p.n(u.1.to_bits())
+        }
+        p.count(k.tint.len())
+        for t in k.tint { p.n(t) }
+        p.count(k.joints.len())
+        for j in k.joints { for q in j { p.n(q.to_u32()) } }
+        p.count(k.weights.len())
+        for w in k.weights { for q in w { p.n(q.to_bits()) } }
+        p.long(k.material)
+        p.count(k.targets.len())
+        for t in k.targets {
+            p.count(t.who.len())
+            for w in t.who { p.n(w) }
+            p.points(t.by)
+            p.points(t.lean)
+        }
+    }
+    p.count(m.parts.len())
+    for k in m.parts {
+        p.long(k.piece)
+        p.long(k.bone)
+        p.long(if k.skin is .Some(s) { s + 1 } else { 0 })
+        p.long(k.face)
+    }
+    p.real(b.volume)
+    p.count(b.pieces.len())
+    for w in b.pieces { p.words(w) }
+    p.count(b.loose.len())
+    for w in b.loose { p.words(w) }
+    p.words(b.notes)
+    p.n(b.cell.to_bits())
+    p.count(b.parts.len())
+    for q in b.parts {
+        p.word(q.0)
+        p.real(q.1)
+    }
+    p.count(b.follows.len())
+    for f in b.follows { p.real(f) }
+    summed(move p.out)
+}
+
+/// With its sum at the start, where there has to be room for it.
+priv fn summed(move out: Vec<u8>) -> Vec<u8> {
+    let sum = std.hash.xxh64(out[8..], 1)
+    for i in 0u64..8 { out[i] = ((sum >> (i * 8)) & 255).to_u8() }
+    move out
+}
+priv fn summed_right(data: [u8]) -> bool { data.len() >= 16 && std.bytes.load_u64_le(data, 0) == std.hash.xxh64(data[8..], 1) }
+
+priv struct Unpacker { data: [u8], at: u64 = 0 }
+
+@inline(always)
+priv fn Unpacker.n(mut p: Unpacker) -> u32 {
+    let x = std.bytes.load_u32_le(p.data, p.at)
+    p.at += 4
+    x
+}
+@inline(always)
+priv fn Unpacker.real32(mut p: Unpacker) -> f32 { std.f32.from_bits(p.n()) }
+priv fn Unpacker.long(mut p: Unpacker) -> u64 {
+    let low = p.n().to_u64()
+    low | (p.n().to_u64() << 32)
+}
+priv fn Unpacker.real(mut p: Unpacker) -> f64 { std.f64.from_bits(p.long()) }
+priv fn Unpacker.word(mut p: Unpacker) -> str {
+    let n = p.long()
+    p.at += n
+    std.text.from_utf8_lossy(p.data[p.at - n..p.at])
+}
+priv fn Unpacker.words(mut p: Unpacker) -> Vec<str> { [p.word() for _ in 0..p.long()] }
+priv fn Unpacker.points(mut p: Unpacker) -> Vec<math.Vec3> { [math.Vec3 { x: p.real32(), y: p.real32(), z: p.real32() } for _ in 0..p.long()] }
+priv fn Unpacker.corners(mut p: Unpacker) -> Vec<Corners> { [Corners { a: p.n(), b: p.n(), c: p.n() } for _ in 0..p.long()] }
+
+/// None if the file isn't whole.
+pub fn kept_in(data: [u8]) -> Option<Kept> {
+    if !summed_right(data) { return .None }
+    let p = Unpacker { data, at: 8 }
+    let pieces: Vec<Piece> = []
+    for _ in 0..p.long() {
+        let verts = p.points()
+        let normals = p.points()
+        let tris = p.corners()
+        let normal_idx = p.corners()
+        let uv: Vec<(f32, f32)> = [(p.real32(), p.real32()) for _ in 0..p.long()]
+        let tint: Vec<u32> = [p.n() for _ in 0..p.long()]
+        let joints: Vec<[u16; 4]> = [[p.n().to_u16(), p.n().to_u16(), p.n().to_u16(), p.n().to_u16()] for _ in 0..p.long()]
+        let weights: Vec<[f32; 4]> = [[p.real32(), p.real32(), p.real32(), p.real32()] for _ in 0..p.long()]
+        let material = p.long()
+        let targets: Vec<Target> = [Target { who: [p.n() for _ in 0..p.long()], by: p.points(), lean: p.points() } for _ in 0..p.long()]
+        pieces.push(Piece { mesh: Mesh { verts, normals, tris, normal_idx }, uv, tint, joints, weights, material, targets })
+    }
+    let parts: Vec<Part> = []
+    for _ in 0..p.long() {
+        let piece = p.long()
+        let bone = p.long()
+        let skin = p.long()
+        parts.push(Part { piece, bone, skin: if skin > 0 { .Some(skin - 1) } else { .None }, face: p.long() })
+    }
+    let volume = p.real()
+    let together: Vec<Vec<str>> = [p.words() for _ in 0..p.long()]
+    let loose: Vec<Vec<str>> = [p.words() for _ in 0..p.long()]
+    let notes = p.words()
+    let cell = p.real32()
+    let shares: Vec<(str, f64)> = [(p.word(), p.real()) for _ in 0..p.long()]
+    let follows: Vec<f64> = [p.real() for _ in 0..p.long()]
+    .Some(Kept { pieces, parts, built: Built { volume, pieces: together, loose, notes, cell, parts: shares, follows } })
+}
+
+/// Every file that something in `v` may mean, and which state of it.
+pub fn states_in(v: std.json.Value, dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    if v.is_object() { for k in keys_of(v) { states_in(child(v, k), dir, mut out) } }
+    if v.as_str() is .Some(t) {
+        if !t.contains(".") { return }
+        let path = std.path.join(dir, t)
+        let s = std.sys.Fs.stat(path) catch { _ => return }
+        out.push("$path ${s.len} ${s.modified.ns} ${s.changed.ns}")
+        return
+    }
+    if !v.is_object() { for i in 0..v.len() { if v.at_view(i) is .Some(x) { states_in(x, dir, mut out) } } }
+}
+
+/// What `fall_kept_in` reads: unlike `packed`, with everything there is to say about it.
+pub fn Fall.whole(f: Fall) -> Vec<u8> {
+    let p = Packer {}
+    p.long(0)
+    p.count(f.bumps.len())
+    for b in f.bumps {
+        p.real(b.time)
+        p.long(b.a)
+        p.long(b.b)
+        p.n(b.speed.to_bits())
+        p.points([b.at])
+    }
+    p.words(f.notes)
+    p.count(f.rests.len())
+    for r in f.rests {
+        p.long(r.object)
+        p.long(if r.time is .Some(_) { 1 } else { 0 })
+        p.real(r.time ?? 0.0)
+        p.long(r.lost)
+    }
+    p.out.append_copy(f.packed())
+    summed(move p.out)
+}
+
+/// None if the file isn't whole.
+pub fn fall_kept_in(data: [u8], key: str) -> Option<Fall> {
+    if !summed_right(data) { return .None }
+    let p = Unpacker { data, at: 8 }
+    let bumps: Vec<Bump> = []
+    for _ in 0..p.long() {
+        let time = p.real()
+        let a = p.long()
+        let b = p.long()
+        let speed = p.real32()
+        bumps.push(Bump { time, a, b, speed, at: p.points()[0] })
+    }
+    let notes = p.words()
+    let rests: Vec<Rest> = []
+    for _ in 0..p.long() {
+        let object = p.long()
+        let lay = p.long() > 0
+        let time = p.real()
+        rests.push(Rest { object, time: if lay { .Some(time) } else { .None }, lost: p.long() })
+    }
+    let f = unpacked(data[p.at..], "")?
+    f.key = key.clone()
+    f.bumps = move bumps
+    f.notes = move notes
+    f.rests = move rests
+    .Some(move f)
+}

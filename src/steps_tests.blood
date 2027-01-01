@@ -1,0 +1,99 @@
+/// What a person sees of an agent's steps: the inputs, the answers, the thoughts and the pictures.
+namespace kiln
+
+const CUP: str = "{\"objects\": [{\"name\": \"cup\", \"shape\": \"sphere\", \"scale\": 0.7, \"position\": [0, 0, 1]}]}"
+
+priv fn inputs(tool: str, with: str) -> str fails { Issue } { given_told(tool, parse(with)?, CUP) }
+
+test "steps: a change shows what was there and what is there now" {
+    assert inputs("change", "{\"changes\": [{\"path\": [\"objects\", \"cup\", \"scale\"], \"value\": 0.84}]}")? == "objects › cup › scale: 0.7 → 0.84"
+    assert inputs("change", "{\"changes\": [{\"path\": [\"objects\", \"cup\"], \"value\": null}, {\"path\": [\"camera\", \"fov\"], \"value\": 30}]}")? == "objects › cup: taken away\ncamera › fov: 30"
+    let big = inputs("change", "{\"changes\": [{\"path\": [\"objects\", \"pea\"], \"value\": {\"shape\": \"sphere\", \"material\": \"green\", \"scale\": 0.1, \"position\": [0, 0, 3]}}]}")?
+    assert big == "objects › pea:\n  shape: sphere\n  material: green\n  scale: 0.1\n  position: [0, 0, 3]"
+    let endless = inputs("change", "{\"changes\": [{\"path\": [\"objects\", \"pea\"], \"value\": {\"about\": \"${"é".repeat(5_000)}\"}}]}")?
+    assert endless.len() < 1_100 && endless.ends_with(" …")
+    assert inputs("change", "{\"changes\": 3}")? == "{\"changes\":3}"
+    assert inputs("look", "{\"only\": \"cup\", \"time\": 1.5}")? == "only: cup\ntime: 1.5"
+    assert inputs("scene", "{}")? == ""
+}
+
+test "steps: an answer is shown if it says something" {
+    assert answer_told("scene", true, CUP) == "" && answer_told("guide", true, "# Long") == ""
+    assert answer_told("scene", false, "Not there") == "Not there"
+    assert answer_told("change", true, "{\"warnings\": [\"It floats\"]}") == "It floats" && answer_told("change", true, "{\"warnings\": []}") == ""
+    assert answer_told("check", true, "{\"ok\": true}") == "Nothing looks wrong." && answer_told("check", true, "{\"warnings\": [\"It shakes\"]}") == "It shakes"
+    assert answer_told("light", true, "{\"said\": [\"cup is dark\", \"roof keeps away 90% of the light from sun\"], \"lights\": []}") == "cup is dark\nroof keeps away 90% of the light from sun"
+    assert answer_told("inspect", true, "{\"triangles\": 12}") == "triangles: 12"
+}
+
+priv fn step(tool: str, with: str, ok: bool) -> str fails { Issue } { step_told(tool, parse(with)?, ok, "Added Pea") }
+
+test "steps: each has a few words, also what did not work" {
+    assert step("change", "{}", true)? == "Added Pea" && step("change", "{}", false)? == "Couldn't change the scene"
+    assert step("scene", "{}", true)? == "Read the scene" && step("inspect", "{\"name\": \"big cup\"}", true)? == "Checked Big cup"
+    assert step("look", "{}", true)? == "Looked" && step("look", "{\"only\": \"cup\", \"time\": 1.5}", true)? == "Looked at Cup, 1.5 s in"
+    assert step("look", "{\"sheet\": true}", true)? == "Looked from four sides"
+    assert step("look", "{\"crop\": \"cup\"}", true)? == "Looked closely at Cup" && step("compare", "{\"since\": \"start\"}", true)? == "Compared with how it was at first"
+    assert step("check", "{}", true)? == "Checked the movement"
+    assert step("light", "{\"object\": \"cup\"}", true)? == "Looked where the light on Cup comes from" && step("light", "{}", true)? == "Looked where the light comes from"
+    assert step("film", "{}", true)? == "Asked for a film" && step("film", "{\"sprites\": {}}", true)? == "Asked for a sprite sheet"
+}
+
+priv fn event(body: str) -> str { "{\"type\":\"stream_event\",\"event\":$body,\"parent_tool_use_id\":null}" }
+
+test "steps: sentences come in pieces, and pieces are put together" {
+    let all: Vec<(str, str)> = []
+    for l in [
+        "{\"type\":\"system\",\"subtype\":\"thinking_tokens\",\"n\":3}"
+        event("{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"The cup \"}}")
+        event("{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"is small\"}}")
+        event("{\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"name\":\"mcp__kiln__change\"}}")
+        event("{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\"}}")
+        event("{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Bigger \\\"now\\\"\"}}")
+    ] {
+        let p = piece_in(l) ?? ("mate", "?")
+        add_piece(mut all, p)
+    }
+    assert all == [("thought", "The cup is small"), ("tool", "change"), ("mate", "Bigger \"now\"")]
+    assert told(0, piece_line(all[2])) == "mate Bigger \"now\"" && told(1, piece_line(all[1])) == "tool change"
+    // What someone else thinks who was asked by the agent is not for here, and other lines go their way.
+    assert piece_in("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hm\"}},\"parent_tool_use_id\":\"t1\"}") == .Some(("", ""))
+    assert piece_in("{\"type\":\"assistant\"}") is .None && piece_in("\"stream_event\"") is .None
+}
+
+test "steps: thoughts and answers are read" {
+    assert told(0, "{\"type\": \"assistant\", \"message\": {\"content\": [{\"type\": \"thinking\", \"thinking\": \"Hm\"}]}}") == "thinks Hm"
+    assert told(1, "{\"type\": \"item.completed\", \"item\": {\"id\": \"i3\", \"type\": \"reasoning\", \"text\": \"Hm\"}}") == "thinks Hm"
+    assert told(0, "{\"type\": \"user\", \"message\": {\"content\": [{\"type\": \"tool_result\", \"tool_use_id\": \"t1\", \"content\": [{\"type\": \"text\", \"text\": \" fine\"}, {\"type\": \"image\", \"source\": {\"type\": \"base64\", \"data\": \"/seen/a.png\"}}, {\"type\": \"text\", \"text\": \"The person says: hi\"}, {\"type\": \"image\", \"source\": {\"type\": \"base64\", \"data\": \"/seen/theirs.png\"}}]}]}}") == "t1 worked fine/seen/a.png"
+    assert told(1, "{\"type\": \"item.completed\", \"item\": {\"id\": \"i1\", \"type\": \"mcp_tool_call\", \"status\": \"failed\", \"error\": {\"message\": \" no\"}}}") == "i1 failed no"
+}
+
+test "steps: pictures go into files, and back out of them" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-steps-${std.sys.Clock.now()}"
+        defer std.sys.Fs.remove_tree(folder)?
+        let b: Vec<u8> = [(i % 251).to_u8() for i in 0u64..3_000]
+        let line = "{\"a\":\"é\",\"d\":{\"data\":3},\"b\":[{\"data\": \"${std.enc.base64_str(b, .Standard)}\"}],\"c\":{\"data\":\"short\"}}"
+        let v = parse(with_pictures_apart(line, folder))?
+        let at = words_in(child(child_at(child(v, "b"), 0), "data"))
+        assert at.starts_with("$folder/") && std.sys.Fs.read(at)? == b && words_in(child(child(v, "c"), "data")) == "short"
+        assert with_pictures_apart(line, "") == "{\"a\":\"é\",\"d\":{\"data\":3},\"b\":[{\"data\": \"\"}],\"c\":{\"data\":\"short\"}}"
+        assert with_pictures_apart("{\"data\":\"short\"}", folder) == "{\"data\":\"short\"}"
+
+        // The words come after the pictures, and one that is gone is left out.
+        let content = child(child(parse(input_with("Like \"this\"", [at.clone(), "$folder/gone.png"]))?, "message"), "content")
+        assert content.len() == 2 && words_in(child(child(child_at(content, 0), "source"), "media_type")) == "image/png" && words_in(child(child_at(content, 1), "text")) == "Like \"this\""
+
+        // They also reach an agent that is at work already.
+        std.sys.Fs.write("$folder/s.json", std.bytes.of_str(TABLE))?
+        std.sys.Fs.write("$folder/mail", std.bytes.of_str(mail_with("Like this", [at])))?
+        let parts = child(child(parse(answer(Args { words: ["mcp", "$folder/s.json"] }, "$folder/mail", asked("scene", "{}")))?, "result"), "content")
+        assert parts.len() == 3 && words_in(child(child_at(parts, 1), "text")) == "The person says: Like this" && words_in(child(child_at(parts, 2), "mimeType")) == "image/png"
+        assert parted_mail("One\n[picture] /a.png\nTwo") == ("One\nTwo", ["/a.png"])
+    }
+}
+
+test "steps: a conversation from before still opens" {
+    let t: Talk = std.json.decode("{\"who\": 0, \"rows\": [{\"who\": \"you\", \"text\": \"Hi\"}], \"sessions\": [\"a\", \"\"]}")?
+    assert t.rows.len() == 1 && t.rows[0].more.is_empty() && t.rows[0].pictures.is_empty()
+}

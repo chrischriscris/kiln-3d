@@ -1,0 +1,87 @@
+namespace kiln
+
+/// How far apart two moments of a sea are at most, in metres, where nothing is moved for being far away.
+priv fn seas_apart(a: [math.Vec3], b: [math.Vec3]) -> f32 {
+    let most: f32 = 0.0
+    for i in 0..a.len() { most = std.f32.max(most, a[i].sub(b[i]).length()) }
+    most
+}
+
+test "waves add up the quick way as they do one by one" {
+    let n: u64 = 64
+    let all: Vec<Complex> = Vec.filled(n * n, Complex {})
+    let some: [(u64, u64, f32, f32); 3] = [(3, 0, 1.0, 0.5), (60, 7, -0.4, 0.2), (0, 31, 0.3, -0.9)]
+    for w in some { all[w.1 * n + w.0] = Complex { re: w.2, im: w.3 } }
+    add_up(mut all, n)
+    for p in [(0u64, 0u64), (5, 2), (63, 40), (17, 63)] {
+        let (re, im) = (0.0f32, 0.0f32)
+        for w in some {
+            let (s, c) = std.f32.sin_cos(std.f32.TAU * ((w.0 * p.0 + w.1 * p.1) % n).to_f32() / n.to_f32())
+            re += w.2 * c - w.3 * s
+            im += w.2 * s + w.3 * c
+        }
+        let got = all[p.1 * n + p.0]
+        assert (got.re - re).abs() < 1.0e-4 && (got.im - im).abs() < 1.0e-4
+    }
+}
+
+test "waves are as high as the wind makes them, or as they are told to be" {
+    provide { std.tasks.PoolTasks } {
+        for told in [Option<f32>.None, .Some(1.5)] {
+            let s = sea_of(10.0, 0.0, told, 1.0, 1.0, 5)
+            let sum: f64 = 0.0
+            for w in [(s.wide.now(3.0, WIDE_CELLS), WIDE, WIDE_CELLS), (s.near.now(3.0, NEAR_CELLS), NEAR, NEAR_CELLS)] {
+                let up = added(w.0, w.1, w.2, .Up, .Up)
+                let own: f64 = 0.0
+                for x in up { own += (x.re * x.re).to_f64() }
+                sum += own / up.len().to_f64()
+            }
+            // How far from level the water is on average is a quarter of what sailors call the height.
+            let height = 4.0 * std.f64.sqrt(sum).to_f32()
+            assert (height / s.height - 1.0).abs() < 0.15
+            if told is .Some(h) { assert (s.height - h).abs() < 0.001 }
+        }
+    }
+}
+
+test "waves go where the wind blows" {
+    provide { std.tasks.PoolTasks } {
+        let s = sea_of(10.0, std.f32.PI * 0.5, .None, 1.0, 1.0, 5)
+        let a = added(s.wide.now(0.0, WIDE_CELLS), WIDE, WIDE_CELLS, .Up, .Up)
+        let b = added(s.wide.now(0.5, WIDE_CELLS), WIDE, WIDE_CELLS, .Up, .Up)
+        // The later sea is more like the first one moved on by about 4 m than moved back.
+        let (on, back) = (0.0f64, 0.0f64)
+        for y in 0..WIDE_CELLS { for x in 0..WIDE_CELLS {
+            let now = b[y * WIDE_CELLS + x].re
+            on += (now * a[(y + WIDE_CELLS - 2) % WIDE_CELLS * WIDE_CELLS + x].re).to_f64()
+            back += (now * a[(y + 2) % WIDE_CELLS * WIDE_CELLS + x].re).to_f64()
+        } }
+        assert on > back * 1.05
+    }
+}
+
+test "a sea is the same at a moment however one gets there" {
+    provide { std.tasks.PoolTasks } {
+        let s = sea_of(9.0, 1.0, .None, 1.0, 1.0, 2)
+        let l = Lookout { time: 7.25, up: 4.0 }
+        let first = s.at(l)
+        let other = s.at(Lookout { time: 2.0, up: 4.0 })
+        assert seas_apart(first.verts, other.verts) > 0.1
+        let again = sea_of(9.0, 1.0, .None, 1.0, 1.0, 2).at(l)
+        assert seas_apart(first.verts, again.verts) == 0.0
+        assert first.slopes == again.slopes && first.folds == again.folds && first.tint == again.tint
+        // Another seed is another sea.
+        assert seas_apart(first.verts, sea_of(9.0, 1.0, .None, 1.0, 1.0, 3).at(l).verts) > 0.1
+        // Every triangle has corners that are there.
+        for t in sea_net() { assert t.a.to_u64() < first.verts.len() && t.b.to_u64() < first.verts.len() && t.c.to_u64() < first.verts.len() }
+    }
+}
+
+test "mistakes in water are explained" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        assert grumbles("\"m\": {\"water\": {\"wind\": 9}}") == "none"
+        assert grumbles("\"m\": {\"water\": {}, \"file\": \"a.glb\"}").contains("doesn't go with water")
+        assert grumbles("\"m\": {\"water\": {\"wind\": 90}}").contains("30")
+        assert grumbles("\"m\": {\"water\": {\"winds\": 9}}").contains("did you mean \"wind\"?")
+    }
+}

@@ -1,0 +1,1062 @@
+/// Turns a checked scene document into plain structs.
+namespace kiln
+
+@derive(Copy)
+pub struct RenderOptions {
+    width: u32, height: u32, samples: u32, noise_target: f32, max_bounces: u32, clamp_indirect: f32
+    tent: bool, adaptive: bool, auto_exposure: bool, exposure: f32, agx: bool, aces: bool = false, contrast: f32 = 1.0, saturation: f32 = 1.0, vignette: f32 = 0.0, glow: f32 = 0.0, seed: u32, denoise: bool, fps: f32, shutter: f32, transparent: bool = false
+}
+
+pub struct CameraOptions {
+    position: Option<math.Vec3>
+    look_at: Option<math.Vec3>
+    /// The object to look at, when `look_at` is a name.
+    target: Option<u64>
+    /// Object indices. Empty means everything.
+    frame: Vec<u64>
+    from_: math.Vec3
+    up: math.Vec3
+    fov: f32
+    aperture: f32
+    focus: Option<f32>
+    orbit: (f32, f32)
+    zoom: f32
+    pan: (f32, f32)
+    roll: f32
+    /// Without perspective, and then how many metres it shows from top to bottom, if that is given.
+    flat: bool = false
+    tall: Option<f32> = .None
+}
+
+@derive(Copy)
+pub enum Shape { Plane, Box, Sphere, Bulb, Cylinder, Cone, Torus, File { index: u64 } }
+
+pub struct Object {
+    name: str, shape: Shape
+    /// `NOTHING` keeps the materials that came with a model.
+    material: u32
+    position: math.Vec3, bottom: bool, rotation: math.Quat, scale: math.Vec3
+    shading: Shading, count: [u64; 3], spacing: math.Vec3
+    clip: str
+    clip_start: f32
+    clip_speed: f32
+    clip_loop: bool
+    blend: Vec<(str, f32)>
+    bones: Vec<Bend>
+    morphs: Vec<(str, f32)> = []
+    /// The point of it that goes to `position`.
+    grip: math.Vec3 = math.Vec3.ZERO
+    on: Option<Hold> = .None
+    /// How much its copies differ in colour, and how wide its edges are, if someone has said so.
+    vary: f32 = 0.0
+    edges: Option<f32> = .None
+    /// Whether drawings have lines on it.
+    lines: bool = true
+    /// The pieces of a model out of a file that it shows, or all of them, and those it doesn't.
+    only: Vec<str> = []
+    without: Vec<str> = []
+    body: Option<Weight> = .None
+    /// Where physics has brought it by now: every copy of it, or nothing if it is still where its keys say.
+    strewn: Vec<Stand> = []
+}
+
+/// A bone moved by hand.
+pub struct Bend {
+    name: str, rotation: math.Quat, position: math.Vec3, scale: f32
+    reach: Option<Aim> = .None
+    /// How far to go there, from 0 to 1.
+    much: f32 = 1.0
+    /// Where the elbow or knee points, in the model's own directions.
+    bend: Option<math.Vec3> = .None
+    joints: u32 = 0
+}
+
+@derive(Copy)
+/// What of its light a lamp sends which way, by the cosine of the angle from straight ahead: none below `edge`, all above `full`.
+pub struct Beam { edge: f32 = -2.0, full: f32 = -1.0 }
+
+/// A beam that is `wide` degrees across, the outer part of which fades: all of it if `soft` is 1.
+pub fn beam_of(wide: f32, soft: f32) -> Beam {
+    if wide >= 180.0 { return Beam {} }
+    let half = wide * std.f32.PI / 360.0
+    let edge = std.f32.cos(half)
+    Beam { edge, full: std.f32.max(std.f32.cos(half * (1.0 - soft)), edge + 1.0e-5) }
+}
+
+pub fn Beam.is_narrow(b: Beam) -> bool { b.edge > -1.5 }
+
+/// How much of the light goes that way.
+pub fn Beam.sends(b: Beam, ahead: f32) -> f32 {
+    let t = std.f32.min(std.f32.max((ahead - b.edge) / (b.full - b.edge), 0.0), 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@derive(Copy)
+pub enum Light {
+    Sun { direction: math.Vec3, irradiance: math.Vec3, angle: f32 }
+    Area { position: math.Vec3, look_at: math.Vec3, width: f32, height: f32, power: math.Vec3, beam: Beam = Beam {} }
+    Sphere { position: math.Vec3, radius: f32, power: math.Vec3 }
+}
+
+/// `model` is its place in the library when it is a `.glb` or made of parts.
+pub struct MeshFile {
+    name: str, path: str, y_up: bool, model: Option<u64>
+    /// What a drawing is like at this moment, if it changes over time.
+    drawing: Option<std.json.Value> = .None
+    /// The same for a model made of parts: what it comes out of, as `Scene.book` has it.
+    recipe: Option<str> = .None
+}
+
+/// Whether it may look different at the next moment, other than by its pose.
+pub fn MeshFile.alive(f: MeshFile) -> bool { f.drawing is .Some(_) || f.recipe is .Some(_) }
+
+/// How far one sees through it, how far from the camera it starts, and in how many metres it thins out above the ground, or 0 if it doesn't.
+@derive(Copy)
+pub struct Fog { color: math.Vec3, distance: f32, start: f32, height: f32, ground: f32 }
+
+pub struct Scene {
+    render: RenderOptions
+    camera: CameraOptions
+    env_bottom: math.Vec3
+    env_top: math.Vec3
+    /// How bright the surroundings are. Their colours have that in them.
+    env_strength: f32 = 1.0
+    sky: Option<Sky>
+    /// What the camera sees where there is nothing, instead of the sky.
+    backdrop: Option<math.Vec3>
+    fog: Option<Fog>
+    materials: Vec<GpuMaterial>
+    layers: Vec<GpuLayer>
+    /// Which moment the video of a layer shows, by the number of the layer.
+    playing: Vec<(u64, f64)> = []
+    files: Vec<MeshFile>
+    objects: Vec<Object>
+    lights: Vec<Light>
+    look: Look = Look {}
+    time: f64
+    /// Earlier moments that this one depends on, for what was picked up or put down then.
+    past: Vec<Scene> = []
+    gravity: math.Vec3 = math.Vec3.ZERO
+    /// The whole text at this moment, if models that change over time are built from it.
+    book: std.json.Value = .Null
+}
+
+pub fn Scene.is_glass(s: Scene, object: u64) -> bool {
+    let m = s.objects[object].material
+    m != NOTHING && s.materials[m.to_u64()].transmission > 0.0
+}
+
+pub struct Invalid { issues: Vec<Issue> }
+
+/// The value of `k`, or its default from the schema.
+priv fn field(o: std.json.Value, s: std.json.Value, k: str) -> Option<view std.json.Value> from { o, s } {
+    if o.get_view(k) is .Some(v) { return .Some(v) }
+    let .Some(props) = s.get_view("properties") else { return .None }
+    let .Some(p) = props.get_view(k) else { return .None }
+    p.get_view("default")
+}
+priv fn num(o: std.json.Value, s: std.json.Value, k: str) -> f32 {
+    if field(o, s, k) is .Some(v) { (v.as_f64() ?? 0.0).to_f32() } else { 0.0 }
+}
+priv fn whole(o: std.json.Value, s: std.json.Value, k: str) -> u32 {
+    if field(o, s, k) is .Some(v) { (v.as_f64() ?? 0.0).to_u32() } else { 0 }
+}
+priv fn text(o: std.json.Value, s: std.json.Value, k: str) -> str {
+    if field(o, s, k) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+priv fn item(v: std.json.Value, i: u64) -> f32 {
+    if v.at_view(i) is .Some(x) { (x.as_f64() ?? 0.0).to_f32() } else { 0.0 }
+}
+priv fn vec(o: std.json.Value, s: std.json.Value, k: str) -> Option<math.Vec3> {
+    let .Some(v) = field(o, s, k) else { return .None }
+    if v.as_f64() is .Some(x) { return .Some(math.Vec3.splat(x.to_f32())) }
+    .Some(v3(item(v, 0), item(v, 1), item(v, 2)))
+}
+/// A direction as a model sees it: a word or a list.
+priv fn way_of(o: std.json.Value, k: str) -> Option<math.Vec3> {
+    let word = text(o, .Null, k)
+    if word.is_empty() { return vec(o, .Null, k) }
+    .Some(if word == "front" { math.Vec3.NEG_Y } else if word == "back" { math.Vec3.Y } else if word == "left" { math.Vec3.X } else if word == "right" { math.Vec3.NEG_X } else if word == "up" { math.Vec3.Z } else { math.Vec3.NEG_Z })
+}
+priv fn from_srgb(b: u32) -> f32 {
+    let x = b.to_f32() / 255.0
+    if x <= 0.04045 { x / 12.92 } else { std.f32.pow((x + 0.055) / 1.055, 2.4) }
+}
+/// Linear light from "#rrggbb".
+pub fn hex_color(h: str) -> Option<math.Vec3> {
+    if !is_hex_color(h) { return .None }
+    .Some(v3(
+        from_srgb(hex_digit(h.byte(1)) * 16 + hex_digit(h.byte(2))),
+        from_srgb(hex_digit(h.byte(3)) * 16 + hex_digit(h.byte(4))),
+        from_srgb(hex_digit(h.byte(5)) * 16 + hex_digit(h.byte(6))),
+    ))
+}
+priv fn color(o: std.json.Value, s: std.json.Value, k: str) -> math.Vec3 {
+    if field(o, s, k) is .Some(v) && v.as_str() is .Some(h) && hex_color(h) is .Some(c) { return c }
+    vec(o, s, k) ?? math.Vec3.ZERO
+}
+/// The schema of one part: `render`, or what an entry of `objects` or `materials` looks like.
+priv fn part(root: std.json.Value, name: str) -> std.json.Value {
+    let .Some(props) = root.get_view("properties") else { return .Null }
+    let .Some(p) = props.get_view(name) else { return .Null }
+    if p.get_view("items") is .Some(i) { return i.to_owned() }
+    if p.get_view("additionalProperties") is .Some(a) && a.is_object() { return a.to_owned() }
+    p.to_owned()
+}
+priv fn child(v: std.json.Value, k: str) -> std.json.Value {
+    if v.get_view(k) is .Some(c) { c.to_owned() } else { .Null }
+}
+
+const BUILT_IN: [str; 6] = ["plane", "box", "sphere", "cylinder", "cone", "torus"]
+
+priv fn position_of(names: [str], n: str) -> Option<u64> {
+    for i in 0..names.len() { if names[i] == n { return .Some(i) } }
+    .None
+}
+
+priv fn same_point(o: std.json.Value, a: str, b: str) -> bool {
+    if o.get_view(a) is .Some(x) && o.get_view(b) is .Some(y) { x == y } else { false }
+}
+
+/// Checks everything that involves two places at once: names, files, positions.
+priv fn cross_check(doc: std.json.Value, dir: str, mut library: Library, mut models: Vec<Option<u64>>, mut rigs: Vec<Option<Model>>, root: std.json.Value, mut out: Vec<Issue>) needs { std.sys.Fs } {
+    let sound = out.len() == 0
+    let materials = keys_of(child(doc, "materials"))
+    let mesh_doc = child(doc, "meshes")
+    let meshes = keys_of(mesh_doc)
+    let objects = child(doc, "objects")
+    let shapes: Vec<str> = [b.clone() for b in BUILT_IN]
+    for m in meshes {
+        let path = "meshes.$m"
+        if position_of(BUILT_IN, m) is .Some(_) || position_of(PART_SHAPES, m) is .Some(_) { out.push(Issue { path: path.clone(), message: "this name is taken by a built-in shape" }) }
+        shapes.push(m.clone())
+        let file = text(child(mesh_doc, m), .Null, "file")
+        models.push(.None)
+        rigs.push(.None)
+        let entry = child(mesh_doc, m)
+        if is_drawing(entry) {
+            let bare = entry.get_view("drawing") is .Some(_)
+            for f in ["file", "up", "parts", "detail", "morphs"] { if entry.get_view(f) is .Some(_) && (bare || f != "file") { out.push(Issue { path: "$path.$f", message: if f == "file" { "a mesh has a file or a drawing, not both" } else { "doesn't go with a drawing" } }) } }
+            if !sound { continue }
+            if bare && child(entry, "drawing").len() == 0 { out.push(Issue { path: "$path.drawing", message: "has nothing in it" }) }
+            let sticks = read_sticks(entry, path, mut out)
+            library.check_drawing(entry, dir, path, sticks, materials, mut out)
+            let rig = rig_of(sticks, m)
+            let clips = read_clips(rig, entry, root, path, mut out)
+            rig.clips = move clips
+            rigs[rigs.len() - 1] = .Some(move rig)
+            continue
+        }
+        if is_water(entry) {
+            for f in ["file", "up", "parts", "detail", "morphs", "bones", "clips"] { if entry.get_view(f) is .Some(_) { out.push(Issue { path: "$path.$f", message: "doesn't go with water" }) } }
+            rigs[rigs.len() - 1] = .Some(Model { path: "" })
+            continue
+        }
+        if entry.get_view("parts") is .Some(_) {
+            for f in ["file", "up"] { if entry.get_view(f) is .Some(_) { out.push(Issue { path: "$path.$f", message: "a mesh has a file or parts, not both" }) } }
+            // Anything of the wrong kind was reported already, and would be read as something else.
+            if !sound { continue }
+            let g = read_solid(mesh_doc, m, materials, mut out)
+            let rig = rig_of(g.sticks, m)
+            if out.len() == 0 { rig.morphs = morphs_of(read_wishes(mesh_doc, m, materials, g, mut out)) }
+            let clips = read_clips(rig, entry, root, path, mut out)
+            rig.clips = move clips
+            rigs[rigs.len() - 1] = .Some(move rig)
+            continue
+        }
+        for f in ["detail", "bones", "clips", "morphs"] { if entry.get_view(f) is .Some(_) { out.push(Issue { path: "$path.$f", message: "is for a mesh made of parts${if f == "detail" || f == "morphs" { "" } else { ", or a drawing" }}" }) } }
+        if entry.is_object() && entry.get_view("file") is .None { out.push(Issue { path: path.clone(), message: "needs a \"file\" to open, \"parts\" to build it from, a \"drawing\" or \"water\"" }) }
+        if file.is_empty() { continue }
+        if !file.ends_with(".obj") && !file.ends_with(".glb") {
+            let hint = if file.ends_with(".gltf") || file.ends_with(".fbx") || file.ends_with(".blend") { "; save it as .glb" } else { "; only .obj, .glb and .svg files are supported" }
+            out.push(Issue { path: "$path.file", message: "can't read ${quote(file)}$hint" })
+        } else if !(std.sys.Fs.exists(std.path.join(dir, file)) ?? false) {
+            out.push(Issue { path: "$path.file", message: "there is no file at ${std.path.join(dir, file)}" })
+        } else if file.ends_with(".glb") {
+            models[models.len() - 1] = try { .Some(library.open(std.path.join(dir, file))?) } catch {
+                BadMesh { message, .. } => {
+                    out.push(Issue { path: "$path.file", message: "$file $message" })
+                    .None
+                }
+                std.sys.IoError { .. } => {
+                    out.push(Issue { path: "$path.file", message: "can't open $file" })
+                    .None
+                }
+            }
+        }
+    }
+    let names: Vec<str> = []
+    for i in 0..objects.len() {
+        let .Some(o) = objects.at_view(i) else { continue }
+        let name = text(o, .Null, "name")
+        if !name.is_empty() && position_of(names, name) is .Some(j) {
+            out.push(Issue { path: "objects[$i].name", message: "${quote(name)} is already the name of objects[$j]" })
+        }
+        names.push(name)
+        let m = text(o, .Null, "material")
+        if !m.is_empty() && position_of(materials, m) is .None {
+            out.push(Issue { path: "objects[$i].material", message: "there is no material called ${quote(m)}", suggestion: suggest(m, materials) })
+        }
+        let s = text(o, .Null, "shape")
+        if !s.is_empty() && position_of(shapes, s) is .None {
+            out.push(Issue { path: "objects[$i].shape", message: "there is no shape or mesh called ${quote(s)}", suggestion: suggest(s, shapes) })
+        }
+        let model: Option<u64> = if position_of(meshes, s) is .Some(k) { models[k] } else { .None }
+        if m.is_empty() && o.get_view("material") is .None && !(position_of(meshes, s) is .Some(_) && dressed(mesh_doc, s, 0)) {
+            let bare = child(child(mesh_doc, s), "parts").is_array()
+            out.push(Issue { path: "objects[$i]", message: if bare { "missing \"material\", which some parts of ${quote(s)} need because they have none of their own" } else { "missing required field \"material\"" } })
+        }
+        let own = is_made(child(mesh_doc, s))
+        if model is .Some(k) { check_moves(o, library.models[k], "objects[$i]", mut out) } else if own {
+            // Without a rig there is something wrong with it, which comes first.
+            if position_of(meshes, s) is .Some(k) && rigs[k] is .Some(r) { check_moves(o, r, "objects[$i]", mut out) }
+        } else {
+            for f in ["clip", "blend", "bones", "morphs", "only", "without"] { if o.get_view(f) is .Some(_) && position_of(shapes, s) is .Some(_) && !s.is_empty() && !text(child(mesh_doc, s), .Null, "file").ends_with(".glb") { out.push(Issue { path: "objects[$i].$f", message: ONLY_MODELS }) } }
+        }
+        if o.get_view("scale") is .Some(k) {
+            if k.as_f64() is .Some(x) && x == 0.0 { out.push(Issue { path: "objects[$i].scale", message: "can't be 0" }) }
+            for j in 0..k.len() { if item(k, j) == 0.0 { out.push(Issue { path: "objects[$i].scale", message: "can't have a 0 in it; use a small number for something thin" }) } }
+        }
+        if o.get_view("repeat") is .Some(r) && r.get_view("count") is .Some(c) && c.len() == 3 {
+            if item(c, 0).to_f64() * item(c, 1).to_f64() * item(c, 2).to_f64() > 4.0e6 {
+                out.push(Issue { path: "objects[$i].repeat.count", message: "makes more than 4 million copies" })
+            }
+        }
+    }
+    // What bones reach for may come later in the list.
+    for i in 0..objects.len() {
+        let .Some(o) = objects.at_view(i) else { continue }
+        let bones = child(o, "bones")
+        for k in keys_of(bones) {
+            let b = child(bones, k)
+            let .Some(r) = b.get_view("reach") else { continue }
+            if r.as_str() is .Some(n) { check_reach(n, names[i], names, "objects[$i].bones.$k.reach", mut out) } else if b.get_view("grip") is .Some(_) { out.push(Issue { path: "objects[$i].bones.$k.grip", message: "is a point of the object that `reach` names, and here `reach` is a point already" }) }
+        }
+    }
+    // So may what they are on.
+    let shape_of: Vec<str> = [if objects.at_view(i) is .Some(o) { text(o, .Null, "shape") } else { "" } for i in 0..objects.len()]
+    let hangs: Vec<Option<u64>> = []
+    for i in 0..objects.len() {
+        hangs.push(.None)
+        let .Some(o) = objects.at_view(i) else { continue }
+        let here = "objects[$i]"
+        let word = text(o, .Null, "on")
+        check_on(word, names[i], names, shape_of, meshes, library, models, rigs, !sound || out.len() > 0, "$here.on", mut out)
+        let owner = split_on(names, word)
+        if owner is .Some(h) {
+            hangs[i] = .Some(h.0)
+            let copied = if objects.at_view(h.0) is .Some(x) { x.get_view("repeat") is .Some(_) } else { false }
+            if copied { out.push(Issue { path: "$here.on", message: "${quote(names[h.0])} has a `repeat`, so it isn't in one place" }) }
+            if o.get_view("repeat") is .Some(_) { out.push(Issue { path: "$here.repeat", message: "doesn't work on something that is `on` another object" }) }
+        }
+        let from_ = moment_of(o, "on_from")
+        for f in ["on_from", "on_until"] { if o.get_view(f) is .Some(_) && word.is_empty() { out.push(Issue { path: "$here.$f", message: "needs `on`, which says what it goes along with${if child(child(doc, "animate"), "objects.${names[i]}.on").is_object() { "; with keys for `on`, they say when" } else { "" }}" }) } }
+        if from_ is .Some(a) && moment_of(o, "on_until") is .Some(b) && b <= a { out.push(Issue { path: "$here.on_until", message: "comes before `on_from`" }) }
+        if o.get_view("grip") is .Some(_) && text(o, .Null, "anchor") == "bottom" { out.push(Issue { path: "$here.grip", message: "and \"anchor\": \"bottom\" both say what goes to `position`; keep one" }) }
+    }
+    check_loops(hangs, names, "objects[#].on", mut out)
+    check_bodies(doc, names, hangs, mut out)
+    check_sounds(doc, dir, names, mut out)
+    for n in keys_of(child(child(doc, "look"), "focus")) { if position_of(names, n) is .None { out.push(no_object("look.focus.$n", n, names)) } }
+    let cam = child(doc, "camera")
+    if cam.get_view("frame") is .Some(f) && f.is_array() {
+        for i in 0..f.len() {
+            if f.at_view(i) is .Some(n) && n.as_str() is .Some(n) && position_of(names, n) is .None {
+                out.push(Issue { path: "camera.frame[$i]", message: "there is no object called ${quote(n)}", suggestion: suggest(n, names) })
+            }
+        }
+    }
+    if cam.get_view("look_at") is .Some(n) && n.as_str() is .Some(n) && position_of(names, n) is .None {
+        out.push(Issue { path: "camera.look_at", message: "there is no object called ${quote(n)}", suggestion: suggest(n, names) })
+    }
+    if same_point(cam, "position", "look_at") {
+        out.push(Issue { path: "camera.look_at", message: "is the same point as camera.position, so there is no direction to look in" })
+    }
+    let lights = child(doc, "lights")
+    let suns: u64 = 0
+    for i in 0..lights.len() {
+        let .Some(l) = lights.at_view(i) else { continue }
+        let ty = text(l, .Null, "type")
+        if ty == "sun" { suns += 1 }
+        if (ty == "area" || ty == "sphere") && l.get_view("position") is .None {
+            out.push(Issue { path: "lights[$i]", message: "a light of type ${quote(ty)} needs a \"position\"" })
+        }
+        if same_point(l, "position", "look_at") { out.push(Issue { path: "lights[$i].look_at", message: "is the same point as the light's position" }) }
+    }
+    let e = child(doc, "environment")
+    if e.get_view("sky") is .Some(_) {
+        if suns > 0 { out.push(Issue { path: "environment.sky", message: "brings its own sun, so remove the one in `lights`" }) }
+        if e.get_view("fog") is .Some(f) && f.is_object() && f.get_view("color") is .None && e.get_view("background") is .None { out.push(Issue { path: "environment.fog.color", message: "is needed together with `sky`: usually about the colour it has at the horizon" }) }
+        for f in ["image", "top_color"] { if e.get_view(f) is .Some(_) { out.push(Issue { path: "environment.$f", message: "and `sky` can't both be there" }) } }
+    } else if e.get_view("image") is .Some(_) && e.get_view("top_color") is .Some(_) { out.push(Issue { path: "environment.top_color", message: "and `image` can't both be there" }) }
+    let mats = child(doc, "materials")
+    for n in keys_of(mats) {
+        let layers = child(child(mats, n), "layers")
+        let named: Vec<str> = []
+        let celled = false
+        for i in 0..layers.len() {
+            let .Some(y) = layers.at_view(i) else { continue }
+            let here = "materials.$n.layers[$i]"
+            let name = text(y, .Null, "name")
+            if position_of(named, name) is .Some(_) { out.push(Issue { path: "$here.name", message: "${quote(name)} is there twice" }) }
+            named.push(name)
+            if y.get_view("each") is .Some(v) && v.as_bool() == .Some(true) && !celled { out.push(Issue { path: "$here.each", message: "needs a layer before it with \"bricks\", \"cells\", \"speckles\", \"stripes\" or \"checks\"" }) }
+            if position_of(["bricks", "cells", "speckles", "stripes", "checks"], text(y, .Null, "pattern")) is .Some(_) { celled = true }
+        }
+    }
+    if suns > 1 { out.push(Issue { path: "lights", message: "only one sun is supported, and there are $suns" }) }
+}
+
+/// Whether a mesh is described in the scene, rather than in a file with a model.
+pub fn is_made(m: std.json.Value) -> bool { child(m, "parts").is_array() || is_drawing(m) || is_water(m) }
+
+pub fn is_water(m: std.json.Value) -> bool { child(m, "water").is_object() }
+
+/// Whether a mesh brings a material for everything in it.
+priv fn dressed(meshes: std.json.Value, name: str, depth: u64) -> bool {
+    let m = child(meshes, name)
+    if text(m, .Null, "file").ends_with(".glb") || is_drawing(m) { return true }
+    let parts = child(m, "parts")
+    if parts.len() == 0 || depth > 32 { return false }
+    for i in 0..parts.len() {
+        let .Some(p) = parts.at_view(i) else { continue }
+        let op = text(p, .Null, "op")
+        if (op.is_empty() || op == "add") && p.get_view("material") is .None && !dressed(meshes, text(p, .Null, "shape"), depth + 1) { return false }
+    }
+    true
+}
+
+const ONLY_MODELS: str = "only works on a mesh from a .glb file, one made of parts, or a drawing"
+
+/// Bones and clips have to be in the model.
+priv fn check_moves(o: std.json.Value, m: Model, path: str, mut out: Vec<Issue>) {
+    check_pieces(o, m, path, mut out)
+    let clip = text(o, .Null, "clip")
+    if !clip.is_empty() { check_clip(m, clip, "$path.clip", mut out) }
+    for k in keys_of(child(o, "blend")) { check_clip(m, k, "$path.blend.$k", mut out) }
+    for k in keys_of(child(o, "morphs")) { check_morph(m, k, "$path.morphs.$k", mut out) }
+    let bones = child(o, "bones")
+    for k in keys_of(bones) {
+        check_bone(m, k, "$path.bones.$k", mut out)
+        let b = child(bones, k)
+        if b.get_view("reach") is .Some(_) && m.bone(k) is .Some(i) && m.limb(i, whole(b, .Null, "joints")) is .None { out.push(Issue { path: "$path.bones.$k.reach", message: cant_reach(k) }) }
+    }
+}
+
+priv fn cant_reach(bone: str) -> str { "${quote(bone)} has nothing to reach with: that takes a bone with a length (a `to`), or one with bones above it that can turn" }
+
+/// The object that a bone reaches for has to be there, and be another one.
+priv fn check_reach(target: str, own: str, names: [str], path: str, mut out: Vec<Issue>) {
+    if position_of(names, target) is .None { out.push(Issue { path: path.clone(), message: "there is no object called ${quote(target)}", suggestion: suggest(target, names) }) } else if target == own { out.push(Issue { path: path.clone(), message: "is the object itself; give a point, or the name of another one" }) }
+}
+
+priv fn check_clip(m: Model, name: str, path: str, mut out: Vec<Issue>) {
+    if m.clip(name) is .Some(_) { return }
+    let names: Vec<str> = [c.name.clone() for c in m.clips]
+    let has = if names.len() == 0 { "it has no clips" } else { "it has ${std.text.join([quote(n) for n in names], ", ")}" }
+    out.push(Issue { path: path.clone(), message: "the model has no clip called ${quote(name)}; $has", suggestion: suggest(name, names) })
+}
+
+priv fn check_morph(m: Model, name: str, path: str, mut out: Vec<Issue>) {
+    if m.morph(name).len() > 0 { return }
+    let names = m.morph_names()
+    let has = if names.len() > 12 { "`kiln inspect` lists them" } else if names.len() > 0 { "it has ${std.text.join([quote(n) for n in names], ", ")}" } else if m.ours() { "it has none; name some in `meshes`, next to its parts" } else { "it has none" }
+    out.push(Issue { path: path.clone(), message: "the model has no morph called ${quote(name)}; $has", suggestion: suggest(name, names) })
+}
+
+priv fn check_bone(m: Model, name: str, path: str, mut out: Vec<Issue>) {
+    if m.bone(name) is .Some(_) { return }
+    if m.path.is_empty() {
+        // Not built yet. The last one is the model itself.
+        let names: Vec<str> = [m.bones[i].name.clone() for i in 0..m.bones.len() - 1]
+        let has = if names.len() == 0 { "it has none; name some in `meshes`, next to its parts" } else { "it has ${std.text.join([quote(n) for n in names], ", ")}" }
+        out.push(Issue { path: path.clone(), message: "the model has no bone called ${quote(name)}; $has", suggestion: suggest(name, names) })
+        return
+    }
+    let joints = m.has_joints()
+    let names: Vec<str> = [b.name.clone() for b in m.bones if b.joint || !joints]
+    out.push(Issue { path: path.clone(), message: "the model has no bone called ${quote(name)}; `kiln inspect ${m.path}` lists them", suggestion: suggest(name, names) })
+}
+
+priv fn turn_of(degrees: math.Vec3) -> math.Quat {
+    let k = std.f32.PI / 180.0
+    math.Quat.from_rotation_z(degrees.z * k).mul(math.Quat.from_rotation_y(degrees.y * k)).mul(math.Quat.from_rotation_x(degrees.x * k))
+}
+
+priv fn moment_of(o: std.json.Value, k: str) -> Option<f64> { if o.get_view(k) is .Some(v) { v.as_f64() } else { .None } }
+
+/// `repeat.vary` where nobody says.
+pub const USUAL_VARY: f32 = 0.35
+
+priv fn load_object(o: std.json.Value, s: std.json.Value, materials: [str], meshes: [str], flat: [bool], names: [str]) -> Object {
+    let shape = text(o, s, "shape")
+    let count: [u64; 3] = [1, 1, 1]
+    let spacing = math.Vec3.ZERO
+    let vary: f32 = 0.0
+    if o.get_view("repeat") is .Some(rep) {
+        vary = if rep.get_view("vary") is .Some(_) { num(rep, .Null, "vary") } else { USUAL_VARY }
+        let c = child(rep, "count")
+        count = [item(c, 0).to_u64(), item(c, 1).to_u64(), item(c, 2).to_u64()]
+        spacing = vec(rep, .Null, "spacing") ?? math.Vec3.ZERO
+    }
+    let shading = text(o, s, "shading")
+    let blend: Vec<(str, f32)> = []
+    let b = child(o, "blend")
+    for k in keys_of(b) { blend.push((k.clone(), num(b, .Null, k))) }
+    let face = child(o, "morphs")
+    let morphs: Vec<(str, f32)> = [(k.clone(), num(face, .Null, k)) for k in keys_of(face)]
+    let bones: Vec<Bend> = []
+    let moved = child(o, "bones")
+    for k in keys_of(moved) {
+        let m = child(moved, k)
+        let b = Bend { name: k.clone(), rotation: turn_of(vec(m, .Null, "rotation") ?? math.Vec3.ZERO), position: vec(m, .Null, "position") ?? math.Vec3.ZERO, scale: if m.get_view("scale") is .Some(_) { num(m, .Null, "scale") } else { 1.0 }, bend: way_of(m, "bend"), joints: whole(m, .Null, "joints") }
+        if m.get_view("reach_amount") is .Some(_) { b.much = num(m, .Null, "reach_amount") }
+        let target = text(m, .Null, "reach")
+        if !target.is_empty() { b.reach = .Some(.Thing { object: position_of(names, target) ?? 0, grip: vec(m, .Null, "grip") ?? math.Vec3.ZERO }) } else if vec(m, .Null, "reach") is .Some(at) { b.reach = .Some(.Place { at }) }
+        bones.push(move b)
+    }
+    Object {
+        name: text(o, s, "name")
+        shape: if shape == "plane" { .Plane } else if shape == "box" { .Box } else if shape == "sphere" { .Sphere } else if shape == "cylinder" { .Cylinder } else if shape == "cone" { .Cone } else if shape == "torus" { .Torus } else { .File(position_of(meshes, shape) ?? 0) }
+        material: if o.get_view("material") is .None { NOTHING } else { (position_of(materials, text(o, s, "material")) ?? 0).to_u32() }
+        position: vec(o, s, "position") ?? math.Vec3.ZERO
+        bottom: text(o, s, "anchor") == "bottom"
+        rotation: turn_of(vec(o, s, "rotation") ?? math.Vec3.ZERO)
+        scale: vec(o, s, "scale") ?? math.Vec3.ONE
+        shading: if shading == "flat" { .Flat } else if shading == "smooth" { .Smooth } else { .Auto }
+        count, spacing, vary, edges: if o.get_view("edges") is .Some(_) { .Some(num(o, .Null, "edges")) } else { .None }, blend: move blend, bones: move bones, morphs: move morphs, clip: text(o, s, "clip"), clip_start: num(o, s, "clip_start"), clip_speed: num(o, s, "clip_speed")
+        clip_loop: if field(o, s, "clip_loop") is .Some(v) { v.as_bool() ?? true } else { true }
+        only: words_of_list(child(o, "only")), without: words_of_list(child(o, "without"))
+        grip: vec(o, s, "grip") ?? math.Vec3.ZERO, lines: if o.get_view("lines") is .Some(v) { v.as_bool() ?? true } else if position_of(meshes, shape) is .Some(k) { !flat[k] } else { true }
+        body: read_body(o, s, names)
+        on: if split_on(names, text(o, s, "on")) is .Some(h) { .Some(Hold { object: h.0, bone: h.1.clone(), from_: moment_of(o, "on_from"), until: moment_of(o, "on_until") }) } else { .None }
+    }
+}
+
+/// A checked scene document that can be read at any moment of its animation.
+pub struct Script {
+    doc: std.json.Value, root: std.json.Value, dir: str, tracks: Vec<Track>, duration: f64
+    /// For each mesh, its place in the library.
+    models: Vec<Option<u64>>
+    /// What the library has of pictures, without their pixels.
+    photos: Vec<Photo> = []
+    /// Whether anything changes over time.
+    moves: bool
+    /// For each mesh, whether it is a drawing that changes over time.
+    redrawn: Vec<bool> = []
+    /// How many drawings there are in a second, or 0 for one in every frame.
+    drawings: f32 = 0.0
+    /// How long it is if someone has said so, and without physics otherwise.
+    given: Option<f64> = .None
+    length: f64 = 0.0
+    /// What physics does to its things.
+    fall: Option<Fall> = .None
+    /// Where words of its own voice stand for times.
+    ties: Vec<Tied> = []
+    /// Whether nothing but its keys changes it: no clip, video or physics, and nobody holds on to anything.
+    only_keys: bool = false
+}
+
+/// Since when it has looked as it does at `time`, or `time` itself while something changes.
+pub fn Script.since(s: Script, time: f64) -> f64 {
+    if !s.moves { return 0.0 }
+    if !s.only_keys { return time }
+    let out: f64 = 0.0
+    for t in s.tracks {
+        out = std.f64.max(out, t.since(time))
+        if out >= time { return time }
+    }
+    out
+}
+
+/// The same again, without the pictures on its surfaces and what falls.
+pub fn Script.twin(s: Script) -> Script {
+    Script { doc: s.doc.clone(), root: s.root.clone(), dir: s.dir.clone(), tracks: s.tracks.clone(), duration: s.duration, models: s.models.clone(), photos: [Photo { path: p.path.clone(), w: p.w, h: p.h, pixels: [], clip: p.clip.clone() } for p in s.photos], moves: s.moves, redrawn: s.redrawn.clone(), drawings: s.drawings, given: s.given, length: s.length, only_keys: s.only_keys }
+}
+
+/// How long it is, as far as anyone knows. What falls takes its time.
+pub fn Script.measure(mut s: Script) { s.duration = s.given ?? std.f64.max(s.length, if s.fall is .Some(f) { f.lasts } else { 0.0 }) }
+
+pub fn open_script(plain_doc: std.json.Value, dir: str, mut library: Library) -> Script needs { std.sys.Fs, std.tasks.Tasks } fails { Invalid } {
+    let root = try { std.json.Value.parse(SCHEMA)? } catch { std.json.Bad { .. } => .Null }
+    let issues: Vec<Issue> = []
+    if is_montage(plain_doc) { fail Invalid { issues: [Issue { path: "shots", message: "this is a film that is cut from scenes, and only one scene will do here: use the file of the one you mean" }] } }
+    library.get_ready(dir, root)
+    // Words that stand for times are times from here on.
+    let (timed, ties) = on_its_own(plain_doc, dir) catch { Issue { path, message, suggestion } => fail Invalid { issues: [Issue { path, message, suggestion }] }, Invalid { issues } => fail Invalid { issues } }
+    let doc = dress_up(timed) catch { Issue { .. } => timed.clone() }
+    check(doc, root, root, "", mut issues)
+    let tracks: Vec<Track> = []
+    let models: Vec<Option<u64>> = []
+    let rigs: Vec<Option<Model>> = []
+    if doc.is_object() {
+        let files: Vec<str> = [text(child(child(doc, "meshes"), k), .Null, "file") for k in keys_of(child(doc, "meshes"))]
+        let paths: Vec<str> = [std.path.join(dir, f) for f in files if f.ends_with(".glb")]
+        library.open_all(paths)
+        cross_check(doc, dir, mut library, mut models, mut rigs, root, mut issues)
+        if issues.len() == 0 { open_photos(doc, dir, mut library, mut issues) }
+        tracks = read_all_tracks(doc, root, mut issues)
+        cross_check_tracks(doc, tracks, library, models, rigs, mut issues)
+        if issues.len() == 0 { check_moments(doc, tracks, mut issues) }
+    }
+    if issues.len() > 0 { fail Invalid { issues: move issues } }
+    // Building takes time, so it waits until all is well, and skips what isn't in sight.
+    let mesh_doc = child(doc, "meshes")
+    let used: Vec<str> = []
+    let list = child(doc, "objects")
+    for i in 0..list.len() { if list.at_view(i) is .Some(o) { used.push(text(o, .Null, "shape")) } }
+    for t in tracks { if t.path[t.path.len() - 1] == "shape" { for k in t.keys { used.push(k.text.replace("\"", "")) } } }
+    let names = keys_of(mesh_doc)
+    let ours: Vec<u64> = [i for i in 0..names.len() if position_of(used, names[i]) is .Some(_) && is_made(child(mesh_doc, names[i]))]
+    let mine: Vec<str> = [names[i].clone() for i in ours]
+    library.build_all(doc, root, mine)
+    for i in ours { models[i] = .Some(library.model_of(doc, root, names[i])) }
+    let r = child(doc, "render")
+    let drawings = read_look(child(doc, "look")).drawings
+    let redrawn: Vec<bool> = [changes_over_time(doc, n) for n in names]
+    let out = Script { drawings, redrawn: move redrawn, doc: doc.clone(), root: move root, dir: dir.clone(), tracks: move tracks, duration: 0.0, models: move models, photos: [Photo { path: p.path.clone(), w: p.w, h: p.h, pixels: [], clip: p.clip.clone() } for p in library.photos], moves: true, ties: move ties }
+    // Without a length of its own, it lasts until the last key, or as long as its longest clip.
+    let longest: f64 = 0.0
+    let s = out.at(0.0)
+    for o in s.objects {
+        let .File(k) = o.shape else { continue }
+        let .Some(m) = s.files[k].model else { continue }
+        let names: Vec<str> = [b.0.clone() for b in o.blend]
+        names.push(o.clip.clone())
+        for n in names { if library.models[m].clip(n) is .Some(c) && o.clip_speed > 0.0 { longest = std.f64.max(longest, (library.models[m].clips[c].seconds / o.clip_speed + std.f32.max(o.clip_start, 0.0)).to_f64()) } }
+    }
+    let given: Option<f64> = if r.get_view("duration") is .Some(d) { d.as_f64() } else { .None }
+    // A still picture with sound plays too.
+    // The sea never lies still, but only `duration` says how long to look at it.
+    let wet = false
+    for o in s.objects { if o.shape is .File(k) && s.files[k].model is .Some(m) && library.models[m].sea is .Some(_) { wet = true } }
+    out.moves = out.tracks.len() > 0 || longest > 0.0 || wet && (given ?? 0.0) > 0.0 || (given ?? 0.0) > 0.0 && child(doc, "sounds").len() > 0
+    out.given = given
+    out.length = given ?? (if last_key(out.tracks) > 0.0 { last_key(out.tracks) } else { longest })
+    out.only_keys = longest == 0.0 && !s.falls() && !wet
+    for o in s.objects { if o.on is .Some(_) { out.only_keys = false } }
+    for t in out.tracks { if t.path[t.path.len() - 1] == "on" || t.path[t.path.len() - 1].starts_with("clip") || t.path[t.path.len() - 1] == "blend" { out.only_keys = false } }
+    for p in out.photos { if !p.clip.is_empty() { out.only_keys = false } }
+    if s.falls() {
+        out.fall = .Some(library.fall_of(out, s))
+        out.moves = true
+    }
+    out.measure()
+    move out
+}
+
+/// Models whose parts change over time have to make sense at every key.
+priv fn check_moments(doc: std.json.Value, tracks: [Track], mut out: Vec<Issue>) {
+    let materials = keys_of(child(doc, "materials"))
+    for t in tracks {
+        if t.path[0] != "meshes" || t.path[2] != "parts" { continue }
+        for k in t.keys {
+            let then = patched(child(doc, "meshes"), [Patch { path: t.path[1..].to_vec(), text: k.text.clone() }]) catch { Issue { .. } => continue }
+            let issues: Vec<Issue> = []
+            let _ = read_solid(then, t.path[1], materials, mut issues)
+            if issues.len() > 0 { out.push(Issue { path: "animate.${std.text.join(t.path, ".")}.${number(k.time)}s", message: "${issues[0].path} then ${issues[0].message}" }) }
+        }
+    }
+}
+
+/// The scene at `time`, in seconds.
+pub fn Script.at(s: Script, time: f64) -> Scene {
+    let out = s.glance(time)
+    let times: Vec<f64> = []
+    for o in out.objects {
+        let .Some(h) = o.on else { continue }
+        for e in [h.from_, h.until] {
+            let .Some(t) = e else { continue }
+            let known = t >= time
+            for x in times { if x == t { known = true } }
+            if !known { times.push(t) }
+        }
+    }
+    for t in times { out.past.push(s.glance(t)) }
+    move out
+}
+
+/// Whether the camera has a place and something to look at the whole time, so that nobody needs to know where things are.
+pub fn Script.is_aimed(s: Script) -> bool {
+    let c = child(s.doc, "camera")
+    for k in ["position", "look_at"] {
+        if c.get_view(k) is .None { return false }
+        for t in s.tracks { if t.path.len() == 2 && t.path[0] == "camera" && t.path[1] == k { for x in t.keys { if x.text == "null" { return false } } } }
+    }
+    true
+}
+
+/// The scene at `time` without what came before it.
+priv fn Script.glance(s: Script, time: f64) -> Scene {
+    let out = s.keyed(time)
+    if s.fall is .Some(f) { f.strew(mut out) }
+    move out
+}
+
+/// The scene at `time` as its keys say, without physics.
+priv fn Script.keyed(s: Script, time: f64) -> Scene {
+    if s.tracks.len() == 0 { return read_scene_doc(s.doc, s, time) }
+    // Every path was followed once already, so patching can't fail. The keys themselves are most of a long scene, and not needed any more.
+    let patches = patches_at(s.tracks, time)
+    patches.push(Patch { path: ["animate"], text: "null" })
+    let doc = patched(s.doc, patches) catch { Issue { .. } => return read_scene_doc(s.doc, s, time) }
+    read_scene_doc(doc, s, time)
+}
+
+/// Text out of its JSON.
+priv fn plain(json: str) -> str { try { std.json.Value.parse(json)?.as_str() ?? "" } catch { std.json.Bad { .. } => "" } }
+
+priv fn no_object(path: str, name: str, names: [str]) -> Issue { Issue { path: path.clone(), message: "there is no object called ${quote(name)}", suggestion: suggest(name, names) } }
+
+/// Names used as keyed values have to exist too.
+priv fn cross_check_tracks(doc: std.json.Value, tracks: [Track], library: Library, models: [Option<u64>], rigs: [Option<Model>], mut out: Vec<Issue>) {
+    let materials = keys_of(child(doc, "materials"))
+    let shapes: Vec<str> = [b.clone() for b in BUILT_IN]
+    for m in keys_of(child(doc, "meshes")) { shapes.push(m.clone()) }
+    let objects: Vec<str> = []
+    let list = child(doc, "objects")
+    for i in 0..list.len() { if list.at_view(i) is .Some(o) { objects.push(text(o, .Null, "name")) } }
+    let meshes = keys_of(child(doc, "meshes"))
+    let shape_of: Vec<str> = [if list.at_view(i) is .Some(o) { text(o, .Null, "shape") } else { "" } for i in 0..list.len()]
+    // Who is on what changes only at the keys, so loops would show there.
+    let moments: Vec<f64> = []
+    for t in tracks {
+        if t.path.len() != 3 || t.path[0] != "objects" || t.path[2] != "on" { continue }
+        let here = "animate.${std.text.join(t.path, ".")}"
+        let i = item_index(list, t.path[1]) ?? 0
+        for k in t.keys {
+            check_on(plain(k.text), objects[i], objects, shape_of, meshes, library, models, rigs, out.len() > 0, "$here.${number(k.time)}s", mut out)
+            moments.push(k.time)
+        }
+        if list.at_view(i) is .Some(o) && (o.get_view("on_from") is .Some(_) || o.get_view("on_until") is .Some(_)) { out.push(Issue { path: here, message: "has keys that say when, and `on_from` or `on_until` say it too; keep one" }) }
+    }
+    if out.len() == 0 { for time in moments {
+        let hangs: Vec<Option<u64>> = []
+        for i in 0..list.len() {
+            let word: str = if list.at_view(i) is .Some(o) { text(o, .Null, "on") } else { "" }
+            for t in tracks { if t.path.len() == 3 && t.path[0] == "objects" && t.path[2] == "on" && (item_index(list, t.path[1]) ?? 0) == i { word = plain(t.at(time)) } }
+            hangs.push(if split_on(objects, word) is .Some(h) { .Some(h.0) } else { .None })
+        }
+        check_loops(hangs, objects, "animate.objects.#.on.${number(time)}s", mut out)
+        if out.len() > 0 { break }
+    } }
+    for t in tracks {
+        if t.path.len() == 3 && t.path[1] == "focus" && position_of(objects, t.path[2]) is .None { out.push(no_object("animate.${std.text.join(t.path, ".")}", t.path[2], objects)) }
+        if t.path.len() > 2 && t.path[0] == "objects" {
+            let o = if list.at_view(item_index(list, t.path[1]) ?? 0) is .Some(o) { o.to_owned() } else { std.json.Value.Null }
+            let here = "animate.${std.text.join(t.path, ".")}"
+            let field = t.path[2].clone()
+            if field == "physics" { out.push(Issue { path: here.clone(), message: "can't have keys: physics decides where things go. To let go later, set `physics.from`; before that, keys move the object" }) }
+            if field == "bones" && t.path[t.path.len() - 1] == "reach" {
+                for k in t.keys { if k.numbers.len() == 0 { check_reach(k.text.replace("\"", ""), text(o, .Null, "name"), objects, "$here.${number(k.time)}s", mut out) } }
+            }
+            if field == "clip" || field == "blend" || field == "bones" || field == "morphs" {
+                let shape = text(o, .Null, "shape")
+                let which = position_of(meshes, shape)
+                if which is .Some(k) && rigs[k] is .Some(r) { check_track(t, r, here, mut out) } else if which is .Some(k) && models[k] is .Some(i) { check_track(t, library.models[i], here, mut out) } else if !is_made(child(child(doc, "meshes"), shape)) { out.push(Issue { path: here, message: ONLY_MODELS }) }
+                continue
+            }
+        }
+        let last = t.path[t.path.len() - 1].clone()
+        let known: [str] = if last == "material" { materials } else if last == "shape" { shapes } else if last == "look_at" && t.path[0] == "camera" { objects } else { continue }
+        for k in t.keys {
+            if k.numbers.len() > 0 { continue }
+            let name = try { std.json.Value.parse(k.text)?.as_str() ?? "" } catch { std.json.Bad { .. } => "" }
+            if position_of(known, name) is .None {
+                out.push(Issue { path: "animate.${std.text.join(t.path, ".")}.${number(k.time)}s", message: "there is nothing called ${quote(name)}", suggestion: suggest(name, known) })
+            }
+        }
+    }
+}
+
+/// A track that moves a bone or picks a clip.
+priv fn check_track(t: Track, m: Model, here: str, mut out: Vec<Issue>) {
+    if t.path[2] == "bones" {
+        check_bone(m, t.path[3], here, mut out)
+        if t.path[t.path.len() - 1] == "reach" && m.bone(t.path[3]) is .Some(i) && m.limb(i, 0) is .None { out.push(Issue { path: here.clone(), message: cant_reach(t.path[3]) }) }
+    } else if t.path[2] == "blend" { check_clip(m, t.path[3], here, mut out) } else if t.path[2] == "morphs" { check_morph(m, t.path[3], here, mut out) } else {
+        for k in t.keys { check_clip(m, try { std.json.Value.parse(k.text)?.as_str() ?? "" } catch { std.json.Bad { .. } => "" }, "$here.${number(k.time)}s", mut out) }
+    }
+}
+
+/// The model that a checked document builds under `name`.
+pub fn Library.model_of(mut l: Library, doc: std.json.Value, root: std.json.Value, name: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
+    let one: Vec<str> = [name.clone()]
+    l.build_all(doc, root, one)
+    let recipe = l.recipe_for(doc, name)
+    for i in 0..l.models.len() { if l.models[i].path == recipe { return i } }
+    0
+}
+
+/// What a model comes out of. Parts keep the place of their material in the scene, so that belongs to it.
+priv fn full_recipe(doc: std.json.Value, name: str) -> str {
+    let seen: Vec<str> = []
+    let r = recipe(child(doc, "meshes"), name, mut seen)
+    let all = keys_of(child(doc, "materials"))
+    let used: Vec<str> = ["$i ${quote(all[i])}" for i in 0..all.len() if r.contains(quote(all[i]))]
+    "${std.text.join(used, ",")}\n$r${if changes_over_time(doc, name) { "alive" } else { "" }}"
+}
+
+/// Files of a drawing are found from where the scene is, so that belongs to it as well.
+priv fn Library.recipe_for(l: Library, doc: std.json.Value, name: str) -> str { "${full_recipe(doc, name)}${if is_drawing(child(child(doc, "meshes"), name)) { " in ${l.kit.dir}" } else { "" }}" }
+
+/// Whether keys change something in a drawing, or in a model or one of those it is made from.
+pub fn changes_over_time(doc: std.json.Value, mesh: str) -> bool {
+    let .Some(all) = doc.get_view("animate") else { return false }
+    let tracks: Vec<str> = [k.clone() for k in keys_of(all) if k.starts_with("meshes.")]
+    if tracks.len() == 0 { return false }
+    for k in tracks { if k.starts_with("meshes.$mesh.drawing.") || k.starts_with("meshes.$mesh.parts.") { return true } }
+    for n in made_from(child(doc, "meshes"), mesh) { for k in tracks { if k.starts_with("meshes.$n.parts.") { return true } } }
+    false
+}
+
+/// The models that a model is made from, and itself.
+pub fn made_from(meshes: std.json.Value, name: str) -> Vec<str> {
+    let seen: Vec<str> = []
+    let _ = recipe(meshes, name, mut seen)
+    move seen
+}
+
+pub fn Library.get_ready(mut l: Library, dir: str, root: std.json.Value) {
+    l.kit.dir = dir.clone()
+    if l.root.is_null() { l.root = root.clone() }
+    if l.kit.manual.is_null() { l.kit.manual = child(child(child(part(root, "meshes"), "properties"), "drawing"), "items") }
+}
+
+/// Builds those of the models that aren't there yet, side by side, unless an earlier Kiln left them.
+pub fn Library.build_all(mut l: Library, doc: std.json.Value, root: std.json.Value, names: [str]) needs { std.sys.Fs, std.tasks.Tasks } {
+    let all: Vec<(u64, str)> = [(0u64, n.clone()) for n in names]
+    l.build_of([doc.clone()], root, all)
+}
+
+/// The same for models out of several scenes: `names` has the number of its scene with each.
+pub fn Library.build_of(mut l: Library, docs: [std.json.Value], root: std.json.Value, names: [(u64, str)]) needs { std.sys.Fs, std.tasks.Tasks } {
+    let todo: Vec<(str, str, u64)> = []
+    for n in names {
+        let r = l.recipe_for(docs[n.0], n.1)
+        let known = false
+        for m in l.models { if m.path == r { known = true } }
+        for t in todo { if t.1 == r { known = true } }
+        if !known { todo.push((n.1.clone(), r, n.0)) }
+    }
+    let kit = l.kit
+    let photos = l.photos[..]
+    let had: Vec<Vec<u8>> = [l.taken_down(t.0, t.1) for t in todo]
+    let ids: Vec<u64> = [i for i in 0..todo.len()]
+    let built = std.tasks.par_map_dynamic(ids, 1) { i => built_model(docs[todo[i].2], root, kit, photos, todo[i].0, todo[i].1, had[i], !l.shelf.is_empty()) }
+    for i in 0..todo.len() { l.put_up(todo[i].0, todo[i].1, built[i].1) }
+    for b in move built { l.models.push(b.0) }
+}
+
+/// Along with it comes what to put on the shelf, if it isn't there. `had` is what was there.
+priv fn built_model(doc: std.json.Value, root: std.json.Value, kit: Kit, photos: [Photo], name: str, recipe: str, had: [u8], keep: bool) -> (Model, Vec<u8>) needs { std.tasks.Tasks } {
+    let materials = keys_of(child(doc, "materials"))
+    let meshes = child(doc, "meshes")
+    let none: Vec<Issue> = []
+    if is_drawing(child(meshes, name)) {
+        let m = draw_model(child(meshes, name), name, kit, photos, materials, kit.dir)
+        let clips = read_clips(m, child(meshes, name), root, "", mut none)
+        m.clips = move clips
+        m.path = recipe.clone()
+        return (move m, [])
+    }
+    if is_water(child(meshes, name)) {
+        let m = sea_model(child(meshes, name), child(child(part(root, "meshes"), "properties"), "water"), name)
+        m.path = recipe.clone()
+        return (move m, [])
+    }
+    let g = read_solid(meshes, name, materials, mut none)
+    let wishes = read_wishes(meshes, name, materials, g, mut none)
+    let next: Vec<u8> = []
+    let m = if kept_in(had) is .Some(k) { g.build_again(name, wishes, move k) } else {
+        let fresh = g.build_with(name, wishes)
+        if keep { next = packed(fresh) }
+        move fresh
+    }
+    let clips = read_clips(m, child(meshes, name), root, "", mut none)
+    m.clips = move clips
+    m.path = recipe.clone()
+    if m.built.take() is .Some(b) {
+        let b = move b
+        b.now = recipe.clone()
+        m.built = .Some(move b)
+    }
+    (move m, next)
+}
+
+/// A model as the scene has it at a moment, `rough` cells along its longest side or as fine as it gets. None if there
+/// is something wrong with it then.
+pub fn model_now(doc: std.json.Value, root: std.json.Value, name: str, recipe: str, rough: f32) -> Option<Model> needs { std.tasks.Tasks } {
+    let materials = keys_of(child(doc, "materials"))
+    let meshes = child(doc, "meshes")
+    let issues: Vec<Issue> = []
+    let g = read_solid(meshes, name, materials, mut issues)
+    if issues.len() > 0 { return .None }
+    let coarse = false
+    if rough > 0.0 {
+        let b = g.bounds().size()
+        let least_cell = std.f32.max(b.x, std.f32.max(b.y, b.z)) / rough
+        coarse = least_cell > g.usual_detail()
+        if coarse { g.detail = least_cell }
+    }
+    let wishes = read_wishes(meshes, name, materials, g, mut issues)
+    let m = g.build_with(name, wishes)
+    if m.pieces.len() == 0 { return .None }
+    let clips = read_clips(m, child(meshes, name), root, "", mut issues)
+    m.clips = move clips
+    if m.built.take() is .Some(b) {
+        let b = move b
+        b.now = recipe.clone()
+        b.rough = coarse
+        m.built = .Some(move b)
+    }
+    .Some(move m)
+}
+
+pub fn load(doc: std.json.Value, dir: str) -> Scene needs { std.sys.Fs, std.tasks.Tasks } fails { Invalid } {
+    let library = Library {}
+    open_script(doc, dir, mut library)?.at(0.0)
+}
+
+priv fn side(name: str) -> Option<math.Vec3> {
+    if name == "front" { return .Some(math.Vec3.NEG_Y) }
+    if name == "back" { return .Some(math.Vec3.Y) }
+    if name == "left" { return .Some(math.Vec3.NEG_X) }
+    if name == "right" { return .Some(math.Vec3.X) }
+    if name == "top" { return .Some(math.Vec3.Z) }
+    if name == "bottom" { return .Some(math.Vec3.NEG_Z) }
+    .None
+}
+
+/// Turns a checked document into a scene.
+priv fn read_scene_doc(doc: std.json.Value, script: Script, time: f64) -> Scene {
+    let root = script.root
+    let r = child(doc, "render")
+    let rs = part(root, "render")
+    let exposure: Option<f64> = if field(r, rs, "exposure") is .Some(v) { v.as_f64() } else { .None }
+    let render = RenderOptions {
+        width: whole(r, rs, "width"), height: whole(r, rs, "height"), samples: whole(r, rs, "samples"), noise_target: num(r, rs, "noise_target")
+        max_bounces: whole(r, rs, "max_bounces"), clamp_indirect: num(r, rs, "clamp_indirect"), tent: text(r, rs, "filter") == "tent"
+        auto_exposure: exposure is .None, exposure: (exposure ?? 0.0).to_f32(), agx: text(r, rs, "tonemap") == "agx", aces: text(r, rs, "tonemap") == "aces", contrast: num(r, rs, "contrast"), saturation: num(r, rs, "saturation"), glow: num(r, rs, "glow"), vignette: num(r, rs, "vignette"), seed: whole(r, rs, "seed")
+        adaptive: if field(r, rs, "adaptive") is .Some(v) { v.as_bool() ?? true } else { true }
+        denoise: if field(r, rs, "denoise") is .Some(v) { v.as_bool() ?? true } else { true }, fps: num(r, rs, "fps"), shutter: num(r, rs, "shutter")
+        transparent: if r.get_view("transparent") is .Some(v) { v.as_bool() ?? false } else { false }
+    }
+
+    let materials_doc = child(doc, "materials")
+    let ms = part(root, "materials")
+    let material_names = keys_of(materials_doc)
+    let materials: Vec<GpuMaterial> = []
+    let layers: Vec<GpuLayer> = []
+    let playing: Vec<(u64, f64)> = []
+    for n in material_names {
+        let m = child(materials_doc, n)
+        materials.push(GpuMaterial {
+            color: color(m, ms, "color"), roughness: num(m, ms, "roughness"), metallic: num(m, ms, "metallic"), transmission: num(m, ms, "transmission")
+            ior: num(m, ms, "ior"), emission: color(m, ms, "emission").scale(num(m, ms, "emission_strength"))
+        })
+        let k = materials.len() - 1
+        if materials[k].transmission <= 0.0 { materials[k].kept[0] = 1.0 + num(m, ms, "sheen") }
+        read_layers(m, ms, script.photos, script.dir, mut materials[materials.len() - 1], mut layers)
+        let own = child(m, "layers")
+        for i in 0..own.len() {
+            let k = layers.len() - own.len() + i
+            for q in layers[k].tex { if q != NOTHING && !script.photos[q.to_u64()].clip.is_empty() { playing.push((k, if own.at_view(i) is .Some(y) { child(y, "moment").as_f64() ?? time } else { time })) } }
+        }
+    }
+
+    let meshes_doc = child(doc, "meshes")
+    let mesh_names = keys_of(meshes_doc)
+    let fs = part(root, "meshes")
+    let files: Vec<MeshFile> = []
+    for n in mesh_names {
+        let m = child(meshes_doc, n)
+        files.push(MeshFile { name: n.clone(), path: std.path.join(script.dir, text(m, fs, "file")), y_up: text(m, fs, "up") == "y", model: script.models[files.len()], drawing: if script.redrawn[files.len()] && is_drawing(m) { .Some(m.clone()) } else { .None }, recipe: if script.redrawn[files.len()] && !is_drawing(m) { .Some(full_recipe(doc, n)) } else { .None } })
+    }
+    let lively = false
+    for f in files { if f.recipe is .Some(_) { lively = true } }
+
+    let objects_doc = child(doc, "objects")
+    let os = part(root, "objects")
+    let objects: Vec<Object> = []
+    let flat: Vec<bool> = [is_drawing(child(meshes_doc, n)) for n in mesh_names]
+    let names: Vec<str> = []
+    for i in 0..objects_doc.len() { if objects_doc.at_view(i) is .Some(o) { names.push(text(o, os, "name")) } }
+    for i in 0..objects_doc.len() { if objects_doc.at_view(i) is .Some(o) { objects.push(load_object(o, os, material_names, mesh_names, flat, names)) } }
+
+    let lights_doc = child(doc, "lights")
+    let ls = part(root, "lights")
+    let lights: Vec<Light> = []
+    for i in 0..lights_doc.len() {
+        let .Some(l) = lights_doc.at_view(i) else { continue }
+        let power = color(l, ls, "color").scale(num(l, ls, "power"))
+        let position = vec(l, ls, "position") ?? math.Vec3.ZERO
+        let ty = text(l, ls, "type")
+        lights.push(if ty == "sun" {
+            Light.Sun { direction: (vec(l, ls, "direction") ?? math.Vec3.NEG_Z).normalize_or_zero(), irradiance: power, angle: num(l, ls, "angle") }
+        } else if ty == "area" {
+            let size = vec(l, ls, "size") ?? math.Vec3.ONE
+            Light.Area { position, look_at: vec(l, ls, "look_at") ?? math.Vec3.ZERO, width: size.x, height: size.y, power, beam: beam_of(num(l, ls, "beam"), num(l, ls, "beam_edge")) }
+        } else { Light.Sphere { position, radius: num(l, ls, "radius"), power } })
+    }
+
+    let c = child(doc, "camera")
+    let cs = part(root, "camera")
+    let frame: Vec<u64> = []
+    if c.get_view("frame") is .Some(f) && f.is_array() {
+        for i in 0..f.len() {
+            if f.at_view(i) is .Some(n) {
+                for j in 0..objects.len() { if objects[j].name == (n.as_str() ?? "") { frame.push(j) } }
+            }
+        }
+    }
+    let target: Option<u64> = .None
+    let aim = text(c, cs, "look_at")
+    for j in 0..objects.len() { if !aim.is_empty() && objects[j].name == aim { target = .Some(j) } }
+    let orbit = vec(c, cs, "orbit") ?? math.Vec3.ZERO
+    let pan = vec(c, cs, "pan") ?? math.Vec3.ZERO
+    let e = child(doc, "environment")
+    let es = part(root, "environment")
+    let env_bottom = color(e, es, "color").scale(num(e, es, "strength"))
+    let air = child(e, "sky")
+    let file = text(e, .Null, "image")
+    let sky: Option<Sky> = .None
+    // A sky has colours of its own, so there it takes a colour to change them.
+    let tint = (if e.get_view("color") is .Some(_) { color(e, es, "color") } else { math.Vec3.ONE }).scale(num(e, es, "strength"))
+    let turn = num(e, es, "rotation")
+    if !file.is_empty() {
+        let key = "sky ${std.path.join(script.dir, file)}"
+        for i in 0..script.photos.len() { if script.photos[i].path == key { sky = .Some(Sky { key: .Photo { which: i }, tint, turn: turn / 360.0 }) } }
+    } else if air.is_object() {
+        let a = child(child(es, "properties"), "sky")
+        let height = num(air, a, "sun_height")
+        let haze = num(air, a, "haze")
+        // Where the sun is on the compass: 0 is ahead, along +y, and 90 to the right.
+        let way = num(air, a, "sun_turn") + turn
+        sky = .Some(Sky { key: .Air { height: std.f32.round(height * 100.0).to_i32(), haze: std.f32.round(haze * 100.0).to_u32() }, tint, turn: -way / 360.0 })
+        let (up, flat) = std.f32.sin_cos(height * std.f32.PI / 180.0)
+        let (side, ahead) = std.f32.sin_cos(way * std.f32.PI / 180.0)
+        lights.push(.Sun { direction: v3(-side * flat, -ahead * flat, -up), irradiance: sunlight(height, haze).mul(tint), angle: num(air, a, "sun_size") })
+    }
+    let haze = child(e, "fog")
+    let fs = part(es, "fog")
+    let fog: Option<Fog> = if haze.is_null() { .None } else { .Some(Fog {
+        color: if haze.get_view("color") is .Some(_) { color(haze, fs, "color") } else if e.get_view("background") is .Some(_) { color(e, es, "background") } else { env_bottom }
+        distance: num(haze, fs, "distance"), start: num(haze, fs, "from"), height: num(haze, fs, "height"), ground: num(haze, fs, "ground")
+    }) }
+    Scene {
+        gravity: vec(child(doc, "physics"), part(root, "physics"), "gravity") ?? math.Vec3.ZERO
+        env_strength: num(e, es, "strength"), render, time, look: read_look(child(doc, "look")), sky, backdrop: if e.get_view("background") is .Some(_) { .Some(color(e, es, "background")) } else { .None }, fog
+        materials: move materials, layers: move layers, playing: move playing, files: move files, objects: move objects, lights: move lights, env_bottom
+        book: if lively { doc.clone() } else { .Null }
+        env_top: if e.get_view("top_color") is .Some(_) { color(e, es, "top_color").scale(num(e, es, "strength")) } else { env_bottom }
+        camera: CameraOptions {
+            position: vec(c, cs, "position"), look_at: if aim.is_empty() { vec(c, cs, "look_at") } else { .None }, target, frame: move frame
+            from_: (side(text(c, cs, "from")) ?? vec(c, cs, "from") ?? math.Vec3.X).normalize_or_zero(), up: (vec(c, cs, "up") ?? math.Vec3.Z).normalize_or_zero()
+            fov: num(c, cs, "fov"), aperture: num(c, cs, "aperture")
+            focus: if c.get_view("focus_distance") is .Some(_) { .Some(num(c, cs, "focus_distance")) } else { .None }
+            orbit: (orbit.x, orbit.y), zoom: num(c, cs, "zoom"), pan: (pan.x, pan.y), roll: num(c, cs, "roll")
+            flat: if c.get_view("flat") is .Some(v) { v.as_bool() ?? false } else { false }, tall: if given(c, "tall") { .Some(num(c, cs, "tall")) } else { .None }
+        }
+    }
+}

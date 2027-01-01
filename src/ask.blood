@@ -1,0 +1,213 @@
+/// Asking the background Kiln for something, from the command line, from an agent or from the window.
+namespace kiln
+
+/// Where Kiln keeps what it remembers.
+priv fn memory_folder() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    std.sys.Env.var("KILN_MEMORY") ?? std.path.join(home, if std.os.target() is .MacOs { "Library/Application Support/Kiln" } else { ".local/share/kiln" })
+}
+
+/// Connects to the background Kiln, and starts it if it isn't there.
+priv fn reach(memory: str) -> Line needs { std.sys.Host, std.os.Libc } fails { Usage, std.sys.IoError } {
+    let me = std.sys.Process.self_path()?
+    std.sys.Fs.make_dir_all(memory)?
+    let started = false
+    let end = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < end {
+        if dial(memory) is .Some(l) {
+            let l = move l
+            l.say("{\"hello\": $WIRE}")
+            l.flush()
+            if l.wait(3_000_000_000) is .Some(w) {
+                if child(w.head, "understood").as_bool() != .Some(true) { fail Usage { message: "another version of Kiln is at work in the background; try again when it is done" } }
+                // One that was built before this program makes way for it, unless it is busy.
+                if child(w.head, "build").as_str() == .Some(build_of(me)) || child(w.head, "idle").as_bool() != .Some(true) { return move l }
+                l.say("{\"retire\": true}")
+                l.push_out()
+                let _ = l.wait(1_000_000_000)
+            }
+            l.close()
+        } else if !started {
+            start_server(me, memory)?
+            started = true
+        }
+        std.sys.Clock.sleep(std.time.millis(15))
+        // It may have been just about to leave.
+        if started && std.sys.Clock.now() > end - 3_000_000_000 { started = false }
+    }
+    fail Usage { message: "the background Kiln doesn't start" }
+}
+
+/// Every file that a scene names, as it names it.
+priv fn named_files(v: std.json.Value, dir: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    files_in(v, "", mut all)
+    let out: Vec<(str, str)> = []
+    for f in all {
+        let known = false
+        for o in out { if o.0 == f { known = true } }
+        let path = std.path.join(dir, f)
+        if !known && (std.sys.Fs.exists(path) ?? false) { out.push((f.clone(), path)) }
+    }
+    out
+}
+
+/// All it takes to make a film or a picture of a scene as it is now, but the place it goes to.
+pub struct Recipe {
+    kind: str
+    scene: str
+    rest: str
+    /// The computer that is to do it. Nothing means this one.
+    on: str = ""
+    /// The files that go with it: how each is called, and where it is.
+    files: Vec<(str, str)> = []
+}
+
+priv fn recipe_of(kind: str, scene: str, options: [str], doc: std.json.Value, dir: str) -> Recipe needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<(str, str)> = []
+    let names: Vec<str> = []
+    for f in named_files(doc, dir) {
+        let stored = stored_name(f.0, std.sys.Fs.read(f.1)?)
+        names.push("${quote(f.0)}: ${quote(stored)}")
+        files.push((stored, f.1.clone()))
+    }
+    Recipe { kind: kind.clone(), scene: scene.clone(), rest: "\"options\": [${std.text.join([quote(o) for o in options], ", ")}], \"files\": {${std.text.join(names, ", ")}}, \"doc\": ${doc.encode()}", files: move files }
+}
+
+pub fn Recipe.text(r: Recipe, out: str) -> str { "{\"kind\": ${quote(r.kind)}${if r.on.is_empty() { "" } else { ", \"on\": ${quote(r.on)}" }}, \"name\": ${quote(std.path.file_name(out) ?? out)}, \"scene\": ${quote(r.scene)}, \"out\": ${quote(out)}, ${r.rest}}" }
+
+/// The name that the background Kiln gives to a job.
+pub fn job_of(recipe: str) -> str { digest_of(std.bytes.of_str((try { parse(recipe)? } catch { Issue { .. } => .Null }).encode()), 8) }
+
+/// Where it goes: beside the scene, under a name that is free. One that was made of just this before keeps its place.
+pub fn Known.place_for(k: Known, r: Recipe) -> str needs { std.sys.Fs } {
+    for c in k.cards { if c.scene == r.scene && c.kind == r.kind && job_of(r.text(c.out)) == c.id { return c.out.clone() } }
+    let stem = std.path.join(folder_of(r.scene), scene_name(r.scene))
+    // Sprites come with a .json, which would pass for a scene beside the others.
+    if r.kind == "sprites" { stem = "$stem sprites/${scene_name(r.scene)} sprites" }
+    let end = if r.kind == "film" { "mp4" } else { "png" }
+    let n: u64 = 1
+    loop {
+        let out = if n == 1 { "$stem.$end" } else { "$stem $n.$end" }
+        let taken = std.sys.Fs.exists(out) ?? false
+        for c in k.cards { if c.out == out && c.state != "done" { taken = true } }
+        if !taken { return out }
+        n += 1
+    }
+}
+
+/// Sends those of the files that the other end asked for.
+pub fn Line.send_files(mut l: Line, reply: std.json.Value, files: [(str, str)]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lack = child(reply, "lack")
+    for i in 0..lack.len() {
+        let n = if lack.at_view(i) is .Some(x) { x.as_str() ?? "" } else { "" }
+        for f in files { if f.0 == n {
+            l.send("{\"put\": ${quote(n)}}", std.sys.Fs.read(f.1)?)
+            break
+        } }
+    }
+}
+
+/// Hands in a job, and gives its name.
+pub fn Line.hand_in(mut l: Line, recipe: str, files: [(str, str)]) -> str needs { std.sys.Host } fails { Usage, std.sys.IoError } {
+    l.say("{\"want\": $recipe}")
+    l.push_out()
+    let .Some(w) = l.wait(30_000_000_000) else { fail Usage { message: "the background Kiln doesn't answer" } }
+    if child(w.head, "no").as_str() is .Some(why) { fail Usage { message: why } }
+    l.send_files(w.head, files)?
+    l.push_out()
+    child(w.head, "job").as_str() ?? ""
+}
+
+/// Knows what there is to know right now.
+pub fn Line.learn_all(mut l: Line, mut k: Known) needs { std.sys.Net, std.sys.Clock } {
+    l.say(k.watch(false))
+    l.push_out()
+    if l.wait(5_000_000_000) is .Some(w) { let _ = k.learn(w.head) }
+}
+
+@derive(std.Json)
+priv struct HandedIn { ok: bool = true, job: str, state: str, out: str }
+
+/// `kiln render --later` and `--on`: hands it to the background Kiln. Without `--later` it waits until it is done.
+priv fn render_later(a: Args, out: str, films: bool, person: bool) needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, std.sys.IoError } {
+    let (text, dir) = read_text(a)?
+    // Mistakes are better heard of now.
+    if !a.on.is_empty() { computers_in(memory_folder()).check(a.on)? }
+    if a.on == ALL && (!films || out.ends_with(".pfm")) { fail Usage { message: "only films can be made together so far, as .mp4 or as .png with # in the name" } }
+    let l = Library {}
+    let film = parse(text)?
+    let long = if is_montage(film) {
+        // It takes its scenes along, as they are now.
+        film = gathered(film, dir)?
+        let st = Stage {}
+        st.reel(gathered(doc_of(text, a)?, dir)?, dir, [], a, 1)?.duration
+    } else { open_script(doc_of(text, a)?, dir, mut l)?.duration }
+    if films && long <= 0.0 { fail Usage { message: "nothing is animated: add keys to `animate`, or set `render.duration`" } }
+    let here = std.sys.Fs.resolve(folder_of(out))?
+    let whole = std.path.join(here, std.path.file_name(out) ?? out)
+    let scene = if a.words[1] == "-" { "" } else { std.sys.Fs.resolve(a.words[1])? }
+    let r = recipe_of(if films { "film" } else { "picture" }, scene, a.options, film, dir)?
+    r.on = a.on.clone()
+    let line = reach(memory_folder())?
+    defer line.close()
+    let id = line.hand_in(r.text(whole), r.files)?
+    let k = Known {}
+    line.learn_all(mut k)
+    if !a.later {
+        line.wait_until(id, mut k, person)
+        let .Some(c) = k.card(id) else { fail Usage { message: "someone removed that job" } }
+        if c.state != "done" { fail Issue { path: c.name, message: if c.why.is_empty() { "it was stopped; `kiln jobs go $id` goes on with it" } else { c.why } } }
+        return if person { say("$whole: made ${if a.on == ALL { "together" } else { "on ${a.on}" }} in ${number(c.seconds)} s\n")? } else { say("${c.report}\n")? }
+    }
+    let state = if k.card(id) is .Some(c) { c.state } else { "waiting" }
+    if person { say("$whole: job $id, $state\n")? } else { say("${std.json.encode(HandedIn { job: id, state, out: whole })}\n")? }
+}
+
+@derive(std.Json)
+priv struct JobsReport { ok: bool = true, jobs: Vec<Card> }
+
+/// Listens until a job is done, or all of them if it has no name.
+priv fn Line.wait_until(mut l: Line, id: str, mut k: Known, person: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let said = ""
+    while l.open {
+        let busy = false
+        let now = ""
+        for c in k.cards { if c.is_active() && (id.is_empty() || c.id == id) {
+            busy = true
+            now.push("${c.told()}\n")
+        } }
+        if !busy { break }
+        if person && now != said { std.sys.Stdio.eprintln(now.trim()) }
+        said = now
+        if l.wait(60_000_000_000) is .Some(w) { let _ = k.learn(w.head) }
+    }
+}
+
+pub fn Card.told(c: Card) -> str {
+    let place = if c.is_away() { " on ${c.on}" } else if c.with.len() > 0 { " with ${std.text.join(c.with, ", ")}" } else { "" }
+    let far = if c.state == "working" && !c.note.is_empty() { ", ${c.note}" } else if c.state == "working" && c.of > 0 { ", ${c.done} of ${c.of} frames${if c.left is .Some(s) { ", $s s left" } else { "" }}${if c.held { ", giving way" } else { "" }}" } else { "" }
+    "${c.id}  ${c.name}: ${c.state}$place$far${if c.why.is_empty() { "" } else { ": ${c.why}" }}${if c.trouble.is_empty() { "" } else { " (${c.trouble})" }}"
+}
+
+/// `kiln jobs`: what the background Kiln has to do and has done, and stopping, going on, forgetting or waiting for it.
+priv fn cmd_jobs(a: Args, person: bool) needs { std.sys.Host, std.os.Libc } fails { Usage, std.sys.IoError } {
+    let what = if a.words.len() > 1 { a.words[1].clone() } else { "list" }
+    if position_of(["list", "stop", "go", "forget", "wait"], what) is .None || a.words.len() > 3 || what != "list" && what != "wait" && a.words.len() < 3 { fail Usage { message: "jobs takes nothing, or one of stop, go, forget and wait with the job's name" } }
+    let line = reach(memory_folder())?
+    defer line.close()
+    let id = if a.words.len() > 2 { a.words[2].clone() } else { "" }
+    if what != "list" && what != "wait" {
+        line.say("{${quote(what)}: ${quote(id)}}")
+        line.push_out()
+        if line.wait(5_000_000_000) is .Some(w) { if child(w.head, "no").as_str() is .Some(why) { fail Usage { message: why } } }
+    }
+    let k = Known {}
+    line.learn_all(mut k)
+    if what == "wait" {
+        if !id.is_empty() && k.card(id) is .None { fail Usage { message: "there is no such job" } }
+        line.wait_until(id, mut k, person)
+    }
+    let show: Vec<Card> = [c.clone() for c in k.cards if id.is_empty() || c.id == id]
+    if person { for c in show { say("${c.told()}\n")? } } else { say("${std.json.encode(JobsReport { jobs: move show })}\n")? }
+}

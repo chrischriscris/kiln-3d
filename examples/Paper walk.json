@@ -1,0 +1,102 @@
+{
+  "look": {"style": "flat"},
+  "render": {"width": 1280, "height": 720, "fps": 24, "duration": 4.8},
+  "environment": {"color": "#fff1d0", "top_color": "#9fd8e8"},
+  "camera": {"position": [0, -5, 0.95], "look_at": [0, 0, 0.95], "fov": 28},
+  "meshes": {
+    "pip": {
+      "drawing": [
+        {"name": "far_arm", "shape": "line", "points": [[0.02, 0.86], [0.04, 0.68], [0.06, 0.52]], "curve": true, "stroke": "#c2452f", "width": 0.085, "bone": "far_arm"},
+        {"name": "far_hand", "shape": "ellipse", "size": 0.11, "position": [0.06, 0.5], "fill": "#2b5f51", "bone": "far_hand"},
+        {"name": "far_leg", "shape": "line", "points": [[0.02, 0.52], [0.03, 0.3], [0.02, 0.09]], "curve": true, "stroke": "#23395b", "width": 0.11, "bone": "far_leg"},
+        {"name": "far_shoe", "shape": "path", "path": "M -0.06 0 L 0.14 0 C 0.18 0.09 0.1 0.11 0.06 0.12 L -0.06 0.12 C -0.09 0.1 -0.09 0 -0.06 0 Z", "position": [0.02, 0], "fill": "#8c2f39", "bone": "far_foot"},
+        {"name": "tail_of_scarf", "shape": "line", "points": [[-0.06, 0.95], [-0.2, 0.93], [-0.36, 0.9]], "curve": true, "stroke": "#f2b134", "width": 0.08, "ends": "flat", "bone": "scarf"},
+        {"name": "coat", "shape": "path", "path": "M -0.13 0.92 C -0.2 0.75 -0.22 0.6 -0.2 0.46 C -0.1 0.42 0.12 0.42 0.21 0.46 C 0.22 0.6 0.18 0.78 0.12 0.92 Z", "fill": {"colors": ["#d94f36", "#f27a4e"], "angle": 90}, "bone": "body"},
+        {"name": "pocket", "shape": "rect", "size": [0.12, 0.1], "round": 0.03, "position": [0.1, 0.6], "fill": "#b93c28", "bone": "body"},
+        {"name": "button", "shape": "ellipse", "size": 0.03, "position": [0.16, 0.8], "fill": "#fff4dc", "bone": "body"},
+        {"name": "near_leg", "shape": "line", "points": [[-0.03, 0.5], [-0.02, 0.3], [-0.03, 0.09]], "curve": true, "stroke": "#2f4b7c", "width": 0.115, "bone": "near_leg"},
+        {"name": "near_shoe", "shape": "path", "path": "M -0.06 0 L 0.14 0 C 0.18 0.09 0.1 0.11 0.06 0.12 L -0.06 0.12 C -0.09 0.1 -0.09 0 -0.06 0 Z", "position": [-0.03, 0], "fill": "#b23a48", "bone": "near_foot"},
+        {"name": "skin", "shape": "ellipse", "size": [0.46, 0.44], "position": [0.02, 1.16], "fill": "#f4bc8a", "bone": "head"},
+        {"name": "cheek", "shape": "ellipse", "size": [0.1, 0.07], "position": [0.1, 1.07], "fill": "#ee8f74", "opacity": 0.7, "inside": "skin", "bone": "head"},
+        {"name": "eye", "shape": "ellipse", "size": [0.09, 0.12], "position": [0.14, 1.18], "fill": "#ffffff", "bone": "head"},
+        {"name": "pupil", "shape": "ellipse", "size": [0.05, 0.075], "position": [0.16, 1.175], "fill": "#2b2118", "inside": "eye", "bone": "head"},
+        {"name": "smile", "shape": "line", "points": [[0.1, 1.04], [0.15, 1.015], [0.2, 1.045]], "curve": true, "stroke": "#8c3b2a", "width": 0.018, "bone": "head"},
+        {"name": "hat", "shape": "path", "path": "M -0.24 1.22 C -0.24 1.46 0.24 1.48 0.26 1.24 C 0.1 1.28 -0.1 1.28 -0.24 1.22 Z", "fill": "#3a7d6b", "bone": "head"},
+        {"name": "bobble", "shape": "ellipse", "size": 0.12, "position": [0, 1.45], "fill": "#f2b134", "bone": "head"},
+        {"name": "scarf", "shape": "line", "points": [[-0.13, 0.95], [0, 0.92], [0.14, 0.95]], "curve": true, "stroke": "#f2b134", "width": 0.1, "bone": "body"},
+        {"name": "near_arm", "shape": "line", "points": [[-0.05, 0.84], [-0.07, 0.68], [-0.05, 0.52]], "curve": true, "stroke": "#e8603f", "width": 0.095, "bone": "near_arm"},
+        {"name": "near_hand", "shape": "ellipse", "size": 0.12, "position": [-0.05, 0.5], "fill": "#3a7d6b", "bone": "near_hand"}
+      ],
+      "bones": {
+        "body": {"at": [0, 0, 0.5]},
+        "head": {"at": [0, 0, 0.96], "parent": "body"},
+        "scarf": {"at": [-0.05, 0, 0.95], "to": [-0.2, 0, 0.93], "parent": "body"},
+        "scarf_end": {"to": [-0.36, 0, 0.9], "parent": "scarf"},
+        "near_arm": {"at": [-0.05, 0, 0.84], "to": [-0.07, 0, 0.68], "parent": "body"},
+        "near_elbow": {"to": [-0.05, 0, 0.52], "parent": "near_arm"},
+        "near_hand": {"at": [-0.05, 0, 0.52], "parent": "near_elbow"},
+        "far_arm": {"at": [0.02, 0, 0.86], "to": [0.04, 0, 0.68], "parent": "body"},
+        "far_elbow": {"to": [0.06, 0, 0.52], "parent": "far_arm"},
+        "far_hand": {"at": [0.06, 0, 0.52], "parent": "far_elbow"},
+        "near_leg": {"at": [-0.03, 0, 0.5], "to": [-0.02, 0, 0.3], "parent": "body"},
+        "near_knee": {"to": [-0.03, 0, 0.09], "parent": "near_leg"},
+        "near_foot": {"at": [-0.03, 0, 0.09], "parent": "near_knee"},
+        "far_leg": {"at": [0.02, 0, 0.52], "to": [0.03, 0, 0.3], "parent": "body"},
+        "far_knee": {"to": [0.02, 0, 0.09], "parent": "far_leg"},
+        "far_foot": {"at": [0.02, 0, 0.09], "parent": "far_knee"}
+      },
+      "clips": {
+        "walk": {
+          "body": {"position": {"0s": [0, 0, -0.01], "0.2s": [0, 0, 0.02], "0.4s": [0, 0, -0.01], "0.6s": [0, 0, 0.02], "0.8s": [0, 0, -0.01]}, "rotation": {"0s": [0, 3, 0], "0.8s": [0, 3, 0]}},
+          "head": {"rotation": {"0s": [0, -4, 0], "0.2s": [0, 2, 0], "0.4s": [0, -4, 0], "0.6s": [0, 2, 0], "0.8s": [0, -4, 0]}},
+          "scarf": {"rotation": {"0s": [0, 12, 0], "0.2s": [0, -8, 0], "0.4s": [0, 12, 0], "0.6s": [0, -8, 0], "0.8s": [0, 12, 0]}},
+          "scarf_end": {"rotation": {"0s": [0, -20, 0], "0.2s": [0, 16, 0], "0.4s": [0, -20, 0], "0.6s": [0, 16, 0], "0.8s": [0, -20, 0]}},
+          "near_leg": {"rotation": {"0s": [0, -32, 0], "0.4s": [0, 30, 0], "0.6s": [0, -8, 0], "0.8s": [0, -32, 0]}},
+          "near_knee": {"rotation": {"0s": [0, 6, 0], "0.4s": [0, 14, 0], "0.6s": [0, 58, 0], "0.8s": [0, 6, 0]}},
+          "near_foot": {"rotation": {"0s": [0, 10, 0], "0.1s": [0, 14, 0], "0.4s": [0, 0, 0], "0.6s": [0, -10, 0], "0.8s": [0, 10, 0]}},
+          "far_leg": {"rotation": {"0s": [0, 30, 0], "0.2s": [0, -8, 0], "0.4s": [0, -32, 0], "0.8s": [0, 30, 0]}},
+          "far_knee": {"rotation": {"0s": [0, 14, 0], "0.2s": [0, 58, 0], "0.4s": [0, 6, 0], "0.8s": [0, 14, 0]}},
+          "far_foot": {"rotation": {"0s": [0, 0, 0], "0.2s": [0, -10, 0], "0.4s": [0, 10, 0], "0.5s": [0, 14, 0], "0.8s": [0, 0, 0]}},
+          "near_arm": {"rotation": {"0s": [0, 32, 0], "0.4s": [0, -34, 0], "0.8s": [0, 32, 0]}},
+          "near_elbow": {"rotation": {"0s": [0, -12, 0], "0.4s": [0, -38, 0], "0.8s": [0, -12, 0]}},
+          "far_arm": {"rotation": {"0s": [0, -34, 0], "0.4s": [0, 32, 0], "0.8s": [0, -34, 0]}},
+          "far_elbow": {"rotation": {"0s": [0, -38, 0], "0.4s": [0, -12, 0], "0.8s": [0, -38, 0]}}
+        },
+        "wave": {
+          "near_arm": {"rotation": {"0s": [0, 0, 0], "0.3s": [0, 140, 0], "1.5s": [0, 140, 0], "1.8s": [0, 0, 0]}},
+          "near_elbow": {"rotation": {"0s": [0, 0, 0], "0.3s": [0, 20, 0], "0.6s": [0, 60, 0], "0.9s": [0, 10, 0], "1.2s": [0, 60, 0], "1.5s": [0, 20, 0], "1.8s": [0, 0, 0]}},
+          "head": {"rotation": {"0s": [0, 0, 0], "0.4s": [0, -8, 0], "1.4s": [0, -8, 0], "1.8s": [0, 0, 0]}}
+        }
+      }
+    },
+    "tree": {
+      "drawing": [
+        {"name": "trunk", "shape": "path", "path": "M -0.07 0 C -0.03 0.4 -0.05 0.7 -0.03 1.1 L 0.03 1.1 C 0.05 0.7 0.03 0.4 0.09 0 Z", "fill": "#7a5038"},
+        {"name": "crown", "shape": "path", "path": "M -0.45 0.95 C -0.7 1.3 -0.35 1.55 -0.3 1.75 C -0.2 2.15 0.25 2.15 0.32 1.75 C 0.5 1.6 0.7 1.25 0.42 0.95 C 0.2 0.8 -0.2 0.8 -0.45 0.95 Z", "fill": {"colors": ["#4d9a6a", "#8ecb74"], "angle": 80}},
+        {"name": "shade", "shape": "ellipse", "size": [0.9, 0.9], "position": [0.32, 1.15], "fill": "#2e6e58", "opacity": 0.35, "inside": "crown"}
+      ]
+    },
+    "hills": {
+      "drawing": [
+        {"name": "far", "shape": "path", "path": "M -14 0 L -14 1.6 C -11 3 -9 2.6 -7 1.7 S -3 3.4 0 2.2 S 4 1.2 6 2 S 11 3.2 14 1.7 L 14 0 Z", "fill": {"colors": ["#a9d9a8", "#c9e8c4"], "angle": 90}},
+        {"name": "near", "shape": "path", "path": "M -14 -3 L -14 0.9 C -10 1.8 -8 1 -5 0.8 S 0 1.7 3 1.2 S 9 0.5 14 1.2 L 14 -3 Z", "fill": "#86c58b"}
+      ]
+    },
+    "cloud": {"drawing": [{"name": "puffs", "shape": "path", "path": "M -0.8 0 C -1.1 0.05 -1.05 0.42 -0.7 0.4 C -0.6 0.75 -0.1 0.8 0.05 0.5 C 0.3 0.75 0.75 0.55 0.65 0.3 C 1 0.3 1 0 0.75 0 Z", "fill": "#ffffff", "opacity": 0.85}]},
+    "path": {"drawing": [{"name": "earth", "shape": "rect", "size": [30, 3], "position": [0, -1.5], "fill": "#e9b872"}, {"name": "grass", "shape": "line", "points": [[-15, 0], [15, 0]], "stroke": "#5aa469", "width": 0.09}]}
+  },
+  "objects": [
+    {"name": "pip", "shape": "pip", "clip": "walk"},
+    {"name": "ground", "shape": "path", "position": [0, 0.05, 0]},
+    {"name": "trees", "shape": "tree", "position": [0, 1.6, 0], "repeat": {"count": [9, 1, 1], "spacing": [1.9, 0, 0]}},
+    {"name": "small_trees", "shape": "tree", "position": [0.7, 3.4, 0], "scale": 0.8, "repeat": {"count": [13, 1, 1], "spacing": [1.7, 0, 0]}},
+    {"name": "hills", "shape": "hills", "position": [0, 8, -0.4]},
+    {"name": "clouds", "shape": "cloud", "position": [0, 12, 3.4], "repeat": {"count": [5, 1, 1], "spacing": [4.3, 0, 0]}}
+  ],
+  "animate": {
+    "objects.pip.position": {"0s": [-2.6, 0, 0], "4.8s": {"value": [2.6, 0, 0], "ease": "linear"}},
+    "camera.position": {"0s": [-1.6, -5, 0.95], "4.8s": {"value": [1.6, -5, 0.95], "ease": "linear"}},
+    "camera.look_at": {"0s": [-1.6, 0, 0.95], "4.8s": {"value": [1.6, 0, 0.95], "ease": "linear"}},
+    "objects.clouds.position": {"0s": [0, 12, 3.4], "4.8s": {"value": [0.8, 12, 3.4], "ease": "linear"}}
+  }
+}

@@ -1,0 +1,1087 @@
+/// Places a scene's objects and lights, and builds everything the GPU needs to trace it.
+/// A `Stage` holds what lasts (meshes and their trees); a `World` is one moment on it.
+namespace kiln
+
+/// An object with all its copies.
+/// `marks` are points that move the way it does: its corners, and every bone.
+pub struct Thing { name: str, bounds: Box3, is_plane: bool, bends: bool, marks: Vec<math.Vec3>, misses: Vec<Miss> = [], is_box: bool = false }
+
+/// A shape's bounds for one turn and size, kept because finding them visits every triangle.
+@derive(Copy)
+priv struct Fitted { first: u64, turn: math.Quat, scale: math.Vec3, bounds: Box3 }
+
+/// A piece of a model in the pose of one object.
+priv struct Limb {
+    placed: Placed
+    /// The triangles in the order the tree wants them, for pieces that bend or morph.
+    tris: Vec<Corners>
+    normals: Vec<math.Vec3>
+    /// The same at rest in the model, to tell where the ground is.
+    still: Vec<math.Vec3>
+    /// Where those start in the triangle buffer, once a surface asks for them.
+    rest: Option<u64> = .None
+    /// From the piece to the model. Pieces that bend are already there.
+    here: math.Transform
+    bounds: Box3
+}
+
+/// A model as one object wears it, kept until its pose changes.
+priv struct Figure {
+    object: u64
+    model: u64
+    how: u64
+    limbs: Vec<Limb>
+    pose: Vec<math.Transform>
+    /// How much there is of every target.
+    slots: Vec<f32> = []
+    /// How the object was turned and sized when the limbs got their bounds.
+    turn: math.Transform
+}
+
+/// A stretch of a buffer that the GPU has to be sent again.
+@derive(Copy)
+pub struct Stale { tri: u64, tris: u64, node: u64, nodes: u64, paint: u64 = 0, paints: u64 = 0 }
+
+/// The last quick picture: the camera that its light was seen by, where things stood, and how many corners they had.
+pub struct Glimpsed { eye: Params, places: Vec<Option<math.Transform>>, corners: u64 }
+
+@derive(Copy)
+pub struct Sent { tris: u64 = 0, nodes: u64 = 0, paints: u64 = 0 }
+
+/// A scene of a film as it was read, and what came of it.
+pub struct Reread { scene: std.json.Value, job: Job, used: bool = true }
+
+pub struct Stage {
+    library: Library = Library {}
+    figures: Vec<Figure> = []
+    /// From when to when a film will be looked at, if not all of it. Shots, titles and captions elsewhere aren't opened.
+    wanted: Option<(f64, f64)> = .None
+    /// Whether shots stay as they are when a film is read again, for as long as nothing in their scenes changed, and those that did.
+    keeps: bool = false
+    kept: Vec<Reread> = []
+    /// The poses worked out so far for the scene at hand.
+    struck: Vec<Struck> = []
+    stale: Vec<Stale> = []
+    /// What has bent since its tree was fitted, see `refit`.
+    unfit: Vec<Placed> = []
+    /// Where the vertices of what bends are at the moment, kept only for its room.
+    spots: Vec<Moved> = []
+    /// See `flatten`. None once anything in it has changed its shape.
+    flat: Option<OneTree> = .None
+    /// Where each open model's textures start in `sheets`.
+    first_sheet: Vec<Option<u32>> = []
+    sheets: Vec<Sheet> = []
+    /// Pixels on their way to the GPU, and how many it has.
+    texels: Vec<u8> = []
+    texels_sent: u64 = 0
+    /// Pixels that replace others, and where those start.
+    wet: Vec<(u64, Vec<u8>)> = []
+    /// Whether the GPU has to be told again where every sheet is.
+    rehung: bool = false
+    /// Where videos play.
+    screens: Vec<Screen> = []
+    /// Where drawings that change over time have their triangles.
+    rooms: Vec<Plot> = []
+    /// The sheets of each of those drawings, and how many pixels there is room for in them.
+    easels: Vec<(u64, Vec<(u32, u64)>)> = []
+    /// The sheet of each photo in the library that is in use.
+    hung: Vec<Option<u32>> = []
+    /// The sky that the GPU has.
+    painted: Option<SkyKey> = .None
+    /// The cells of the last sky out of a picture, for when one without a sky came between.
+    cells: Option<(u64, u32, u32, Vec<SkyCell>)> = .None
+    /// How many cells along its longest side will do for a model that hands are changing, or 0 for all it takes.
+    coarse: f32 = 0.0
+    /// Models that stand in for others while hands change those, and whether they do right now.
+    stand_ins: Vec<(u64, bool)> = []
+    /// Whether a softer sky will do, because there will be another one soon, and whether it has one of those.
+    hurried: bool = false
+    rough_sky: bool = false
+    /// Where one goes that Kiln worked out, and what that took.
+    air_sheet: Option<u32> = .None
+    air: Option<Air> = .None
+    geometry: Geometry = Geometry {}
+    /// Whether it makes a film that the graphics card draws, where hardly a ray meets anything: see `plain_tree`.
+    hasty: bool = false
+    /// Whether the next worlds do without `lights`, see `light_up`.
+    unlit: bool = false
+    built: Map<u64, Placed> = Map.new()
+    /// Pieces whose trees `sprout` built, until their figures are there.
+    ready: Map<u64, Ready> = Map.new()
+    /// Drawings as they will be at the next moments, see `Stage.draw_ahead`.
+    drafts: Vec<Draft> = []
+    fitted: Vec<Fitted> = []
+    glass: Vec<GpuMaterial> = []
+    /// How much of `geometry` the GPU already has.
+    sent: Sent = Sent {}
+    /// The last frame of the film: its camera, and where each instance stood, by seat.
+    before: Option<(Params, Vec<Option<math.Transform>>)> = .None
+    /// The same for quick films, whose light goes on by itself.
+    /// The camera of the last picture of what is around, see `Stage.fast`.
+    around: Option<(Params, Params)> = .None
+    /// The same of the film while the GPU has that of a title.
+    set_aside: Option<(Params, Params)> = .None
+    /// The moments of its scene that `around` was made at and last used for.
+    lit_at: f64 = 0.0
+    lit_last: f64 = 0.0
+    glimpsed: Option<Glimpsed> = .None
+}
+
+/// Something that glows, before anyone has gone through its triangles.
+@derive(Copy)
+pub struct Shine { placed: Placed, here: math.Transform, glow: math.Vec3, flags: u32, who: u32, lamp: bool }
+
+pub struct World {
+    /// The top of the tree, over instances. Its nodes go after the meshes' own.
+    top: Vec<Node>
+    instances: Vec<Instance>
+    /// The first triangle of each, and how many it has. None for lamps, which the camera doesn't see.
+    runs: Vec<(u32, u32)> = []
+    /// The box around each.
+    spans: Vec<Box3> = []
+    /// Which instance is which from one moment to the next. The tree puts them in another order each time, and what
+    /// has no size isn't there.
+    seats: Vec<u32>
+    /// How many triangles each instance has, with lamps.
+    counts: Vec<u32> = []
+    /// By seat, which piece of its model it is.
+    limbs: Vec<u32> = []
+    /// How many there would be if all had a size.
+    places: u32
+    materials: Vec<GpuMaterial>
+    layers: Vec<GpuLayer>
+    sky: Option<Dome>
+    lights: Vec<LightTri>
+    /// All that glows and all lamps, whose triangles those are.
+    shines: Vec<Shine> = []
+    /// Which of them each thing that glows has: the first one, and the one after its last.
+    glows: Vec<(u64, u64)> = []
+    /// The materials of the scene's lights, by their number there. A sun has none.
+    lamps: Vec<u32> = []
+    things: Vec<Thing>
+    root: u32
+    /// Sum of brightness times area over all light triangles.
+    light_total: f32
+    /// Triangles in view of the renderer, counting every copy.
+    triangles: u64
+}
+
+@inline(always)
+pub fn luminance(c: math.Vec3) -> f32 { c.x * 0.2126 + c.y * 0.7152 + c.z * 0.0722 }
+
+/// Alias table: picks an entry in proportion to its weight in constant time. Each has the chance to keep it, and which one
+/// to take otherwise.
+pub fn alias_table(weights: [f32], total: f32) -> Vec<(f32, u32)> {
+    let n = weights.len()
+    let out: Vec<(f32, u32)> = Vec.filled(n, (1.0, 0))
+    let small: Vec<u64> = []
+    let large: Vec<u64> = []
+    let p: Vec<f32> = [w * n.to_f32() / total for w in weights]
+    for i in 0..n { if p[i] < 1.0 { small.push(i) } else { large.push(i) } }
+    while small.len() > 0 && large.len() > 0 {
+        let s = small[small.len() - 1]
+        small.truncate(small.len() - 1)
+        let l = large[large.len() - 1]
+        out[s] = (p[s], l.to_u32())
+        p[l] = p[l] - (1.0 - p[s])
+        if p[l] < 1.0 {
+            large.truncate(large.len() - 1)
+            small.push(l)
+        }
+    }
+    move out
+}
+
+priv struct Builder {
+    world: World
+    /// Bounds of each instance, for the top-level tree.
+    boxes: Vec<Prim> = []
+}
+
+/// How this copy differs from the others, as `Instance.flags` has it. It goes by the name, so that it stays when other things come and go.
+priv fn Scene.tint(s: Scene, o: Object, copy: u64, m: GpuMaterial) -> u32 {
+    if o.vary <= 0.0 || !o.repeats() || s.look.is_drawn() || m.transmission > 0.0 || luminance(m.emission) > 0.0 { return 0 }
+    // Metal of one kind looks more alike.
+    let much = o.vary * (1.0 - 0.6 * m.metallic) * 127.0
+    let h = std.hash.fnv1a(std.bytes.of_str("${o.name} $copy"))
+    // The lowest bits of those of neighbours have much in common.
+    h = (h ^ (h >> 29)) & 0xffff_ffff_ffff
+    h = h * 0x9e37 ^ (h >> 17)
+    (eighth(h >> 20, much) | (eighth(h >> 34, much) << 8)) << OWN_TINT
+}
+
+/// Ten random bits as a number around 128, up to `much` away from it.
+priv fn eighth(x: u64, much: f32) -> u32 { (128.5 + ((x & 1023).to_f32() / 511.5 - 1.0) * much).to_u32() }
+
+/// How much the picture is about an object. What is `on` something is part of it.
+priv fn Scene.focus_on(s: Scene, i: u64) -> f32 {
+    let (much, at) = (s.look.focus_on(s.objects[i].name), i)
+    while s.objects[at].on is .Some(h) {
+        at = h.object
+        much = std.f32.max(much, s.look.focus_on(s.objects[at].name))
+    }
+    much
+}
+
+/// The flag and the width for a box or a cylinder with soft edges, see `soften` in the kernel.
+priv fn Scene.softness(s: Scene, o: Object, m: GpuMaterial) -> (u32, f32) {
+    let flag: u32 = match o.shape { .Box => BOXY, .Cylinder => BARREL, _ => 0 }
+    // Light that goes through would bend at the edges.
+    if flag == 0 || o.shading == .Smooth || (flag == BARREL && o.shading == .Flat) || s.look.is_drawn() || m.transmission > 0.0 { return (0, 0.0) }
+    let thin = std.f32.min(std.f32.min(o.scale.x.abs(), o.scale.y.abs()), o.scale.z.abs())
+    let wide = std.f32.min(o.edges ?? std.f32.min(thin * 0.04, 0.02), thin * 0.5)
+    if wide > 0.0 { (flag, wide) } else { (0, 0.0) }
+}
+
+priv fn place(mut b: Builder, p: Placed, t: math.Transform, bounds: Box3, material: u32, object: u32, flags: u32, rest: Option<u64>, soft: f32) {
+    b.world.places += 1
+    // Something squashed flat has no inside, and can't be seen.
+    let .Some(to_object) = t.try_inverse() else { return }
+    let look = b.world.materials[material.to_u64()]
+    let f = flags | (if p.smooth { SMOOTH } else { 0 }) | (if p.paint is .Some(_) { PAINTED } else { 0 }) | (if look.cutoff != 0.0 { SHEER } else { 0 })
+    // Wraps around, and so does the kernel when it adds this to a triangle's index.
+    let paint: u32 = if p.paint is .Some(at) { ((0x1_0000_0000 + at - p.first) & 0xffff_ffff).to_u32() } else { soft.to_bits() }
+    b.boxes.push(Prim { b: bounds, id: b.world.instances.len().to_u32() })
+    b.world.seats.push(b.world.places - 1)
+    b.world.instances.push(Instance { to_object, to_world: t, root: p.root, material, object, flags: f, paint, rest: if rest is .Some(at) { ((0x1_0000_0000 + at - p.first) & 0xffff_ffff).to_u32() } else { 0 }, seat: b.world.places - 1 })
+    b.world.runs.push((p.first.to_u32(), if flags & LAMP != 0 { 0 } else { p.count.to_u32() }))
+    b.world.counts.push(p.count.to_u32())
+    b.world.triangles += p.count
+    let glow = look.emission
+    // Glow that comes from a texture or lies under layers is found by bounced light alone.
+    if luminance(glow) <= 0.0 || look.layers != 0 || (look.tex[2] != NOTHING && p.paint is .Some(_)) { return }
+    b.world.shines.push(Shine { placed: p, here: t, glow, flags: f, who: if object == NOTHING { A_LAMP | material } else { object }, lamp: object == NOTHING })
+}
+
+/// The triangles of something that glows.
+pub fn Shine.tris(x: Shine, g: Geometry) -> Vec<LightTri> {
+    let out: Vec<LightTri> = []
+    for i in x.placed.first..x.placed.first + x.placed.count {
+        let q = g.tris[i]
+        let e1 = x.here.transform_vector3(q.e1)
+        let e2 = x.here.transform_vector3(q.e2)
+        if e1.cross(e2).length() * 0.5 * luminance(x.glow) <= 0.0 { continue }
+        out.push(LightTri { v0: x.here.transform_point3(q.v0), e1, e2, radiance: x.glow, flags: x.flags, who: x.who })
+    }
+    move out
+}
+
+/// Works out what rays need to know of all that glows. There can be hundreds of thousands of triangles, so pictures without rays leave it.
+pub fn World.light_up(mut w: World, g: Geometry) needs { std.tasks.Tasks } {
+    w.lights = []
+    w.glows = []
+    w.light_total = 0.0
+    let weights: Vec<f32> = []
+    let all = std.tasks.par_map_dynamic(w.shines, 4) { x => x.tris(g) }
+    for k in 0..all.len() {
+        let before = w.lights.len()
+        for t in all[k] {
+            let much = t.e1.cross(t.e2).length() * 0.5 * luminance(t.radiance)
+            w.lights.push(t)
+            weights.push(much)
+            w.light_total += much
+        }
+        if !w.shines[k].lamp && w.lights.len() > before { w.glows.push((before, w.lights.len())) }
+    }
+    let table = alias_table(weights, w.light_total)
+    for i in 0..table.len() {
+        w.lights[i].keep = table[i].0
+        w.lights[i].alias = table[i].1
+    }
+}
+
+priv fn glow(radiance: math.Vec3) -> GpuMaterial {
+    GpuMaterial { color: math.Vec3.ZERO, roughness: 1.0, emission: radiance, metallic: 0.0, transmission: 0.0, ior: 1.0 }
+}
+
+/// A shape that isn't a model.
+pub fn mesh_of(s: Scene, shape: Shape) -> Mesh needs { std.sys.Fs } fails { BadMesh, std.sys.IoError } {
+    match shape {
+        .Plane => plane(),
+        .Box => cube(),
+        .Sphere => sphere(5),
+        .Bulb => sphere(3),
+        .Cylinder => cylinder(),
+        .Cone => cone_mesh(),
+        .Torus => torus(),
+        .File(k) => {
+            let data = std.sys.Fs.read(s.files[k].path)?
+            read_obj(data, s.files[k].path, s.files[k].y_up)?
+        }
+    }
+}
+
+/// Builds a mesh the first time it is asked for. Every object that uses it shares it.
+pub fn Stage.mesh(mut st: Stage, s: Scene, shape: Shape, shading: Shading) -> Placed needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let how: u64 = match shading { .Auto => 0, .Flat => 1, .Smooth => 2 }
+    let key: u64 = how + 3 * (match shape { .Plane => 0, .Box => 1, .Sphere => 2, .Bulb => 3, .Cylinder => 4, .Cone => 5, .Torus => 6, .File(k) => 7 + k })
+    if st.built.lookup(key) is .Some(p) { return p }
+    let mesh = mesh_of(s, shape)?
+    let p = st.geometry.add(mut mesh, shading)
+    st.built.insert(key, p)
+    p
+}
+
+pub fn Stage.fit(mut st: Stage, p: Placed, t: math.Transform, turn: math.Quat, scale: math.Vec3) -> Box3 {
+    for f in st.fitted { if f.first == p.first && f.scale == scale && f.turn == turn { return f.bounds } }
+    let bounds = st.geometry.extent(p, t)
+    // Anything that keeps turning never repeats, so don't collect its past.
+    if st.fitted.len() >= 256 { st.fitted.clear() }
+    st.fitted.push(Fitted { first: p.first, turn, scale, bounds })
+    bounds
+}
+
+priv fn Stage.balance(mut st: Stage, mut m: GpuMaterial) {
+    if m.transmission <= 0.0 || m.roughness < 0.03 { return }
+    for g in st.glass {
+        if g.roughness == m.roughness && g.ior == m.ior {
+            m.kept = g.kept
+            return
+        }
+    }
+    balance_glass(mut m)
+    if st.glass.len() >= 256 { st.glass.clear() }
+    st.glass.push(m)
+}
+
+/// The first material of a model in this moment, adding all of them the first time.
+priv fn Stage.dress(mut st: Stage, model: u64, mut b: Builder, mut worn: Vec<(u64, u32)>, time: f64) -> u32 {
+    for w in worn { if w.0 == model { return w.1 } }
+    let paper: Vec<u32> = if st.library.models[model].drawn is .Some(_) { st.papers(model) } else { [] }
+    let shown: Vec<(u64, u32)> = [(p.0, if st.library.photos[p.1].clip.is_empty() { st.sheet_of(p.1) } else { st.screen(p.1, p.2 ?? time) }) for p in st.library.models[model].pictures.clone()]
+    while st.first_sheet.len() <= model { st.first_sheet.push(.None) }
+    if st.first_sheet[model] is .None && paper.len() == 0 {
+        st.first_sheet[model] = .Some(st.sheets.len().to_u32())
+        for t in st.library.models[model].textures {
+            st.sheets.push(Sheet { first: (st.texels_sent + st.texels.len() / 4).to_u32(), w: t.w, h: t.h, flags: t.flags })
+            st.texels.append_copy(t.pixels)
+        }
+        // The GPU gets the only copy.
+        st.library.models[model].textures = []
+    }
+    let start = st.first_sheet[model] ?? 0
+    let first = b.world.materials.len().to_u32()
+    for i in 0..st.library.models[model].materials.len() {
+        let m = st.library.models[model].materials[i]
+        for k in 0u64..4 { if m.tex[k] != NOTHING { m.tex[k] = if paper.len() > 0 { paper[m.tex[k].to_u64()] } else { m.tex[k] + start } } }
+        for p in shown { if p.0 == i { m.tex[0] = p.1 } }
+        st.balance(mut m)
+        b.world.materials.push(m)
+    }
+    worn.push((model, first))
+    first
+}
+
+/// The sheets of a drawing's own colours. One that changes puts new ones where the old ones were.
+priv fn Stage.papers(mut st: Stage, model: u64) -> Vec<u32> {
+    let at: u64 = 0
+    while at < st.easels.len() && st.easels[at].0 != model { at += 1 }
+    if at == st.easels.len() { st.easels.push((model, [])) }
+    let many_new = if st.library.models[model].hung { 0 } else { st.library.models[model].textures.len() }
+    st.library.models[model].hung = true
+    for i in 0..many_new {
+        let t = st.library.models[model].textures[i]
+        let many = t.w.to_u64() * t.h.to_u64()
+        if i < st.easels[at].1.len() {
+            let (k, room) = st.easels[at].1[i]
+            let s = st.sheets[k.to_u64()]
+            if s.w != t.w || s.h != t.h || s.flags != t.flags { st.rehung = true }
+            if many <= room {
+                st.sheets[k.to_u64()] = Sheet { first: s.first, w: t.w, h: t.h, flags: t.flags }
+                st.wet.push((s.first.to_u64(), t.pixels.clone()))
+            } else {
+                st.sheets[k.to_u64()] = Sheet { first: (st.texels_sent + st.texels.len() / 4).to_u32(), w: t.w, h: t.h, flags: t.flags }
+                st.texels.append_copy(t.pixels)
+                st.easels[at].1[i].1 = many
+            }
+            continue
+        }
+        st.easels[at].1.push((st.sheets.len().to_u32(), many))
+        st.sheets.push(Sheet { first: (st.texels_sent + st.texels.len() / 4).to_u32(), w: t.w, h: t.h, flags: t.flags })
+        st.texels.append_copy(t.pixels)
+    }
+    [e.0 for e in st.easels[at].1]
+}
+
+/// Draws a drawing again as it is now.
+pub fn Stage.redraw(mut st: Stage, name: str, def: std.json.Value, model: u64) needs { std.tasks.Tasks } {
+    let now = def.encode()
+    let .Some(old) = st.library.models[model].drawn else { return }
+    if old.now == now { return }
+    let known: Option<u64> = .None
+    for i in 0..st.drafts.len() { if st.drafts[i].name == name && st.drafts[i].now == now { known = .Some(i) } }
+    let trees: Vec<Ready> = []
+    let new = if known is .Some(i) {
+        trees = std.mem.take(mut st.drafts[i].trees)
+        std.mem.replace(mut st.drafts[i].made, Model { path: "" })
+    } else { draw_model(def, name, st.library.kit, st.library.photos, old.names, old.dir) }
+    if known is .Some(i) { st.drafts[i].now = "" }
+    let new = move new
+    new.path = st.library.models[model].path.clone()
+    new.clips = std.mem.take(mut st.library.models[model].clips)
+    st.library.models[model] = move new
+    st.make_way(model)
+    trees.reverse()
+    let n = trees.len()
+    for i in 0..n { 
+        let r = trees.pop() catch { std.NotFound => break }
+        st.ready.insert(((model + 1) << 40) + i * 3, move r)
+    }
+}
+
+/// Makes the drawings of the moments to come side by side, with their trees. Those of moments before them are forgotten.
+pub fn Stage.draw_ahead(mut st: Stage, scenes: [(f64, Scene)]) needs { std.tasks.Tasks } {
+    st.drafts.clear()
+    let jobs: Vec<(u64, u64, u64)> = []
+    for i in 0..scenes.len() { for f in 0..scenes[i].1.files.len() { if scenes[i].1.files[f].drawing is .Some(_) && scenes[i].1.files[f].model is .Some(m) { jobs.push((i, f, m)) } } }
+    if jobs.is_empty() { return }
+    let texts = std.tasks.par_map_dynamic(jobs, 1) { j => if scenes[j.0].1.files[j.1].drawing is .Some(d) { d.encode() } else { "" } }
+    // Only what isn't there yet, and nothing twice.
+    let wanted: Vec<u64> = []
+    for k in 0..jobs.len() {
+        let there = if st.library.models[jobs[k].2].drawn is .Some(d) { d.now == texts[k] } else { true }
+        for w in wanted { if jobs[w].2 == jobs[k].2 && texts[w] == texts[k] { there = true } }
+        if !there { wanted.push(k) }
+    }
+    let library = st.library
+    let hasty = st.hasty
+    st.drafts = std.tasks.par_map_dynamic(wanted, 1) { k => library.draft(scenes[jobs[k].0].1.files[jobs[k].1], jobs[k].2, texts[k], hasty) }
+}
+
+priv fn Library.draft(l: Library, f: MeshFile, model: u64, now: str, hasty: bool) -> Draft needs { std.tasks.Tasks } {
+    let made = if f.drawing is .Some(d) && l.models[model].drawn is .Some(old) { draw_model(d, f.name, l.kit, l.photos, old.names, old.dir) } else { Model { path: "" } }
+    let trees = [planted(p, .Auto, hasty) for p in made.pieces]
+    Draft { name: f.name.clone(), now: now.clone(), made: move made, trees: move trees }
+}
+
+/// Builds a model again as it is now. One with a mistake in it stays as it was.
+pub fn Stage.rebuild(mut st: Stage, name: str, s: Scene, recipe: str, model: u64) needs { std.tasks.Tasks } {
+    let .Some(b) = st.library.models[model].built else { return }
+    if b.now == recipe && (!b.rough || st.coarse > 0.0) { return }
+    let .Some(new) = model_now(s.book, st.library.root, name, recipe, st.coarse) else { return }
+    let new = move new
+    new.path = st.library.models[model].path.clone()
+    st.library.models[model] = move new
+    st.make_way(model)
+}
+
+/// A model to try things on, so that the one it stands for stays as it is.
+pub fn Stage.stand_in(mut st: Stage) -> u64 {
+    for i in 0..st.stand_ins.len() { if !st.stand_ins[i].1 {
+        st.stand_ins[i].1 = true
+        let m = st.stand_ins[i].0
+        if st.library.models[m].built.take() is .Some(b) {
+            let b = move b
+            b.now = ""
+            st.library.models[m].built = .Some(move b)
+        }
+        return m
+    } }
+    let k = st.library.models.len()
+    st.stand_ins.push((k, true))
+    // No recipe reads like this, so nothing else takes it for its own.
+    st.library.models.push(Model { path: "in hand", built: .Some(Built { volume: 0.0, pieces: [], loose: [], notes: [], cell: 0.0, parts: [], follows: [] }) })
+    k
+}
+
+/// Whatever was made for a model before makes way.
+priv fn Stage.make_way(mut st: Stage, model: u64) {
+    let i = st.figures.len()
+    while i > 0 {
+        i -= 1
+        if st.figures[i].model != model { continue }
+        for l in st.figures[i].limbs { for r in 0..st.rooms.len() { if st.rooms[r].first == l.placed.first { st.rooms[r].taken = false } } }
+        try { let _ = st.figures.swap_remove(i)? } catch { NotFound => {} }
+    }
+    let keys: Vec<u64> = []
+    for k in st.built.keys() { if k >> 40 == model + 1 { keys.push(k) } }
+    for k in keys { let _ = st.built.remove(k) }
+    st.fitted.clear()
+}
+
+priv fn around(points: [math.Vec3], t: math.Transform) -> Box3 {
+    let b = Box3 {}
+    for p in points { b = b.add(t.transform_point3(p)) }
+    b
+}
+
+/// A piece with its tree, as if it were alone in the world.
+pub struct Ready { mesh: Mesh, own: Geometry, placed: Placed }
+
+/// A drawing at a moment to come, and its pieces.
+pub struct Draft { name: str, now: str, made: Model, trees: Vec<Ready> }
+
+priv fn planted(piece: Piece, shading: Shading, hasty: bool) -> Ready needs { std.tasks.Tasks } {
+    let mesh = Mesh { verts: piece.mesh.verts.clone(), normals: piece.mesh.normals.clone(), tris: piece.mesh.tris.clone() }
+    let own = Geometry { hasty }
+    let p = own.add(mut mesh, shading)
+    own.paint(mut p, mesh.tris, piece.uv, piece.tint)
+    Ready { mesh, own, placed: p }
+}
+
+priv fn how_of(s: Shading) -> u64 { match s { .Auto => 0, .Flat => 1, .Smooth => 2 } }
+
+/// Builds the trees for all figures that aren't there yet side by side.
+priv fn Stage.sprout(mut st: Stage, s: Scene) needs { std.tasks.Tasks } {
+    let jobs: Vec<(u64, u64, u64, Shading)> = []
+    let asked: Map<u64, bool> = Map.new()
+    for i in 0..s.objects.len() {
+        let o = s.objects[i]
+        let .File(f) = o.shape else { continue }
+        let .Some(model) = s.files[f].model else { continue }
+        if s.files[f].alive() { continue }
+        let how = how_of(o.shading)
+        let there = false
+        for k in st.figures { if k.object == i && k.model == model && k.how == how { there = true } }
+        if there { continue }
+        for part in st.library.models[model].parts {
+            let key: u64 = ((model + 1) << 40) + part.piece * 3 + how
+            if st.built.lookup(key) is .Some(_) || asked.lookup(key) is .Some(_) { continue }
+            asked.insert(key, true)
+            jobs.push((key, model, part.piece, o.shading))
+        }
+    }
+    if jobs.len() < 2 { return }
+    let models = st.library.models[..]
+    let done = std.tasks.par_map_dynamic(jobs, 1) { j => planted(models[j.1].pieces[j.2], j.3, false) }
+    done.reverse()
+    for j in jobs {
+        let r = done.pop() catch { std.NotFound => break }
+        st.ready.insert(j.0, move r)
+    }
+}
+
+/// The figure for object `i`, in whatever pose it had.
+pub fn Stage.figure(mut st: Stage, s: Scene, i: u64, model: u64) -> u64 needs { std.tasks.Tasks } {
+    let o = s.objects[i]
+    let how = how_of(o.shading)
+    let alive = if o.shape is .File(f) { s.files[f].alive() } else { false }
+    let k: u64 = 0
+    while k < st.figures.len() && !(st.figures[k].object == i && st.figures[k].model == model && st.figures[k].how == how) { k += 1 }
+    let fresh = k == st.figures.len()
+    if fresh {
+        let limbs: Vec<Limb> = []
+        for q in 0..st.library.models[model].parts.len() {
+            let part = st.library.models[model].parts[q]
+            // Stiff pieces never change shape, so every copy shares one.
+            let soft = part.skin is .Some(_) || st.library.models[model].pieces[part.piece].targets.len() > 0 || st.library.models[model].sea is .Some(_)
+            let key: u64 = ((model + 1) << 40) + part.piece * 3 + how
+            if !soft && st.built.lookup(key) is .Some(p) {
+                limbs.push(Limb { placed: p, tris: [], normals: [], still: [], here: math.Transform.IDENTITY, bounds: Box3 {} })
+                continue
+            }
+            let piece = st.library.models[model].pieces[part.piece]
+            let ready = st.ready.get_view(key)
+            if !soft && !alive && ready is .Some(r) {
+                let p = st.geometry.graft(r.own, r.placed)
+                st.built.insert(key, p)
+                limbs.push(Limb { placed: p, tris: [], normals: [], still: [], here: math.Transform.IDENTITY, bounds: Box3 {} })
+                continue
+            }
+            let mesh = if ready is .Some(r) { if soft { r.mesh.clone() } else { Mesh {} } } else { Mesh { verts: piece.mesh.verts.clone(), normals: piece.mesh.normals.clone(), tris: piece.mesh.tris.clone() } }
+            let p = if alive {
+                let (p, r) = if ready is .Some(r) { st.geometry.put_own(mut st.rooms, r.own, r.placed) } else {
+                    st.geometry.hasty = st.hasty
+                    let made = st.geometry.put(mut st.rooms, mut mesh, o.shading, piece.uv, piece.tint)
+                    st.geometry.hasty = false
+                    made
+                }
+                let r = st.rooms[r]
+                st.stale.push(Stale { tri: p.first, tris: p.count, node: p.first_node, nodes: p.nodes, paint: r.paint, paints: if p.paint is .Some(_) { p.count } else { 0 } })
+                p
+            } else if ready is .Some(r) { st.geometry.graft(r.own, r.placed) } else { st.geometry.add(mut mesh, o.shading) }
+            if !alive && ready is .None { st.geometry.paint(mut p, mesh.tris, piece.uv, piece.tint) }
+            if soft {
+                let still: Vec<math.Vec3> = []
+                let shape: Vec<math.Vec3> = []
+                let none: Vec<math.Vec3> = []
+                let packed: Vec<u32> = []
+                let m = st.library.models[model]
+                piece.morphed(m.rest_slots(), part.face, [], mut shape, mut none)
+                if part.skin is .Some(x) { piece.bent(shape, m.pull(x, m.rest), [], mut still, mut packed) } else { for v in shape { still.push(m.rest[part.bone].transform_point3(v)) } }
+                // Targets add to normals, so those have to have a length of 1.
+                if piece.targets.len() > 0 { for i in 0..mesh.normals.len() { mesh.normals[i] = mesh.normals[i].normalize_or_zero() } }
+                limbs.push(Limb { placed: p, tris: mesh.tris.clone(), normals: if p.smooth { mesh.normals.clone() } else { [] }, still: move still, here: math.Transform.IDENTITY, bounds: Box3 {} })
+            } else {
+                st.built.insert(key, p)
+                limbs.push(Limb { placed: p, tris: [], normals: [], still: [], here: math.Transform.IDENTITY, bounds: Box3 {} })
+            }
+        }
+        st.figures.push(Figure { object: i, model, how, limbs: move limbs, pose: [], turn: math.Transform.IDENTITY })
+    }
+    k
+}
+
+/// The bounds of a figure at rest, turned and sized.
+pub fn Stage.at_rest(mut st: Stage, k: u64, turn: math.Quat, scale: math.Vec3) -> Box3 {
+    let model = st.figures[k].model
+    // No triangle has a number this high.
+    let key = (model + 1) << 40
+    for f in st.fitted { if f.first == key && f.scale == scale && f.turn == turn { return f.bounds } }
+    let t = math.Transform.from_scale_rotation_translation(scale, turn, math.Vec3.ZERO)
+    let rest = Box3 {}
+    for q in 0..st.figures[k].limbs.len() {
+        let part = st.library.models[model].parts[q]
+        rest = rest.join(if st.figures[k].limbs[q].still.len() > 0 { around(st.figures[k].limbs[q].still, t) } else { st.geometry.extent(st.figures[k].limbs[q].placed, t.mul(st.library.models[model].rest[part.bone])) })
+    }
+    if st.fitted.len() >= 256 { st.fitted.clear() }
+    st.fitted.push(Fitted { first: key, turn, scale, bounds: rest })
+    rest
+}
+
+/// A figure on its way into a pose and a face, turned and sized like its object.
+priv struct Strike { k: u64, pose: Vec<math.Transform>, slots: Vec<f32>, turn: math.Transform }
+
+/// A piece that changes its shape: limb `q` of figure `k`, whose vertices are at `spot` for now and whose triangles go to `first`.
+priv struct Bending { k: u64, q: u64, pull: Vec<math.Transform>, slots: Option<u64>, smooth: bool, spot: u64, verts: u64, first: u64, count: u64 }
+
+/// Which of the stretches that start at `starts` has `i` in it, or comes before it.
+@inline(always)
+priv fn stretch_at(starts: [u64], i: u64) -> u64 {
+    let (lo, hi) = (0u64, starts.len())
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if starts[mid] <= i { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// How many vertices or triangles one thread takes at a time.
+const AT_A_TIME: u64 = 4096
+
+/// Bends figures, all of them side by side, as there can be a crowd.
+priv fn Stage.strike(mut st: Stage, move all: Vec<Strike>) needs { std.tasks.Tasks } {
+    let bends: Vec<Bending> = []
+    // The limbs that need new bounds: figure, limb, and which way it is turned.
+    let gone: Vec<(u64, u64, math.Transform)> = []
+    let total: u64 = 0
+    for a in 0..all.len() {
+        let k = all[a].k
+        let model = st.figures[k].model
+        let moved = !same_pose(st.figures[k].pose, all[a].pose)
+        let swayed = st.figures[k].slots != all[a].slots
+        if !moved && !swayed && st.figures[k].turn == all[a].turn { continue }
+        // Those that stay where they are keep their bounds.
+        let fresh = st.figures[k].pose.is_empty() || st.figures[k].turn != all[a].turn
+        for q in 0..st.figures[k].limbs.len() {
+            let m = st.library.models[model]
+            let part = m.parts[q]
+            let piece = m.pieces[part.piece]
+            let limb = st.figures[k].limbs[q]
+            let skinned = part.skin is .Some(_)
+            let here = if skinned { math.Transform.IDENTITY } else { all[a].pose[part.bone] }
+            let own = piece.targets.len() > 0 || m.sea is .Some(_)
+            if (swayed && own) || (moved && skinned) {
+                bends.push(Bending { k, q, pull: if part.skin is .Some(x) { m.pull(x, all[a].pose) } else { [] }, slots: if own { .Some(a) } else { .None }, smooth: limb.placed.smooth && limb.normals.len() > 0, spot: total, verts: piece.mesh.verts.len(), first: limb.placed.first, count: limb.placed.count })
+                total += piece.mesh.verts.len()
+            } else if !fresh && limb.here == here { continue }
+            st.figures[k].limbs[q].here = here
+            gone.push((k, q, all[a].turn.mul(here)))
+        }
+        st.figures[k].turn = all[a].turn
+        st.figures[k].pose = all[a].pose.clone()
+        st.figures[k].slots = all[a].slots.clone()
+    }
+    st.reshape(bends, all, total)
+    // Trees are no help for what has just moved, and hardly any for what bends.
+    let shares: Vec<(u64, u64, u64)> = []
+    for g in 0..gone.len() {
+        let limb = st.figures[gone[g].0].limbs[gone[g].1]
+        if limb.still.len() == 0 { shares.push((g, 0, 0)) } else {
+            let at = limb.placed.first
+            while at < limb.placed.first + limb.placed.count {
+                let to = std.num.min(at + AT_A_TIME, limb.placed.first + limb.placed.count)
+                shares.push((g, at, to))
+                at = to
+            }
+        }
+    }
+    let geometry = st.geometry
+    let figures = st.figures[..]
+    let bounds = std.tasks.par_map_dynamic(shares, 4) { x =>
+        let (k, q, t) = gone[x.0]
+        if x.2 == 0 { geometry.extent(figures[k].limbs[q].placed, t) } else { geometry.extent_of(x.1, x.2, t) }
+    }
+    for g in gone { st.figures[g.0].limbs[g.1].bounds = Box3 {} }
+    for i in 0..shares.len() {
+        let (k, q, _) = gone[shares[i].0]
+        st.figures[k].limbs[q].bounds = st.figures[k].limbs[q].bounds.join(bounds[i])
+    }
+}
+
+/// Which one of them it is.
+priv fn Bending.spot_of(b: Bending, all: [Bending]) -> u64 {
+    for i in 0..all.len() { if all[i].k == b.k && all[i].q == b.q { return i } }
+    all.len()
+}
+
+/// Puts new pixels in one of a model's pictures, whether the GPU has the old ones yet or not.
+priv fn Stage.soak(mut st: Stage, model: u64, move pixels: Vec<u8>, which: u64) {
+    let first: Option<u32> = if model < st.first_sheet.len() { st.first_sheet[model] } else { .None }
+    if first is .Some(at) { st.wet.push((st.sheets[at.to_u64() + which].first.to_u64(), move pixels)) } else { st.library.models[model].textures[which].pixels = move pixels }
+}
+
+/// Where the camera is, over water that lies at `at`.
+priv fn Scene.lookout(s: Scene, at: math.Vec3, size: math.Vec3) -> Lookout {
+    let c = s.camera.clone()
+    let eye = c.position ?? return Lookout { time: s.time.to_f32() }
+    if c.target is .Some(i) {
+        c.look_at = .Some(s.objects[i].position)
+        c.target = .None
+    }
+    let way = (c.look_at ?? at).sub(eye)
+    if c.look_at is .Some(_) {
+        // Zooming and orbiting move the camera, and `view` knows how.
+        let nothing = World { top: [], instances: [], seats: [], places: 0, materials: [], layers: [], sky: .None, lights: [], things: [], root: 0, light_total: 0.0, triangles: 0 }
+        let v = nothing.view(c, 1.0, .None)
+        eye = v.position
+        way = v.look_at.sub(v.position)
+    }
+    let here = eye.sub(at)
+    let tall = std.f32.tan(std.f32.min(c.fov, 120.0) * std.f32.PI / 360.0)
+    // Up to twice as wide as tall, with some to spare. Straight down, all around is in view.
+    let level = std.f32.sqrt(way.x * way.x + way.y * way.y) / std.f32.max(way.length(), 1.0e-6)
+    let half = std.f32.min(std.f32.atan2(tall * 2.0, 1.0) * 1.1 / std.f32.max(level, 0.05), 2.2)
+    Lookout { time: s.time.to_f32(), x: here.x / size.x, y: here.y / size.y, up: std.f32.max(here.z / size.z, 0.5), turn: std.f32.atan2(way.y, way.x), half }
+}
+
+/// Moves the vertices of all these at once, and the triangles with them.
+priv fn Stage.reshape(mut st: Stage, bends: [Bending], all: [Strike], total: u64) needs { std.tasks.Tasks } {
+    if bends.is_empty() { return }
+    // Water has new colours and pictures as well, and works on all cores by itself.
+    let swells: Vec<(u64, Swell)> = []
+    for i in 0..bends.len() {
+        let model = st.figures[bends[i].k].model
+        if st.library.models[model].sea is .Some(x) && bends[i].slots is .Some(a) { swells.push((i, x.at(lookout_of(all[a].slots)))) }
+    }
+    for w in 0..swells.len() {
+        let b = bends[swells[w].0]
+        let model = st.figures[b.k].model
+        if st.figures[b.k].limbs[b.q].placed.paint is .Some(at) {
+            let (tris, uv, tint) = (st.figures[b.k].limbs[b.q].tris[..], swells[w].1.uv[..], swells[w].1.tint[..])
+            std.tasks.par_for_chunks_mut(mut st.geometry.paints[at..at + b.count], AT_A_TIME) { c, out =>
+                for i in 0..out.len() {
+                    let t = tris[c * AT_A_TIME + i]
+                    let (x, y, z) = (uv[t.a.to_u64()], uv[t.b.to_u64()], uv[t.c.to_u64()])
+                    out[i] = Paint { uv: [x.0, x.1, y.0, y.1, z.0, z.1], tint: [tint[t.a.to_u64()], tint[t.b.to_u64()], tint[t.c.to_u64()]] }
+                }
+            }
+            st.stale.push(Stale { tri: b.first, tris: 0, node: st.figures[b.k].limbs[b.q].placed.first_node, nodes: 0, paint: at, paints: b.count })
+        }
+        st.soak(model, std.mem.take(mut swells[w].1.folds), 0)
+        st.soak(model, std.mem.take(mut swells[w].1.slopes), 2)
+    }
+    let library = st.library
+    let figures = st.figures[..]
+    let shapes = std.tasks.par_map_dynamic(bends, 1) { b =>
+        let shape: Vec<math.Vec3> = []
+        let normals: Vec<math.Vec3> = []
+        for w in swells { if w.0 == b.spot_of(bends) {
+            shape = w.1.verts.clone()
+            normals = w.1.normals.clone()
+        } }
+        if b.slots is .Some(a) && shape.is_empty() {
+            let m = library.models[figures[b.k].model]
+            let part = m.parts[b.q]
+            m.pieces[part.piece].morphed(all[a].slots, part.face, figures[b.k].limbs[b.q].normals, mut shape, mut normals)
+        }
+        (shape, normals)
+    }
+    while st.spots.len() < total { st.spots.push(Moved {}) }
+    let starts: Vec<u64> = [b.spot for b in bends]
+    std.tasks.par_for_chunks_mut(mut st.spots[..total], AT_A_TIME) { c, out =>
+        let from = c * AT_A_TIME
+        let at = stretch_at(starts, from)
+        let done: u64 = 0
+        while done < out.len() {
+            let b = bends[at]
+            let m = library.models[figures[b.k].model]
+            let piece = m.pieces[m.parts[b.q].piece]
+            let verts = if b.slots is .Some(_) { shapes[at].0[..] } else { piece.mesh.verts[..] }
+            let facing = if b.slots is .Some(_) { shapes[at].1[..] } else { figures[b.k].limbs[b.q].normals[..] }
+            let v = from + done - b.spot
+            let n = std.num.min(b.verts - v, out.len() - done)
+            for i in 0..n {
+                let normal = if b.smooth { facing[v + i] } else { math.Vec3.ZERO }
+                let (p, to) = if b.pull.len() > 0 { piece.bend(v + i, verts[v + i], normal, b.pull) } else { (verts[v + i], normal) }
+                out[done + i] = Moved { at: p, normal: if b.smooth { pack_normal(to.normalize_or_zero()) } else { 0 } }
+            }
+            done += n
+            at += 1
+        }
+    }
+    // By where they are in the buffers, so that each stretch of those finds what goes there.
+    let order: Vec<u64> = [i for i in 0..bends.len()]
+    order.sort_by { a, b => bends[a].first.cmp(bends[b].first) }
+    let firsts: Vec<u64> = [bends[i].first for i in order]
+    let lo = firsts[0]
+    let hi = bends[order[order.len() - 1]].first + bends[order[order.len() - 1]].count
+    let spots = st.spots[..]
+    std.tasks.par_for_chunks_mut(mut st.geometry.tris[lo..hi], AT_A_TIME) { c, out =>
+        let from = lo + c * AT_A_TIME
+        for at in stretch_at(firsts, from)..order.len() {
+            let b = bends[order[at]]
+            if b.first >= from + out.len() { break }
+            let tris = figures[b.k].limbs[b.q].tris[..]
+            for i in std.num.max(b.first, from)..std.num.min(b.first + b.count, from + out.len()) {
+                let t = tris[i - b.first]
+                let a = spots[b.spot + t.a.to_u64()].at
+                out[i - from] = Tri { v0: a, e1: spots[b.spot + t.b.to_u64()].at.sub(a), e2: spots[b.spot + t.c.to_u64()].at.sub(a) }
+            }
+        }
+    }
+    std.tasks.par_for_chunks_mut(mut st.geometry.normals[lo..hi], AT_A_TIME) { c, out =>
+        let from = lo + c * AT_A_TIME
+        for at in stretch_at(firsts, from)..order.len() {
+            let b = bends[order[at]]
+            if b.first >= from + out.len() { break }
+            if !b.smooth { continue }
+            let tris = figures[b.k].limbs[b.q].tris[..]
+            for i in std.num.max(b.first, from)..std.num.min(b.first + b.count, from + out.len()) {
+                let t = tris[i - b.first]
+                out[i - from] = Normals { n: [spots[b.spot + t.a.to_u64()].normal, spots[b.spot + t.b.to_u64()].normal, spots[b.spot + t.c.to_u64()].normal] }
+            }
+        }
+    }
+    for b in bends {
+        let p = st.figures[b.k].limbs[b.q].placed
+        st.stale.push(Stale { tri: p.first, tris: p.count, node: p.first_node, nodes: 0 })
+        let there = false
+        for u in st.unfit { if u.first == p.first { there = true } }
+        if !there { st.unfit.push(p) }
+    }
+    if !st.hasty { st.refit() }
+}
+
+/// Brings the trees of what has bent up to date, which only rays need.
+pub fn Stage.refit(mut st: Stage) needs { std.tasks.Tasks } {
+    for p in st.unfit {
+        st.geometry.refit(p)
+        st.stale.push(Stale { tri: p.first, tris: 0, node: p.first_node, nodes: p.nodes })
+    }
+    st.unfit.clear()
+}
+
+/// Puts a limb as it is at rest in the triangle buffer. Nothing traces it there.
+priv fn Stage.rest_of(mut st: Stage, k: u64, q: u64) -> Option<u64> {
+    if st.figures[k].limbs[q].still.len() == 0 { return .None }
+    if st.figures[k].limbs[q].rest is .None {
+        st.figures[k].limbs[q].rest = .Some(st.geometry.tris.len())
+        let limb = st.figures[k].limbs[q]
+        for t in limb.tris {
+            let a = limb.still[t.a.to_u64()]
+            st.geometry.tris.push(Tri { v0: a, e1: limb.still[t.b.to_u64()].sub(a), e2: limb.still[t.c.to_u64()].sub(a) })
+            st.geometry.normals.push(Normals { n: [0, 0, 0] })
+        }
+    }
+    st.figures[k].limbs[q].rest
+}
+
+priv fn same_pose(a: [math.Transform], b: [math.Transform]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Where the copies of an object go, relative to its position.
+priv fn copies(o: Object) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = []
+    for x in 0..o.count[0] {
+        for y in 0..o.count[1] {
+            for z in 0..o.count[2] {
+                out.push(v3(
+                    (x.to_f32() - (o.count[0] - 1).to_f32() * 0.5) * o.spacing.x,
+                    (y.to_f32() - (o.count[1] - 1).to_f32() * 0.5) * o.spacing.y,
+                    (z.to_f32() - (o.count[2] - 1).to_f32() * 0.5) * o.spacing.z,
+                ))
+            }
+        }
+    }
+    move out
+}
+
+priv fn shifted(b: Box3, by: math.Vec3) -> Box3 { Box3 { min: b.min.add(by), max: b.max.add(by) } }
+priv fn moved_to(t: math.Transform, at: math.Vec3) -> math.Transform { math.Transform.from_cols(t.x_axis, t.y_axis, t.z_axis, t.translation.add(at)) }
+
+/// Where the origin of an object goes, given its bounds around its own origin.
+priv fn stand(o: Object, b: Box3) -> math.Vec3 {
+    if !o.bottom { return o.position }
+    let c = b.center()
+    o.position.sub(v3(c.x, c.y, b.min.z))
+}
+
+/// Whether there is anything that rays go through or come off like a mirror, in films without any others.
+pub fn World.has_glass(w: World) -> bool {
+    for m in w.materials { if m.transmission > 0.0 || m.roughness < 0.3 || m.layers != 0 || m.tex[1] != NOTHING || m.cutoff != 0.0 { return true } }
+    false
+}
+
+pub fn Stage.pose(mut st: Stage, s: Scene) -> World needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    for i in 0..st.screens.len() { st.screens[i].taken = false }
+    let b = Builder { world: World { top: [], instances: [], seats: [], places: 0, materials: s.materials.clone(), layers: st.hang_layers(s), sky: st.raise_sky(s), lights: [], things: [], root: 0, light_total: 0.0, triangles: 0 } }
+    add_averages(mut b.world.materials, b.world.layers)
+    for i in 0..b.world.materials.len() { st.balance(mut b.world.materials[i]) }
+    let worn: Vec<(u64, u32)> = []
+    st.struck.clear()
+    for f in s.files {
+        if f.drawing is .Some(d) && f.model is .Some(m) { st.redraw(f.name, d, m) }
+        if f.recipe is .Some(r) && f.model is .Some(m) { st.rebuild(f.name, s, r, m) }
+    }
+    let now = s.past.len()
+    st.sprout(s)
+    let strikes: Vec<Strike> = []
+    for i in 0..s.objects.len() {
+        let .File(file) = s.objects[i].shape else { continue }
+        let .Some(model) = s.files[file].model else { continue }
+        let k = st.figure(s, i, model)
+        let q = st.strike_pose(s, now, i, model)?
+        let m = st.library.models[model]
+        let spot = st.spot(s, now, i)?
+        let turn = spot.turn
+        strikes.push(Strike { k, pose: st.struck[q].pose.clone(), slots: if m.sea is .Some(_) { s.lookout(spot.at, s.objects[i].scale).packed() } else { m.slots(m.face(s.objects[i], s.time)) }, turn: math.Transform.from_scale_rotation_translation(s.objects[i].scale, turn, math.Vec3.ZERO) })
+    }
+    st.strike(move strikes)
+    for i in 0..s.objects.len() {
+        let o = s.objects[i]
+        let spot = st.spot(s, now, i)?
+        let t = math.Transform.from_scale_rotation_translation(o.scale, spot.turn, math.Vec3.ZERO)
+        let shift = spot.at
+        let all = Box3 {}
+        let marks: Vec<math.Vec3> = []
+        let bends = false
+        let misses: Vec<Miss> = []
+        if o.shape is .File(file) && s.files[file].model is .Some(model) {
+            let own = st.library.models[model].built is .Some(_)
+            let wet = st.library.models[model].sea is .Some(_)
+            // Only to have its pictures hung.
+            if wet { let _ = st.dress(model, mut b, mut worn, s.time) }
+            let drawn = st.library.models[model].drawn is .Some(_)
+            let first: u32 = if o.material == NOTHING && !own { st.dress(model, mut b, mut worn, s.time) } else { 0 }
+            let k = st.figure(s, i, model)
+            bends = st.library.models[model].has_joints()
+            let q = st.strike_pose(s, now, i, model)?
+            let pose = st.struck[q].pose.clone()
+            misses = st.library.models[model].misses(o, st.struck[q].goals, pose)
+            let gone = st.library.models[model].left_out(o)
+            let steps: Vec<math.Vec3> = if o.strewn.len() > 0 { [q.at.sub(shift) for q in o.strewn] } else { copies(o) }
+            for c in 0..steps.len() {
+                let step = steps[c]
+                let own_turn = o.strewn.len() > 1 && o.strewn[c].turn != spot.turn
+                let t = if own_turn { math.Transform.from_scale_rotation_translation(o.scale, o.strewn[c].turn, math.Vec3.ZERO) } else { t }
+                for q in 0..st.figures[k].limbs.len() {
+                    if gone.len() > q && gone[q] { continue }
+                    let limb = st.figures[k].limbs[q]
+                    let bounds = shifted(if own_turn { st.geometry.extent(limb.placed, t.mul(limb.here)) } else { limb.bounds }, step.add(shift))
+                    all = all.join(bounds)
+                    let kept = st.library.models[model].pieces[st.library.models[model].parts[q].piece].material.to_u32()
+                    let material = if own { if kept == NOTHING { o.material } else { kept } } else if o.material != NOTHING { o.material } else if drawn && kept >= IN_SCENE.to_u32() { kept - IN_SCENE.to_u32() } else { first + kept }
+                    if drawn && st.library.models[model].pieces[st.library.models[model].parts[q].piece].tint.len() > 0 && b.world.materials[material.to_u64()].cutoff == 0.0 {
+                        // Shapes that are half gone stay so in any material.
+                        let m = b.world.materials[material.to_u64()]
+                        m.cutoff = -1.0
+                        material = b.world.materials.len().to_u32()
+                        b.world.materials.push(m)
+                    }
+                    if wet {
+                        let m = b.world.materials[material.to_u64()]
+                        let first = st.first_sheet[model] ?? 0
+                        m.tex = [first, first + 1, NOTHING, first + 2]
+                        material = b.world.materials.len().to_u32()
+                        b.world.materials.push(m)
+                    }
+                    let placed = limb.placed
+                    let here = moved_to(t.mul(limb.here), step.add(shift))
+                    let rest: Option<u64> = if b.world.materials[material.to_u64()].layers != 0 && !s.files[file].alive() && !wet { st.rest_of(k, q) } else { .None }
+                    while b.world.limbs.len() < b.world.places.to_u64() { b.world.limbs.push(0) }
+                    b.world.limbs.push(q.to_u32())
+                    place(mut b, placed, here, bounds, material, i.to_u32(), s.tint(o, c, b.world.materials[material.to_u64()]), rest, 0.0)
+                }
+            }
+            let rest = st.at_rest(k, math.Quat.IDENTITY, math.Vec3.ONE)
+            if rest.min.x <= rest.max.x { for c in 0u64..8 { marks.push(t.transform_point3(rest.corner(c)).add(shift)) } }
+            for p in st.figures[k].pose { marks.push(t.transform_point3(p.translation).add(shift)) }
+            // What isn't shown doesn't have to be in the picture, though it still stands on the ground as a whole.
+            if gone.len() > 0 && all.min.x <= all.max.x { marks = [all.corner(c) for c in 0u64..8] }
+        } else {
+            let placed = st.mesh(s, o.shape, o.shading)?
+            let local = st.fit(placed, t, spot.turn, o.scale)
+            let look = b.world.materials[o.material.to_u64()]
+            let (edgy, soft) = s.softness(o, look)
+            let flags = edgy | (if o.shape is .Plane { FLOOR } else { 0 })
+            let steps: Vec<math.Vec3> = if o.strewn.len() > 0 { [] } else { copies(o) }
+            for c in 0..steps.len() {
+                let step = steps[c]
+                let bounds = shifted(local, step.add(shift))
+                all = all.join(bounds)
+                place(mut b, placed, moved_to(t, step.add(shift)), bounds, o.material, i.to_u32(), flags | s.tint(o, c, look), .None, soft)
+            }
+            for c in 0..o.strewn.len() {
+                let q = o.strewn[c]
+                let here = q.sized(o.scale)
+                let bounds = st.geometry.extent(placed, here)
+                all = all.join(bounds)
+                place(mut b, placed, here, bounds, o.material, i.to_u32(), flags | s.tint(o, c, look), .None, soft)
+            }
+            for c in 0u64..8 { marks.push(moved_to(t, shift).transform_point3(placed.bounds.corner(c))) }
+            // Copies that go their own ways may be faster than the first one.
+            for q in 1..std.num.min(o.strewn.len(), 65) { marks.push(o.strewn[q].at) }
+        }
+        b.world.things.push(Thing { name: o.name.clone(), bounds: all, is_plane: o.shape is .Plane || (if o.shape is .File(f) && s.files[f].model is .Some(m) { st.library.models[m].sea is .Some(_) } else { false }), bends, marks: move marks, misses: move misses, is_box: o.shape is .Box && copies(o).len() == 1 })
+    }
+    st.ready.clear()
+    for i in 0..s.lights.len() {
+        let material = b.world.materials.len().to_u32()
+        b.world.lamps.push(if s.lights[i] is .Sun { .. } { NOTHING } else { material })
+        match s.lights[i] {
+            .Sun { .. } => {}
+            .Area { position, look_at, width, height, power, beam } => {
+                let z = look_at.sub(position).normalize_or_zero()
+                let side = (if z.z.abs() > 0.999 { math.Vec3.X } else { math.Vec3.Z }).cross(z).normalize_or_zero()
+                let t = math.Transform.from_cols(side.scale(width), z.cross(side).scale(height), z, position)
+                let p = st.mesh(s, .Plane, .Flat)?
+                let bounds = st.geometry.extent(p, t)
+                let shine = glow(power.scale(1.0 / (std.f32.PI * width * height)))
+                shine.kept[0] = beam.edge
+                shine.kept[1] = beam.full
+                b.world.materials.push(shine)
+                place(mut b, p, t, bounds, material, NOTHING, LAMP | (if beam.is_narrow() { BEAM } else { 0 }), .None, 0.0)
+            }
+            .Sphere { position, radius, power } => {
+                let t = math.Transform.from_scale_rotation_translation(math.Vec3.splat(radius * 2.0), math.Quat.IDENTITY, position)
+                let p = st.mesh(s, .Bulb, .Smooth)?
+                let bounds = st.geometry.extent(p, t)
+                b.world.materials.push(glow(power.scale(1.0 / (4.0 * std.f32.PI * std.f32.PI * radius * radius))))
+                place(mut b, p, t, bounds, material, NOTHING, LAMP, .None, 0.0)
+            }
+        }
+    }
+    let fades: Vec<u32> = if s.look.focus.len() > 0 { [s.look.fade_of(s.focus_on(i)) for i in 0..s.objects.len()] } else { [] }
+    for i in 0..b.world.instances.len() {
+        let o = b.world.instances[i].object
+        if o != NOTHING && !s.objects[o.to_u64()].lines { b.world.instances[i].flags |= UNLINED }
+        if o != NOTHING && s.look.focus.len() > 0 { b.world.instances[i].fade = fades[o.to_u64()] }
+    }
+    if b.world.instances.len() > 0 {
+        let top = if st.hasty && b.boxes.len() > 64 && !b.world.has_glass() { plain_tree(b.boxes, st.geometry.nodes.len(), 0, true) } else { tree(mut b.boxes, st.geometry.nodes.len(), 0, true) }
+        b.world.root = top.root
+        b.world.top = top.nodes.clone()
+        let sorted: Vec<Instance> = [b.world.instances[p.id.to_u64()] for p in b.boxes]
+        b.world.instances = move sorted
+        b.world.runs = [b.world.runs[p.id.to_u64()] for p in b.boxes]
+        b.world.spans = [p.b for p in b.boxes]
+        b.world.seats = [b.world.seats[p.id.to_u64()] for p in b.boxes]
+        b.world.counts = [b.world.counts[p.id.to_u64()] for p in b.boxes]
+    } else {
+        // With nothing in it there still has to be a tree, or rays would go into that of some mesh. No ray meets both of
+        // these: they are far away, on opposite sides.
+        let far = v3(1.0e30, 2.7e30, -1.3e30)
+        let (root, back) = (st.geometry.nodes.len().to_u32(), far.scale(-1.0))
+        b.world.root = root
+        b.world.top = [Node { lmin: far, lmax: far, rmin: far, rmax: far, left: root + 1, right: root + 1 }, Node { lmin: back, lmax: back, rmin: back, rmax: back, left: root, right: root }]
+    }
+    let Builder { world, .. } = move b
+    let world = move world
+    // That there is light is all that anyone else asks.
+    if !st.unlit { world.light_up(st.geometry) } else if world.shines.len() > 0 { world.light_total = 1.0 }
+    move world
+}

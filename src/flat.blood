@@ -1,0 +1,64 @@
+/// One tree in world space for everything, for pictures that take many rays. A ray goes down a single tree then instead of into
+/// that of every thing whose box it meets, and the kernel that follows it needs to know nothing of things.
+namespace kiln
+
+/// Not worth it in memory beyond this many triangles, copies included. Each takes about 200 bytes while it is
+/// made, and scenes with more, as they have many copies, gain nothing.
+const MOST_FLAT: u64 = 1 << 18
+/// Samples of the whole picture for each triangle, from which on building the tree takes less time than it saves.
+const FLAT_FROM: u64 = 64
+/// Says that a root is that of such a tree, as in `native/bridge.h`.
+const ONE_TREE: u32 = 0x4000_0000
+
+/// Where an instance stood that is in the tree, and which triangles it has.
+@derive(Copy)
+priv struct Unmoved { first: u32, count: u32, flags: u32, at: math.Transform }
+
+/// The tree that the GPU has, what is in it, and after how many triangles and nodes of the meshes it comes.
+pub struct OneTree { of: Vec<Unmoved>, tri: u64, node: u64, root: u32 }
+
+priv fn same(a: math.Transform, b: math.Transform) -> bool { a.x_axis == b.x_axis && a.y_axis == b.y_axis && a.z_axis == b.z_axis && a.translation == b.translation }
+
+/// Hands the GPU a single tree of all there is, unless it has it already. Gives its root, or none if that isn't worth it.
+/// `samples` is how many the picture takes, for all pixels.
+pub fn Stage.flatten(mut st: Stage, w: World, samples: u64) -> Option<u32> needs { Gpu, std.tasks.Tasks } {
+    let of: Vec<Unmoved> = []
+    let sum: u64 = 0
+    for i in 0..w.instances.len() {
+        of.push(Unmoved { first: w.runs[i].0, count: w.counts[i], flags: w.instances[i].flags, at: w.instances[i].to_world })
+        sum += w.counts[i].to_u64()
+    }
+    if sum == 0 || sum > MOST_FLAT { return .None }
+    let (tri, node) = (st.geometry.tris.len(), st.geometry.nodes.len() + w.instances.len() * 2 + 64)
+    if st.flat is .Some(f) && f.tri == tri && f.node == node && f.of.len() == of.len() {
+        let known = true
+        for i in 0..of.len() { if of[i].first != f.of[i].first || of[i].count != f.of[i].count || of[i].flags != f.of[i].flags || !same(of[i].at, f.of[i].at) { known = false } }
+        if known { return .Some(f.root | ONE_TREE) }
+    }
+    if samples < sum * FLAT_FROM { return .None }
+    let g = st.geometry
+    let ids: Vec<u64> = [i for i in 0..of.len()]
+    let parts = std.tasks.par_map_dynamic(ids, 1) { i =>
+        let k = of[i]
+        let own: Vec<(Tri, Prim, Normals)> = Vec.with_capacity<(Tri, Prim, Normals)>(k.count.to_u64())
+        for q in k.first..k.first + k.count {
+            let t = g.tris[q.to_u64()]
+            let a = k.at.transform_point3(t.v0)
+            let e1 = k.at.transform_vector3(t.e1)
+            let e2 = k.at.transform_vector3(t.e2)
+            own.push((Tri { v0: a, e1, e2 }, Prim { b: Box3 {}.add(a).add(a.add(e1)).add(a.add(e2)), id: 0 }, Normals { n: [i.to_u32(), q, k.flags & (LAMP | SHEER)] }))
+        }
+        own
+    }
+    let all: Vec<(Tri, Prim, Normals)> = Vec.with_capacity<(Tri, Prim, Normals)>(sum)
+    for p in parts { all.append_copy(p) }
+    let prims: Vec<Prim> = [Prim { b: all[i].1.b, id: i.to_u32() } for i in 0..all.len()]
+    let t = wide_tree(mut prims, node, tri)
+    let sorted: Vec<Tri> = [all[p.id.to_u64()].0 for p in prims]
+    // Whose they are, where normals would be: the instance, the triangle there, and what matters of its flags.
+    let whose: Vec<Normals> = [all[p.id.to_u64()].2 for p in prims]
+    st.flat = .None
+    if Gpu.upload_nodes(node, t.nodes) + Gpu.upload_tris(tri, sorted) + Gpu.upload_normals(tri, whose) != 0 { return .None }
+    st.flat = .Some(OneTree { of: move of, tri, node, root: t.root })
+    .Some(t.root | ONE_TREE)
+}

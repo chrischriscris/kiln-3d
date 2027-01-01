@@ -1,0 +1,181 @@
+/// Decides where samples go. Every tile gets a few, and then the noisy ones get most of the rest.
+/// Knows nothing about the GPU, which is only handed a list of units of work.
+namespace kiln
+
+/// Tiles are this many pixels wide and tall, the size of a work group in the kernel.
+const TILE: u64 = 8
+/// Most samples in a unit. Many small units keep the GPU busy where few big ones would make it wait for
+/// the last. It is fixed because it decides in which order samples are summed, and so the last digits.
+const SLICE: u32 = 16
+/// Samples every tile gets before anyone looks at its noise.
+pub const FIRST_LOOK: u32 = 32
+/// The least a tile gets, as a share of the average.
+const LEAST: f32 = 0.25
+/// Smoothing leaves blotches it knows nothing of. This share of the noise it was given stands in for them,
+/// or evenly noisy rooms would lose samples where walls merely look calm.
+const BLOTCHES: f32 = 0.02
+/// A ray takes as long as this many steps through a tree, besides its own steps. Measured, not derived.
+const RAY: u64 = 6
+
+/// Some samples of one tile.
+@repr(C)
+@derive(Copy)
+pub struct Unit { tile: u32, first: u32, count: u32, room: u32 = 0 }
+
+pub struct Effort {
+    width: u64
+    height: u64
+    /// Tiles in a row.
+    across: u64
+    /// Samples each tile has, and how many more it gets this round.
+    done: Vec<u32>
+    quota: Vec<u32>
+    /// Work each tile took, in steps through trees. Glass takes a lot per sample, the sky next to nothing.
+    work: Vec<u64>
+}
+
+pub fn effort(width: u32, height: u32) -> Effort {
+    let across = (width.to_u64() + TILE - 1) / TILE
+    let n = across * ((height.to_u64() + TILE - 1) / TILE)
+    Effort { width: width.to_u64(), height: height.to_u64(), across, done: Vec.filled(n, 0), quota: Vec.filled(n, 0), work: Vec.filled(n, 0) }
+}
+
+/// Samples per pixel so far, on average.
+pub fn Effort.samples(e: Effort) -> u32 {
+    let sum: u64 = 0
+    for d in e.done { sum += d.to_u64() }
+    ((sum + e.done.len() / 2) / e.done.len()).to_u32()
+}
+
+/// Brings every tile up to `samples`.
+pub fn Effort.even(mut e: Effort, samples: u32) { for t in 0..e.done.len() { e.quota[t] = std.num.max(samples, e.done[t]) - e.done[t] } }
+
+/// Work per sample, as far as is known.
+@inline(always)
+priv fn Effort.cost(e: Effort, t: u64) -> f32 { std.num.max(e.work[t], 1).to_f32() / std.num.max(e.done[t], 1).to_f32() }
+
+/// This round's work, or part `k` of `parts` of it for motion blur, tile by tile. Tiles whose units
+/// take longest come first, so that units that run together end together.
+pub fn Effort.units(e: Effort, k: u32, parts: u32) -> Vec<Unit> {
+    let out: Vec<Unit> = []
+    let order: Vec<(f32, u64)> = [(e.cost(t) * std.num.min(e.quota[t], SLICE).to_f32(), t) for t in 0..e.done.len() if e.quota[t] > 0]
+    order.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
+    for o in order {
+        let t = o.1
+        let at = e.done[t] + (e.quota[t].to_u64() * k.to_u64() / parts.to_u64()).to_u32()
+        let end = e.done[t] + (e.quota[t].to_u64() * (k.to_u64() + 1) / parts.to_u64()).to_u32()
+        while at < end {
+            let stop = std.num.min(end, (at / SLICE + 1) * SLICE)
+            out.push(Unit { tile: t.to_u32(), first: at, count: stop - at })
+            at = stop
+        }
+    }
+    out
+}
+
+/// Notes what a unit took: rays, and steps through trees.
+@inline(always)
+pub fn Effort.took(mut e: Effort, u: Unit, rays: u32, steps: u32) { e.work[u.tile.to_u64()] += rays.to_u64() * RAY + steps.to_u64() }
+
+/// Call once the round's work is done.
+pub fn Effort.settle(mut e: Effort) {
+    for t in 0..e.done.len() {
+        e.done[t] += e.quota[t]
+        e.quota[t] = 0
+    }
+}
+
+/// Turns sums of samples into averages: light, and the brightness of odd samples alone.
+pub fn Effort.average(e: Effort, mut film: [f32]) needs { std.tasks.Tasks } {
+    let row = e.width * 4
+    std.tasks.par_for_chunks_mut(mut film, row * TILE) { band, px =>
+        for i in 0..px.len() / 4 {
+            let n = e.done[band * e.across + i % e.width / TILE]
+            let k = 1.0 / std.num.max(n, 1).to_f32()
+            px[i * 4] *= k
+            px[i * 4 + 1] *= k
+            px[i * 4 + 2] *= k
+            px[i * 4 + 3] /= std.num.max(n / 2, 1).to_f32()
+        }
+    }
+}
+
+/// The squared error of each tile's pixels, next to how bright they are. `dark` is the brightness below
+/// which errors stop looking bigger. Smooth films say themselves how far off they may be.
+pub fn Effort.errors(e: Effort, film: [f32], dark: f32, smooth: bool) -> Vec<f32> needs { std.tasks.Tasks } {
+    let ids: Vec<u64> = [t for t in 0..e.done.len()]
+    std.tasks.par_map_dynamic(ids, 256) { t =>
+        let x0 = t % e.across * TILE
+        let y0 = t / e.across * TILE
+        let sum: f32 = 0.0
+        let n: f32 = 0.0
+        for y in y0..std.num.min(y0 + TILE, e.height) { for x in x0..std.num.min(x0 + TILE, e.width) {
+            let i = (y * e.width + x) * 4
+            let l = luminance(v3(film[i], film[i + 1], film[i + 2]))
+            // Half the samples against all of them is off by as much as all of them are from the truth.
+            let d = film[i + 3] - l
+            sum += (if smooth { film[i + 3] } else { d * d }) / ((l + dark) * (l + dark))
+            n += 1.0
+        } }
+        sum / n
+    }
+}
+
+/// The error left in a smoothed film, given what `errors` found before it was smoothed.
+pub fn Effort.left(e: Effort, film: [f32], dark: f32, before: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out = e.errors(film, dark, true)
+    for t in 0..out.len() { out[t] += before[t] * BLOTCHES }
+    out
+}
+
+/// Shares out work until it adds up to what `samples` for every tile would take, so that the squared
+/// error of the whole picture gets as low as it can: tiles where samples disagree get more, and tiles
+/// where samples take many rays get fewer.
+pub fn Effort.share(mut e: Effort, errors: [f32], samples: u32) {
+    let n = e.done.len()
+    let cost: Vec<f32> = [e.cost(t) for t in 0..n]
+    let total: f64 = 0.0
+    for c in cost { total += c.to_f64() * samples.to_f64() }
+    let want: Vec<f32> = Vec.with_capacity<f32>(n)
+    for t in 0..n {
+        // The estimate is rough itself, and a tile may just have missed what its neighbours saw.
+        let x = t % e.across
+        let y = t / e.across
+        let sum: f32 = 0.0
+        let k: f32 = 0.0
+        for b in std.num.max(y, 1) - 1..std.num.min(y + 2, n / e.across) { for a in std.num.max(x, 1) - 1..std.num.min(x + 2, e.across) {
+            let near = b * e.across + a
+            let w: f32 = if near == t { 4.0 } else { 0.5 }
+            sum += errors[near] * e.done[near].to_f32() * w
+            k += w
+        } }
+        want.push(std.f32.sqrt(sum / k / cost[t]))
+    }
+    let low: f32 = 0.0
+    let high: f32 = 1.0
+    for _ in 0u64..60 {
+        if e.sum(want, cost, high, samples) >= total { break }
+        high *= 4.0
+    }
+    for _ in 0u64..40 {
+        let mid = (low + high) * 0.5
+        if e.sum(want, cost, mid, samples) < total { low = mid } else { high = mid }
+    }
+    // Sample patterns are at their best in multiples of four.
+    for t in 0..n { e.quota[t] = ((e.aim(t, want[t] * high, samples) - e.done[t].to_f32()) * 0.25 + 0.5).to_u32() * 4 }
+}
+
+/// Where a tile's samples end up if it asks for `want`.
+@inline(always)
+priv fn Effort.aim(e: Effort, t: u64, want: f32, samples: u32) -> f32 {
+    let has = e.done[t].to_f32()
+    // Nobody is left behind, and nobody runs away on one round's estimate.
+    std.f32.max(std.f32.min(std.f32.max(want, samples.to_f32() * LEAST), has * 6.0), has)
+}
+
+/// The work done in all if every tile gets `k` times what it wants.
+priv fn Effort.sum(e: Effort, want: [f32], cost: [f32], k: f32, samples: u32) -> f64 {
+    let sum: f64 = 0.0
+    for t in 0..want.len() { sum += (e.aim(t, want[t] * k, samples) * cost[t]).to_f64() }
+    sum
+}

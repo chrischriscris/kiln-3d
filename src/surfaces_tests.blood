@@ -1,0 +1,268 @@
+namespace kiln
+
+priv fn coated(material: str) -> str { "{\"materials\": {\"m\": $material}, \"objects\": [{\"name\": \"a\", \"shape\": \"box\", \"material\": \"m\"}]}" }
+
+priv fn layer_of(s: Scene, i: u64) -> GpuLayer { s.layers[i] }
+
+test "every ready-made material is valid and in the schema" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let names = keys_of(ready_made())
+        assert names.len() > 20
+        for n in names { if complaints(coated("{\"like\": ${quote(n)}}")) != "none" { std.test.fail_msg("$n: ${complaints(coated("{\"like\": ${quote(n)}}"))}") } }
+        let listed = child(child(child(child(child(child(parse(SCHEMA)?, "properties"), "materials"), "additionalProperties"), "properties"), "like"), "enum")
+        assert listed.len() == names.len()
+        for i in 0..names.len() { assert listed.at_view(i) is .Some(v) && v.as_str() == .Some(names[i].clone()) }
+        assert complaints(surfaces_scene()) == "none"
+    }
+}
+
+test "a material changes what it is like, layer by layer" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let s = scene(coated("{\"like\": \"bricks\", \"color\": [0, 0, 1], \"tint\": [0.5, 1, 0.5], \"pattern_scale\": 2, \"layers\": [{\"name\": \"bricks\", \"color\": [1, 1, 1]}, {\"name\": \"dust\", \"pattern\": \"top\", \"size\": 0.3}]}"))?
+        assert s.materials[0].layers == (5 | RELIEF)
+        assert s.materials[0].color == v3(0.0, 0.0, 0.5)
+        // The bricks are still where they were, as large as before but for the scale.
+        assert layer_of(s, 1).color == v3(0.5, 1.0, 0.5) && layer_of(s, 1).kind == 3
+        assert (layer_of(s, 1).size.x - 0.44).abs() < 0.0001 && (layer_of(s, 1).height - 0.016).abs() < 0.0001
+        assert layer_of(s, 4).kind == 10
+        // --set finds layers that only the ready-made one has.
+        let doc = assign(assign(parse(coated("{\"like\": \"oak\"}"))?, "materials.m.layers.grain.amount=0.1")?, "materials.m.layers.grain.warp=3")?
+        let o = load(doc, ".")?
+        assert o.materials[0].layers == (2 | RELIEF)
+        assert layer_of(o, 0).amount == 0.1 && layer_of(o, 0).warp == 3.0 && layer_of(o, 0).kind == 4
+        // Polishing goes through all of it.
+        let dull = scene(coated("{\"like\": \"oak\"}"))?
+        let bright = scene(coated("{\"like\": \"oak\", \"roughness_scale\": 0.5}"))?
+        assert (bright.materials[0].roughness - dull.materials[0].roughness * 0.5).abs() < 1.0e-5
+        // A layer that says nothing about it has none of its own.
+        for i in 0u64..2 {
+            let was = layer_of(dull, i).roughness
+            assert (layer_of(bright, i).roughness - (if was < 0.0 { was } else { was * 0.5 })).abs() < 1.0e-5
+        }
+        assert layer_of(dull, 0).roughness > 0.0 || layer_of(dull, 1).roughness > 0.0
+    }
+}
+
+priv fn sky_complaints(e: str, l: str) -> str needs { std.sys.Fs, std.tasks.Tasks } { complaints("{\"environment\": $e, \"lights\": [$l], \"objects\": []}") }
+
+test "mistakes in surfaces and skies are explained" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        assert complaints(coated("{\"like\": \"marbel\"}")).contains("\"marble\"")
+        assert complaints(coated("{\"like\": \"oak\", \"layers\": [{\"name\": \"a\", \"pattern\": \"voronoi\"}]}")).contains("\"cells\"")
+        assert complaints(coated("{\"layers\": [{\"name\": \"a\", \"pattern\": \"noise\"}, {\"name\": \"a\", \"pattern\": \"noise\"}]}")).contains("twice")
+        assert complaints(coated("{\"layers\": [{\"name\": \"a\", \"pattern\": \"wood\", \"each\": true}]}")).contains("needs a layer before it")
+        assert complaints(coated("{\"layers\": [{\"name\": \"a\", \"pattern\": \"image\"}]}")).contains("needs an \"image\"")
+        assert complaints(coated("{\"layers\": [{\"name\": \"a\", \"pattern\": \"image\", \"image\": \"gone.png\"}]}")).contains("no picture at")
+        assert sky_complaints("{\"sky\": {}}", "{\"type\": \"sun\"}").contains("brings its own sun")
+        assert sky_complaints("{\"sky\": {}, \"image\": \"a.hdr\"}", "").contains("can't both")
+        assert sky_complaints("{\"sky\": {}, \"fog\": {}}", "").contains("environment.fog.color") && !sky_complaints("{\"fog\": {}}", "").contains("fog")
+        assert sky_complaints("{\"image\": \"gone.hdr\"}", "").contains("no picture at")
+        std.sys.Fs.write("bad.hdr", [35, 63, 10, 10, 45])?
+        assert sky_complaints("{\"image\": \"bad.hdr\"}", "").contains(".hdr picture")
+    }
+}
+
+test "light in four bytes stays within a five-hundredth" {
+    for c in [v3(0.0, 0.0, 0.0), v3(1.0, 0.5, 0.25), v3(0.001, 0.0009, 0.00001), v3(60000.0, 3.0, 400.0), v3(0.99999, 1.0, 1.00001), v3(511.6, 511.4, 1.0)] {
+        let d = unpack_light(pack_light(c)).sub(c)
+        let most = std.f32.max(c.x, std.f32.max(c.y, c.z))
+        assert std.f32.max(d.x.abs(), std.f32.max(d.y.abs(), d.z.abs())) <= most / 500.0
+    }
+}
+
+/// A `.hdr` file, with every row packed or none.
+priv fn hdr_file(w: u64, h: u64, pixels: [[u8; 4]], packed: bool) -> Vec<u8> {
+    let out: Vec<u8> = std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y $h +X $w\n")
+    for y in 0..h {
+        if packed { for b in [2u8, 2, (w >> 8).to_u8(), (w & 255).to_u8()] { out.push(b) } }
+        if !packed {
+            for x in 0..w { for b in pixels[y * w + x] { out.push(b) } }
+            continue
+        }
+        for c in 0u64..4 {
+            // The first as one that is on its own, and the rest in runs.
+            out.push(1)
+            out.push(pixels[y * w][c])
+            let x: u64 = 1
+            while x < w {
+                let n: u64 = 1
+                while x + n < w && n < 127 && pixels[y * w + x + n][c] == pixels[y * w + x][c] { n += 1 }
+                out.push((128 + n).to_u8())
+                out.push(pixels[y * w + x][c])
+                x += n
+            }
+        }
+    }
+    move out
+}
+
+/// A dim sky with a small bright spot, up to the right.
+priv fn spotted() -> Vec<[u8; 4]> {
+    let out: Vec<[u8; 4]> = []
+    for y in 0u64..32 { for x in 0u64..64 { out.push(if x == 40 && y == 8 { [200, 180, 100, 136] } else { [64, 80, 128, 126] }) } }
+    move out
+}
+
+test "both kinds of .hdr read the same" {
+    let a = read_hdr(hdr_file(64, 32, spotted(), false))?
+    let b = read_hdr(hdr_file(64, 32, spotted(), true))?
+    assert a.w == 64 && a.h == 32
+    assert a.pixels == b.pixels
+    assert unpack_light(get_u32(a.pixels, (8 * 64 + 40) * 4)) == v3(200.0, 180.0, 100.0)
+    assert unpack_light(get_u32(a.pixels, 0)) == v3(0.0625, 0.078125, 0.125)
+}
+
+/// The average light of a picture, and what `objects.f` under `environment` shows.
+priv fn floor_under(environment: str, material: str, samples: u64) -> Picture needs { Gpu, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Issue, Invalid, BadMesh, std.sys.IoError, GpuError } {
+    open_gpu()?
+    let l = Library {}
+    let script = open_script(parse("{\"render\": {\"width\": 256, \"height\": 256, \"samples\": $samples, \"denoise\": false, \"adaptive\": false, \"clamp_indirect\": 0}, \"environment\": $environment, \"materials\": {\"m\": $material}, \"objects\": [{\"name\": \"f\", \"shape\": \"plane\", \"material\": \"m\", \"scale\": 100}], \"camera\": {\"position\": [0, 0, 20], \"look_at\": [0, 0.001, 0], \"fov\": 10}}")?, ".", mut l)?
+    let st = Stage { library: move l }
+    st.take(Job { script: move script, framing: .None, width: 256, height: 256, quality: .Final }, 0.0)?
+}
+
+test "a picture lights the scene with as much as it holds" {
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.write("spot.hdr", hdr_file(64, 32, spotted(), true))?
+        // What arrives on flat ground, added up from the picture itself. Between pixels it is blended, which hardly matters here.
+        let want: f64 = 0.0
+        for y in 0u64..160 {
+            let th = (y.to_f64() + 0.5) / 320.0 * std.f64.PI
+            for x in 0u64..640 {
+                // As the kernel blends: from the middles of pixels.
+                let (u, v) = (x.to_f64() / 10.0 + 0.05 - 0.5, y.to_f64() / 10.0 + 0.05 - 0.5)
+                let k = std.f64.max(0.0, 1.0 - (u - 40.0).abs()) * std.f64.max(0.0, 1.0 - (v - 8.0).abs())
+                want += (0.078125 + (180.0 - 0.078125) * k) * std.f64.cos(th) * std.f64.sin(th)
+            }
+        }
+        want *= std.f64.PI / 320.0 * (2.0 * std.f64.PI / 640.0) / std.f64.PI
+        let got = floor_under("{\"image\": \"spot.hdr\"}", "{\"color\": [1, 1, 1], \"roughness\": 1, \"ior\": 1}", 64)?
+        let sum: f64 = 0.0
+        for i in 0..got.film.len() / 4 { sum += got.film[i * 4 + 1].to_f64() }
+        sum /= (got.film.len() / 4).to_f64()
+        if (sum / want - 1.0).abs() > 0.02 { std.test.fail_msg("$sum arrives, not $want") }
+    }
+}
+
+test "layers cover as much as they say" {
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let cases: [(str, f64); 6] = [("\"noise\", \"cover\": 0.3, \"size\": 0.05", 0.3), ("\"noise\", \"cover\": 0.7, \"size\": 0.05, \"warp\": 1, \"detail\": 1", 0.7), ("\"stripes\", \"cover\": 0.25, \"size\": 0.1", 0.25), ("\"checks\", \"size\": 0.1", 0.5), ("\"bricks\", \"size\": [0.2, 0.1], \"gap\": 0.02", 0.72), ("\"weave\", \"cover\": 0.25, \"size\": 0.1", 0.25)]
+        for w in cases {
+            let a = floor_under("{\"color\": [1, 1, 1]}", "{\"color\": [0, 0, 0], \"ior\": 1, \"roughness\": 1, \"layers\": [{\"name\": \"a\", \"color\": [1, 1, 1], \"pattern\": ${w.0}}]}", 16)?
+            let got = brightness(a) * 4.0 / 3.0
+            if (got - w.1).abs() > 0.03 { std.test.fail_msg("${w.0} covers $got") }
+        }
+    }
+}
+
+test "a surface that is averaged is as bright as one that is painted" {
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let wrong = ""
+        for w in ["\"wood\", \"size\": 0.15", "\"wood\", \"size\": 0.15, \"warp\": 1.4", "\"speckles\", \"cover\": 0.8, \"soft\": 0.02, \"size\": 0.15", "\"speckles\", \"cover\": 1, \"soft\": 0.6, \"size\": 0.15", "\"cells\", \"size\": 0.15", "\"cells\", \"size\": 0.15, \"soft\": 0.8, \"gap\": 0.015", "\"veins\", \"cover\": 0.1, \"size\": 0.4", "\"veins\", \"cover\": 0.05, \"detail\": 5, \"soft\": 1, \"size\": 0.4", "\"noise\", \"cover\": 0.2, \"size\": 0.15"] {
+            let mats = "{\"color\": [0, 0, 0], \"ior\": 1, \"roughness\": 1, \"layers\": [{\"name\": \"a\", \"color\": [1, 1, 1], \"pattern\": $w}]}"
+            let painted_ = brightness(floor_under("{\"color\": [1, 1, 1]}", mats, 16)?) * 4.0 / 3.0
+            let l = Library {}
+            let s = open_script(parse("{\"materials\": {\"m\": $mats}, \"objects\": []}")?, ".", mut l)?.at(0.0)
+            let share = overall(s.materials[0], s.layers).color.x.to_f64()
+            if (painted_ - share).abs() > 0.04 { wrong = "$wrong$w: painted $painted_, on average $share; " }
+        }
+        if !wrong.is_empty() { std.test.fail_msg(wrong) }
+    }
+}
+
+/// How blurred a path has to be before this material is its average.
+priv fn blur_for(material: str) -> f32 needs { std.sys.Fs, std.tasks.Tasks } fails { Issue, Invalid } {
+    let l = Library {}
+    let s = open_script(parse("{\"materials\": {\"m\": $material}, \"objects\": []}")?, ".", mut l)?.at(0.0)
+    let all = s.materials.clone()
+    add_averages(mut all, s.layers)
+    assert all.len() == 2 && all[0].plain == 1 && all[1].layers == 0
+    all[0].widest
+}
+
+test "what is faint is averaged sooner, and what is there once never" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let strong = blur_for("{\"color\": \"#000000\", \"layers\": [{\"name\": \"a\", \"pattern\": \"checks\", \"size\": 0.5, \"color\": \"#ffffff\"}]}")?
+        let faint = blur_for("{\"color\": \"#808080\", \"layers\": [{\"name\": \"a\", \"pattern\": \"checks\", \"size\": 0.5, \"color\": \"#858585\"}]}")?
+        assert strong == 0.5 && faint < 0.05 && faint > 0.0
+        assert blur_for("{\"color\": \"#305020\", \"layers\": [{\"name\": \"a\", \"pattern\": \"top\", \"color\": \"#ffffff\"}]}")? > 1000.0
+        assert blur_for("{\"color\": \"#305020\", \"layers\": [{\"name\": \"a\", \"pattern\": \"checks\", \"side\": \"top\", \"color\": \"#ffffff\"}]}")? > 1000.0
+        // Relief alone has no light of its own.
+        assert blur_for("{\"layers\": [{\"name\": \"a\", \"pattern\": \"noise\", \"size\": 9, \"height\": 0.01}]}")? == 0.0
+    }
+}
+
+priv fn incline(n: math.Vec3) -> (f32, f32) { (-n.x / n.z, -n.y / n.z) }
+
+test "the slopes of patterns are those of a height" {
+    provide { std.sys.MemFs, Gpu, std.tasks.PoolTasks } {
+        for w in ["\"noise\", \"soft\": 1", "\"noise\", \"soft\": 1, \"detail\": 1", "\"noise\", \"soft\": 1, \"warp\": 1, \"rotation\": [20, 30, 40]", "\"cells\", \"soft\": 1, \"rotation\": [50, 0, 10]", "\"veins\", \"cover\": 1, \"soft\": 1, \"detail\": 1", "\"speckles\", \"soft\": 1, \"cover\": 1", "\"bricks\", \"soft\": 1, \"gap\": 0.1, \"warp\": 0.5", "\"noise\", \"soft\": 1, \"size\": [1, 3, 2], \"space\": \"world\""] {
+            let size = if w.contains("\"size\"") { "" } else { ", \"size\": 1" }
+            let (_, _, p) = prepare("{\"render\": {\"width\": 200, \"height\": 200}, \"materials\": {\"m\": {\"layers\": [{\"name\": \"a\", \"height\": 0.05, \"pattern\": $w$size}]}}, \"objects\": [{\"name\": \"f\", \"shape\": \"plane\", \"material\": \"m\", \"scale\": 100, \"rotation\": [0, 0, 33]}], \"camera\": {\"position\": [0, 0, 100], \"look_at\": [0, 0.0001, 0], \"fov\": 0.573}}")?
+            let f = look(p)?
+            // Around any small square, a height comes back to where it was.
+            let around: f64 = 0.0
+            let steep: f64 = 0.0
+            for y in 0u64..199 {
+                for x in 0u64..199 {
+                    let (a, b, c, d) = (incline(f[y * 200 + x].n), incline(f[y * 200 + x + 1].n), incline(f[(y + 1) * 200 + x + 1].n), incline(f[(y + 1) * 200 + x].n))
+                    around += ((a.0 + b.0 - c.0 - d.0) + (a.1 + d.1 - b.1 - c.1)).abs().to_f64()
+                    steep += (a.0 - c.0).abs().to_f64() + (a.1 - c.1).abs().to_f64() + (b.0 - d.0).abs().to_f64() + (b.1 - d.1).abs().to_f64()
+                }
+            }
+            // Where two cells or sides of a brick meet, there is a crease, and squares over one don't quite close.
+            let most = if w.contains("noise") || w.contains("speckles") { 0.02 } else { 0.15 }
+            if steep == 0.0 || around > steep * most { std.test.fail_msg("$w: $around of $steep") }
+        }
+    }
+}
+
+const NO_SKY: Dome = Dome { key: .Photo { which: 0 }, sheet: 0, tint: math.Vec3.ONE, turn: 0.0, wide: 0, tall: 0 }
+
+test "a sky brings its sun, and is only worked out again when it changes" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let l = Library {}
+        let doc = "{\"environment\": {\"sky\": {\"sun_height\": 30, \"sun_turn\": 90}}, \"animate\": {\"environment.sky.sun_height\": {\"0s\": 30, \"1s\": 30, \"2s\": 5}, \"environment.sky.sun_turn\": {\"0s\": 90, \"2s\": 0}}, \"objects\": []}"
+        let script = open_script(parse(doc)?, ".", mut l)?
+        let st = Stage { library: move l }
+        let s = script.at(0.0)
+        assert s.lights.len() == 1
+        assert s.lights[0] is .Sun { direction, irradiance, .. } && direction.x < -0.86 && direction.y.abs() < 0.001 && (direction.z + 0.5).abs() < 0.001 && irradiance.x > irradiance.z
+        let w = st.pose(s)?
+        let texels = st.texels.len()
+        assert w.sky is .Some(_)
+        let a = w.sky ?? NO_SKY
+        assert st.paint_sky(a) is .Some(new) && new.0.len() == 1024 * 512 && new.1.len() == texels
+        let still = st.pose(script.at(1.0))?
+        assert still.sky is .Some(_)
+        let b = still.sky ?? NO_SKY
+        assert st.paint_sky(b) is .None && b.turn != a.turn
+        let later = st.pose(script.at(2.0))?
+        assert later.sky is .Some(_)
+        let c = later.sky ?? NO_SKY
+        // It goes where the last one was.
+        assert st.paint_sky(c) is .Some(_) && c.sheet == a.sheet && st.texels.len() == texels
+        // A low sun is dimmer and redder.
+        let (high, low) = (sunlight(60.0, 1.0), sunlight(3.0, 1.0))
+        assert high.y > 2.5 && low.y < high.y * 0.4 && low.z / low.x < high.z / high.x * 0.3
+    }
+}
+
+test "patterns stay on what bends, and exports say what they leave out" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("pole.glb", pole("", "rig:LeftArm"))?
+        let doc = parse("{\"environment\": {\"sky\": {}}, \"materials\": {\"m\": {\"like\": \"planks\"}}, \"meshes\": {\"pole\": {\"file\": \"pole.glb\"}}, \"objects\": [{\"name\": \"p\", \"shape\": \"pole\", \"material\": \"m\", \"clip\": \"bend_over\"}, {\"name\": \"b\", \"shape\": \"box\", \"material\": \"m\"}]}")?
+        let l = Library {}
+        let script = open_script(doc, ".", mut l)?
+        let st = Stage { library: move l }
+        let w = st.pose(script.at(1.0))?
+        let bent: u64 = 0
+        for i in w.instances { if i.object == 0 && i.rest != 0 { bent += 1 } else if i.object == 1 { assert i.rest == 0 } }
+        assert bent > 0
+        let notes = exported(doc, .Some(0.0), "all.glb")?
+        assert notes.contains("materials: 1 of them has layers") && notes.contains("only its sun")
+        // Boards, not the dark gaps between them.
+        let s = script.at(0.0)
+        assert s.materials[0].color.x < 0.02 && overall(s.materials[0], s.layers).color.x > 0.2
+    }
+}

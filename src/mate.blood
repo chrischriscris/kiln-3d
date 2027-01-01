@@ -1,0 +1,522 @@
+/// An agent as a teammate: it works on the scene that is in the window, while the person does too. It is the Claude Code
+/// or Codex that they have on their computer already, and it gets nothing but `kiln mcp` for this one scene.
+namespace kiln
+
+/// Who can be asked, and the command of each.
+pub const AGENTS: [(str, str); 2] = [("Claude Code", "claude"), ("Codex", "codex")]
+const MOST_ROWS: u64 = 300
+
+const MATE: str = r##"You work on one 3D scene in Kiln, a renderer, as the teammate of a person who has that scene open in a window. They change it by hand while you work, and they see each of your changes at once. You take turns, and either of you may pick up what the other left.
+
+- You have only Kiln's tools, for this one scene. You can't run programs or open other files.
+- Metres and degrees. Right-handed: x goes across, y along and away from the viewer, z up.
+- An object is {"name": "cup", "shape": "sphere", "material": "red", "anchor": "bottom", "position": [0, 0, 0], "rotation": [0, 0, 0], "scale": 0.6}. Shapes are plane, box, sphere, cylinder, cone, torus, or the name of a mesh, and all are 1 m large before `scale`, which can be [x, y, z]. "anchor": "bottom" stands it on its position. A material is {"color": "#c03020", "roughness": 0.4, "metallic": 0}, glass has "transmission": 1, and a light is an object with {"emission": "#fff0dc", "emission_strength": 300}. Words, flat shapes and .svg files are a mesh with a `drawing`: {"title": {"drawing": [{"name": "words", "shape": "text", "text": "Hello", "font": "bold", "size": 0.5, "fill": "#222222"}]}}. For anything beyond that, such as shapes built from parts, moving words, cut-out figures, ready-made materials like oak, skies, or movement, read the guide first.
+- Do what was asked and no more. What the person set by hand is listed with the scene. Leave that as it is unless they ask for just that, and then say so with "asked". Keep their names, and give new things plain names, since they see them.
+- Read the scene before you change it, because it may be different from when you last saw it. Look at your work before you say that it is done, and put right what is wrong. When things move, `check` finds what one picture can't show.
+- They see your thinking and each step you take, so there is no need to announce or repeat them.
+- They can give you pictures. Those show what they want, such as a real thing to build or a mood to match.
+- What they mean by "this" is what they have touched, which stands below their message.
+- When something is unclear, take the likely reading and say so at the end. Use `ask` only when a wrong guess would cost them real work or it is a matter of their taste, and give answers with changes, so that they can see each one.
+- An answer from a tool may end with "The person says:". That is them, speaking while you work. Do what they say.
+- End with one or two short, plain sentences: what you did, and whatever you left open. No headings, lists, JSON or file paths."##
+
+@derive(std.Json)
+pub struct Row {
+    who: str
+    text: str
+    /// What a step was given, and what came back.
+    more: str = ""
+    /// Files of the pictures that belong to it.
+    pictures: Vec<str> = []
+}
+
+/// A tool that the agent is using: what it is, what a change does, and what it was given.
+pub struct Call { id: str, tool: str, did: str, given: str, with: std.json.Value }
+
+/// What was said about one scene.
+@derive(std.Json)
+pub struct Talk {
+    /// Who is asked, as an index of `AGENTS`, and how each of them finds the conversation again.
+    who: u64 = 0
+    sessions: Vec<str> = ["", ""]
+    rows: Vec<Row> = []
+    /// What the one that is at work does for the background Kiln, and how many lines of its program were heard.
+    job: str = ""
+    heard: u64 = 0
+    /// What the agent wants to know, and how many questions there were.
+    questions: Vec<Question> = []
+    asked: u64 = 0
+}
+
+/// What an agent's program said.
+pub enum News {
+    /// How to find this conversation again.
+    Session { id: str }
+    Words { text: str }
+    /// What it thought, as far as it tells.
+    Thought { text: str }
+    /// A piece of one of the two, or "tool" and the name of one that it is about to use.
+    Piece { kind: str, text: str }
+    /// It uses a tool, with this.
+    Uses { id: str, tool: str, with: std.json.Value }
+    Used { id: str, ok: bool, reply: str, pictures: Vec<str> }
+    /// It is done, or why it isn't.
+    Over { problem: str }
+}
+
+priv fn words_in(v: std.json.Value) -> str { v.as_str() ?? "" }
+
+/// The words of an answer that a tool gave, without what the person said meanwhile, and its pictures.
+priv fn reply_in(v: std.json.Value) -> (str, Vec<str>) {
+    if v.as_str() is .Some(s) { return (s, []) }
+    let words: Vec<str> = []
+    let pictures: Vec<str> = []
+    for i in 0..v.len() {
+        let .Some(p) = v.at_view(i) else { continue }
+        let t = words_in(child(p, "text"))
+        // From here on it is the person's, also the pictures.
+        if t.starts_with(MEANWHILE) { break }
+        if !t.is_empty() { words.push(t) }
+        if words_in(child(p, "type")) == "image" {
+            let at = words_in(child(p, "data"))
+            if at.is_empty() { at = words_in(child(child(p, "source"), "data")) }
+            if at.starts_with("/") && at.ends_with(".png") { pictures.push(at) }
+        }
+    }
+    (std.text.join(words, "\n"), pictures)
+}
+
+/// Reads a line that Claude Code wrote.
+priv fn claude_news(v: std.json.Value) -> Vec<News> {
+    let out: Vec<News> = []
+    let kind = words_in(child(v, "type"))
+    if kind == "system" && words_in(child(v, "subtype")) == "init" { out.push(.Session { id: words_in(child(v, "session_id")) }) }
+    // What its own helpers say isn't for the person.
+    if !child(v, "parent_tool_use_id").is_null() { return out }
+    let parts = child(child(v, "message"), "content")
+    if kind == "assistant" || kind == "user" {
+        for i in 0..parts.len() {
+            let .Some(p) = parts.at_view(i) else { continue }
+            let what = words_in(child(p, "type"))
+            if what == "text" && kind == "assistant" { out.push(.Words { text: words_in(child(p, "text")) }) } else if what == "thinking" { out.push(.Thought { text: words_in(child(p, "thinking")) }) } else if what == "tool_use" {
+                out.push(.Uses { id: words_in(child(p, "id")), tool: words_in(child(p, "name")).replace("mcp__kiln__", ""), with: child(p, "input") })
+            } else if what == "tool_result" {
+                let (reply, pictures) = reply_in(child(p, "content"))
+                out.push(.Used { id: words_in(child(p, "tool_use_id")), ok: child(p, "is_error").as_bool() != .Some(true), reply, pictures })
+            }
+        }
+    }
+    if kind == "result" { out.push(.Over { problem: if child(v, "is_error").as_bool() == .Some(true) { words_in(child(v, "result")) } else { "" } }) }
+    out
+}
+
+/// Reads a line that Codex wrote.
+priv fn codex_news(v: std.json.Value) -> Vec<News> {
+    let kind = words_in(child(v, "type"))
+    if kind == "thread.started" { return [.Session { id: words_in(child(v, "thread_id")) }] }
+    if kind == "turn.completed" { return [.Over { problem: "" }] }
+    if kind == "turn.failed" { return [.Over { problem: words_in(child(child(v, "error"), "message")) }] }
+    let i = child(v, "item")
+    let what = words_in(child(i, "type"))
+    if what == "agent_message" && kind == "item.completed" { return [.Words { text: words_in(child(i, "text")) }] }
+    if what == "reasoning" && kind == "item.completed" { return [.Thought { text: words_in(child(i, "text")) }] }
+    if what != "mcp_tool_call" { return [] }
+    let id = words_in(child(i, "id"))
+    if kind == "item.started" { return [.Uses { id, tool: words_in(child(i, "tool")), with: child(i, "arguments") }] }
+    if kind == "item.completed" {
+        let r = child(i, "result")
+        let (reply, pictures) = reply_in(child(r, "content"))
+        if reply.is_empty() { reply = words_in(child(child(i, "error"), "message")) }
+        return [.Used { id, ok: words_in(child(i, "status")) == "completed" && child(r, "isError").as_bool() != .Some(true), reply, pictures }]
+    }
+    []
+}
+
+pub fn news_in(who: u64, line: str) -> Vec<News> {
+    let v = parse(line) catch { Issue { .. } => return [] }
+    if words_in(child(v, "type")) == "piece" { return [.Piece { kind: words_in(child(v, "kind")), text: words_in(child(v, "text")) }] }
+    if who == 1 { codex_news(v) } else { claude_news(v) }
+}
+
+/// "Cup", "Cup and Lamp", "Cup, Lamp and 3 more".
+pub fn counted(names: [str]) -> str {
+    let n = names.len()
+    if n == 0 { return "the scene" }
+    if n == 1 { return names[0].clone() }
+    if n <= 3 { return "${std.text.join([x.clone() for x in names[..n - 1]], ", ")} and ${names[n - 1]}" }
+    "${names[0]}, ${names[1]} and ${n - 2} more"
+}
+
+/// What a change does, in a few words: "Added Ball", "Changed Cup and the light".
+pub fn change_said(with: std.json.Value, doc: std.json.Value) -> str {
+    let make = changes_asked(with, "") catch { Issue { .. } => return "Changed the scene" }
+    let added: Vec<str> = []
+    let gone: Vec<str> = []
+    let other: Vec<str> = []
+    let aside: Vec<str> = []
+    for c in make {
+        if c.path.is_empty() { return "Wrote the scene" }
+        let top = c.path[0].clone()
+        let what = if top == "objects" && c.path.len() > 1 { said(c.path[1]) } else if top == "materials" && c.path.len() > 1 { said(c.path[1]) } else if top == "meshes" && c.path.len() > 1 { "the shape of ${said(c.path[1])}" } else if top == "camera" { "the camera" } else if top == "environment" { "the light" } else if top == "animate" { "the movement" } else { "the scene" }
+        if top == "objects" && c.path.len() == 2 && c.text is .None { put_once(mut gone, what) } else if top == "objects" && c.path.len() == 2 && object_index(doc, c.path[1]) is .None { put_once(mut added, what) } else if top == "materials" || top == "meshes" { put_once(mut aside, what) } else { put_once(mut other, what) }
+    }
+    // A material that comes along with a thing needs no word of its own.
+    if added.len() > 0 { return if other.is_empty() { "Added ${counted(added)}" } else { "Added ${counted(added)}, changed ${counted(other)}" } }
+    if gone.len() > 0 && other.is_empty() { return "Deleted ${counted(gone)}" }
+    for x in aside { if other.is_empty() || !x.starts_with("the ") { put_once(mut other, x) } }
+    "Changed ${counted(other)}"
+}
+
+priv fn put_once(mut v: Vec<str>, x: str) { if position_of(v, x) is .None { v.push(x.clone()) } }
+
+/// What it is doing right now, in a few words.
+priv fn doing_said(tool: str, with: std.json.Value) -> str {
+    if tool == "look" { "Looking" } else if tool == "compare" { "Comparing" } else if tool == "check" { "Checking the movement" } else if tool == "light" { "Following the light" } else if tool == "listen" { "Listening" } else if tool == "change" { "Changing the scene" } else if tool == "scene" { "Reading the scene" } else if tool == "guide" { "Reading the guide" } else if tool == "ask" { "Asking" } else if tool == "inspect" { "Checking ${said(words_in(child(with, "name")))}" } else { "Thinking" }
+}
+
+/// Where a program is, or nothing if that isn't obvious. An app that wasn't started from a terminal doesn't know where
+/// the person keeps theirs, but their shell does, and the window asks that.
+pub fn program_of(name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let places: Vec<str> = [p.clone() for p in (std.sys.Env.var("PATH") ?? "").split(":")]
+    for p in [".local/bin", ".claude/local", ".bun/bin", ".npm-global/bin", ".volta/bin", ".cargo/bin"] { places.push(std.path.join(home, p)) }
+    for p in ["/opt/homebrew/bin", "/usr/local/bin"] { places.push(p.clone()) }
+    for p in places { if !p.is_empty() && (std.sys.Fs.exists(std.path.join(p, name)) ?? false) { return std.path.join(p, name) } }
+    ""
+}
+
+/// The command that starts an agent on this scene, or goes on with a conversation. Claude Code gets the pictures along
+/// with the words.
+pub fn command_of(who: u64, me: str, scene: str, box: str, session: str, pictures: [str], think: Chosen) -> Vec<str> {
+    if who == 1 {
+        let out: Vec<str> = if session.is_empty() { ["exec"] } else { ["exec", "resume"] }
+        for x in ["--json", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules"] { out.push(x.clone()) }
+        for x in ["shell_tool", "unified_exec", "plugins", "apps", "hooks", "image_generation", "browser_use", "computer_use", "multi_agent", "view_image"] {
+            out.push("--disable")
+            out.push(x.clone())
+        }
+        for x in ["sandbox_mode=\"read-only\"", "approval_policy=\"never\"", "web_search=\"disabled\"", "mcp_servers.kiln.command=${quote(me)}", "mcp_servers.kiln.args=[\"mcp\", ${quote(scene)}, ${quote(box)}]", "mcp_servers.kiln.default_tools_approval_mode=\"approve\"", "model_reasoning_summary=\"detailed\"", "developer_instructions=${quote(MATE)}"] {
+            out.push("-c")
+            out.push(x.clone())
+        }
+        if !think.model.is_empty() { out.push("--model=${think.model}") }
+        if !think.effort.is_empty() {
+            out.push("-c")
+            out.push("model_reasoning_effort=${quote(think.effort)}")
+        }
+        for p in pictures { out.push("--image=$p") }
+        if !session.is_empty() { out.push(session.clone()) }
+        out.push("-")
+        return out
+    }
+    let server = "{\"mcpServers\": {\"kiln\": {\"command\": ${quote(me)}, \"args\": [\"mcp\", ${quote(scene)}, ${quote(box)}]}}}"
+    let out: Vec<str> = ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--settings", "{\"showThinkingSummaries\": true}", "--tools", "", "--strict-mcp-config", "--mcp-config", server, "--allowedTools", "mcp__kiln", "--setting-sources", "", "--disable-slash-commands", "--no-chrome", "--system-prompt", MATE]
+    if !think.model.is_empty() { for x in ["--model", think.model.clone()] { out.push(x.clone()) } }
+    if !think.effort.is_empty() { for x in ["--effort", think.effort.clone()] { out.push(x.clone()) } }
+    if pictures.len() > 0 { for x in ["--input-format", "stream-json"] { out.push(x.clone()) } }
+    if !session.is_empty() {
+        out.push("--resume")
+        out.push(session.clone())
+    }
+    out
+}
+
+/// What the agent should know along with the words: what is touched, from where the person looks, and what they did.
+priv fn Showing.around(s: Showing, now: u64) -> str {
+    let out: Vec<str> = []
+    if s.touch is .Some(t) { out.push("They have touched ${quote(t.name)}${if t.inside && !t.part.is_empty() { ", and in it the ${if t.bones { "bone" } else if s.has_parts_out() { "part" } else if s.has_pieces_out() { "piece" } else { "shape" }} ${quote(t.part)}" } else { "" }}.") }
+    if s.pencil.held { out.push("They are drawing with the pencil${if s.pencil.into.is_empty() { "" } else { ", into ${quote(s.pencil.into)}" }}.") }
+    if s.own is .Some(_) {
+        let v = s.view(now)
+        out.push("They look from ${v.as_shot()}, not through the scene's camera.")
+    }
+    if s.circle is .Some(c) { out.push(c.told.clone()) }
+    if s.asked.len() > 0 { out.push("Your question ${std.text.join(["“${q.text}”" for q in s.asked], " and ")} is still open. If this answers it, take it back.") }
+    if s.news.len() > 0 { out.push("By hand since you last spoke: ${std.text.join(s.news, "; ")}.") }
+    if out.is_empty() { "" } else { "\n\n[${std.text.join(out, " ")}]" }
+}
+
+pub fn Home.name(d: Home) -> str { AGENTS[std.num.min(d.talk.who, 1)].0.clone() }
+pub fn Home.talk_file(d: Home, path: str) -> str { std.path.join(d.memory, "Talks/${std.hash.fnv1a(std.bytes.of_str(path))}.json") }
+/// Where words wait for an agent that is at work.
+priv fn Home.box(d: Home) -> str { "${d.talk_file(d.path)}.mail" }
+
+/// Shows the conversation as it is now.
+pub fn Home.show_talk(mut d: Home, s: Showing) needs { Window } {
+    d.about = s.meant()
+    let rows: Vec<str> = [std.json.encode(r) for r in d.talk.rows]
+    Window.talk(std.bytes.of_str("{\"who\": ${d.talk.who}, \"agents\": [${std.text.join([quote(a.0) for a in AGENTS], ", ")}], \"busy\": ${d.busy}, \"doing\": ${quote(d.doing)}, \"about\": ${quote(if d.about.is_empty() { "" } else { said(d.about) })}, \"circled\": ${s.circle is .Some(_)}, \"compare\": ${!d.busy && s.has_before()}, \"think\": ${d.roster.shown(d.talk.who, d.choices[d.talk.who])}, \"live\": {\"who\": ${quote(d.live_of)}, \"text\": ${quote(d.live)}}, \"rows\": [${std.text.join(rows, ", ")}]}"))
+}
+
+/// What "this" is right now: what was circled, or else what is touched.
+priv fn Showing.meant(s: Showing) -> str {
+    if s.circle is .Some(c) {
+        let all: Vec<str> = [said(n) for n in c.names]
+        return if all.is_empty() { "A place" } else { counted(all) }
+    }
+    if s.touch is .Some(t) { t.name.clone() } else { "" }
+}
+
+/// Whether something is different since they last asked the agent for anything.
+pub fn Showing.has_before(s: Showing) -> bool {
+    let .Some(b) = s.asked_before else { return false }
+    // What an answer would do is only shown.
+    if s.peeked is .Some(p) { b.1 != p.was } else { b.1 != s.written }
+}
+pub fn Home.before_file(d: Home, path: str) -> str { "${d.talk_file(path)}.before" }
+
+pub fn Home.add_row(mut d: Home, who: str, text: str) { d.add_full_row(Row { who: who.clone(), text: text.trim() }) }
+
+priv fn Home.add_full_row(mut d: Home, move r: Row) {
+    if r.text.is_empty() && r.pictures.is_empty() { return }
+    // Some read the scene again and again. Once is enough to know.
+    let n = d.talk.rows.len()
+    if n > 0 && r.who == "step" && r.more.is_empty() && r.pictures.is_empty() && d.talk.rows[n - 1].who == "step" && d.talk.rows[n - 1].text == r.text { return }
+    d.talk.rows.push(move r)
+    if d.talk.rows.len() > MOST_ROWS { let _ = d.talk.rows.remove(0) catch { std.NotFound { .. } => return } }
+}
+
+pub fn Home.keep_talk(d: Home) needs { std.sys.Fs } {
+    if d.talk.rows.is_empty() { std.sys.Fs.remove(d.talk_file(d.path)) catch { std.sys.IoError { .. } => {} } } else { std.sys.Fs.write(d.talk_file(d.path), std.bytes.of_str(std.json.encode(d.talk))) catch { std.sys.IoError { .. } => {} } }
+}
+
+/// What was said about this scene before. A new one goes on with whoever was asked last.
+pub fn Home.find_talk(mut d: Home, mut s: Showing) needs { Window, std.sys.Fs } {
+    let who = d.talk.who
+    d.talk = try {
+        let t: Talk = std.json.decode(std.text.from_utf8_lossy(std.sys.Fs.read(d.talk_file(d.path))?))?
+        if t.sessions.len() == 2 && t.who < 2 { move t } else { Talk { who } }
+    } catch { _ => Talk { who } }
+    d.calls = []
+    d.live = ""
+    d.over = false
+    d.busy = !d.talk.job.is_empty()
+    d.doing = if d.busy { "Thinking" } else { "" }
+    d.office.listen(d.talk.job, d.talk.heard)
+    s.asked_before = try {
+        let b: Vec<str> = std.json.decode(std.text.from_utf8_lossy(std.sys.Fs.read(d.before_file(d.path))?))?
+        if b.len() == 2 { .Some((b[0].clone(), b[1].clone())) } else { .None }
+    } catch { _ => .None }
+    d.show_questions(mut s, 0)
+    if d.busy {
+        d.office.eager = true
+        let asked = ""
+        for r in d.talk.rows { if r.who == "you" { asked = r.text.clone() } }
+        s.welcome_guest(asked)
+    }
+}
+
+priv fn short_quote(words: str) -> str {
+    let short = words.replace("\n", " ")
+    if short.len() > 34 { short = "${short[..std.text.floor_char_boundary(short, 32)].trim()}…" }
+    "“$short”"
+}
+
+/// From now on, what changes in the file is what an agent does because someone said this.
+priv fn Showing.welcome_guest(mut s: Showing, words: str) {
+    s.guest = short_quote(words)
+    s.guest_turn += 1
+}
+
+/// Sends the words to the agent, or leaves them for it if it is at work. The first lines are the files of that many
+/// pictures.
+pub fn Home.speak(mut d: Home, mut s: Showing, a: Args, words: str, pictures: u64, now: u64) needs { Window, std.sys.Fs } {
+    let lines: Vec<str> = [l.clone() for l in words.split("\n")]
+    let n = std.num.min(pictures, lines.len())
+    let mine: Vec<str> = []
+    for p in lines[..n] {
+        // Kept as long as the conversation is.
+        try {
+            let b = std.sys.Fs.read(p)?
+            let folder = std.path.join(d.memory, "Talks/Given")
+            std.sys.Fs.make_dir_all(folder)?
+            let to = "$folder/${digest_of(b, 16)}${if is_jpeg(b) { ".jpg" } else { ".png" }}"
+            std.sys.Fs.write(to, b)?
+            std.sys.Fs.remove(p)?
+            mine.push(to)
+        } catch { std.sys.IoError { .. } => Window.note(std.bytes.of_str("The picture can't be read")) }
+    }
+    let t = std.text.join(lines[n..].to_vec(), "\n").trim()
+    if !t.is_empty() || mine.len() > 0 { d.say_as(mut s, a, t, if t.is_empty() { "Look at this." } else { t }, mine, now) }
+}
+
+/// Sends `t` to the agent, while the conversation has it as `shown`.
+pub fn Home.say_as(mut d: Home, mut s: Showing, a: Args, shown: str, t: str, pictures: [str], now: u64) needs { Window, std.sys.Fs } {
+    d.add_full_row(Row { who: "you", text: shown.trim(), pictures: pictures.to_vec() })
+    if d.busy {
+        let before = try { std.text.from_utf8_lossy(std.sys.Fs.read(d.box())?) } catch { std.sys.IoError { .. } => "" }
+        let more = mail_with("$t${s.around(now)}", pictures)
+        std.sys.Fs.write(d.box(), std.bytes.of_str(if before.is_empty() { more } else { "$before\n$more" })) catch { std.sys.IoError { .. } => {} }
+        s.news.clear()
+    } else { d.begin(mut s, a, if shown.trim().is_empty() { t } else { shown }, t, pictures, now) }
+    // It has heard about that now.
+    if s.circle is .Some(_) { s.set_circling(false) }
+    d.show_talk(s)
+    d.keep_talk()
+}
+
+priv fn Home.begin(mut d: Home, mut s: Showing, a: Args, shown: str, words: str, pictures: [str], now: u64) needs { Window, std.sys.Fs } {
+    let command = AGENTS[std.num.min(d.talk.who, 1)].1
+    try {
+        // There has to be a file to work on, and a folder where the agent finds nothing else.
+        if !std.sys.Fs.exists(d.path)? {
+            std.sys.Fs.make_dir_all(folder_of(d.path))?
+            std.sys.Fs.write(d.path, std.bytes.of_str(s.written))?
+            if s.sources.len() > 0 { s.sources[0] = source(d.path) }
+        }
+        let desk = std.path.join(d.memory, "Desk")
+        std.sys.Fs.make_dir_all(desk)?
+        std.sys.Fs.remove(d.box()) catch { std.sys.IoError { .. } => {} }
+        let args = command_of(d.talk.who, d.me, d.path, d.box(), d.talk.sessions[d.talk.who], pictures, d.roster.told(d.talk.who, d.choices[d.talk.who]))
+        // The moment makes it another job, even if they say the same words again.
+        let recipe = "{\"kind\": \"agent\", \"name\": ${quote(d.name())}, \"scene\": ${quote(d.path)}, \"moment\": $now, \"program\": ${quote(d.programs[std.num.min(d.talk.who, 1)])}, \"command\": ${quote(command)}, \"args\": [${std.text.join([quote(x) for x in args], ", ")}], \"input\": ${quote("$words${s.around(now)}")}, \"pictures\": [${std.text.join([quote(p) for p in (if d.talk.who == 0 { pictures.to_vec() } else { [] })], ", ")}], \"seen\": ${quote(std.path.join(d.memory, "Talks/Seen"))}, \"folder\": ${quote(desk)}}"
+        d.talk.job = job_of(recipe)
+        d.talk.heard = 0
+        d.office.ask("{\"want\": $recipe}")
+        d.office.listen(d.talk.job, 0)
+        // To compare with later, also after the window was closed.
+        s.asked_before = .Some((short_quote(shown), s.written.clone()))
+        std.sys.Fs.write(d.before_file(d.path), std.bytes.of_str("[${quote(short_quote(shown))}, ${quote(s.written)}]"))?
+    } catch { std.sys.IoError { path, .. } => {
+        d.add_row("wrong", "$path can't be used")
+        return
+    } }
+    s.news.clear()
+    d.busy = true
+    d.over = false
+    d.doing = "Thinking"
+    d.calls = []
+    d.live = ""
+    s.welcome_guest(shown)
+}
+
+/// Takes in a line from the agent's program.
+pub fn Home.hear(mut d: Home, mut s: Showing, line: str) needs { Window } {
+    if !d.busy { return }
+    for n in news_in(d.talk.who, line) {
+        match n {
+            .Session { id } => { if !id.is_empty() { d.talk.sessions[d.talk.who] = id.clone() } }
+            .Piece { kind, text } => {
+                if kind == "tool" {
+                    d.live = ""
+                    d.doing = doing_said(text, .Null)
+                } else {
+                    d.live = if d.live_of == kind { "${d.live}$text" } else { text.clone() }
+                    d.live_of = kind.clone()
+                    continue
+                }
+            }
+            .Words { text } => {
+                d.live = ""
+                d.add_row("mate", text)
+            }
+            .Thought { text } => {
+                d.live = ""
+                d.add_row("thought", text)
+            }
+            .Uses { id, tool, with } => {
+                d.doing = doing_said(tool, with)
+                d.calls.push(Call { id: id.clone(), tool: tool.clone(), did: if tool == "change" { change_said(with, s.plain) } else { "" }, given: given_told(tool, with, s.written), with: with.clone() })
+            }
+            .Used { id, ok, reply, pictures } => {
+                d.doing = "Thinking"
+                let mine: Option<u64> = .None
+                for i in 0..d.calls.len() { if d.calls[i].id == id { mine = .Some(i) } }
+                if mine is .Some(i) {
+                    let c = d.calls.remove(i) catch { std.NotFound { .. } => continue }
+                    if c.tool == "ask" && ok { d.take_question(mut s, c.with.clone()) } else {
+                        let back = answer_told(c.tool, ok, reply)
+                        let more = if back.is_empty() { c.given.clone() } else if c.given.is_empty() { "Kiln: $back" } else { "${c.given}\n\nKiln: $back" }
+                        d.add_full_row(Row { who: if !ok { "failed" } else if c.tool == "change" { "did" } else { "step" }, text: step_told(c.tool, c.with, ok, c.did), more, pictures: pictures.clone() })
+                    }
+                }
+            }
+            .Over { problem } => {
+                d.over = true
+                d.live = ""
+                if !problem.is_empty() { d.add_row("wrong", d.advice(problem)) }
+            }
+        }
+        d.unshown = true
+    }
+}
+
+/// Shows what was heard since the last time. Gives whether that was more than pieces.
+pub fn Home.show_heard(mut d: Home, s: Showing) -> bool needs { Window } {
+    let whole = d.unshown
+    if whole { d.show_talk(s) } else { Window.live(std.bytes.of_str(d.live_of), std.bytes.of_str(d.live)) }
+    d.unshown = false
+    whole
+}
+
+/// A problem, and what helps if that is known.
+priv fn Home.advice(d: Home, problem: str) -> str {
+    let signs: [str; 7] = ["/login", "Log in", "log in", "ogged in", "API key", "401", "nauthorized"]
+    let out = false
+    for x in signs { if problem.contains(x) { out = true } }
+    if out { return "${d.name()} isn't signed in. Open Terminal, run `${if d.talk.who == 1 { "codex login" } else { "claude auth login" }}`, and try again." }
+    problem.clone()
+}
+
+/// The agent's program has ended, with this as the last it had to say about problems.
+pub fn Home.ended(mut d: Home, mut s: Showing, a: Args, job: Card, now: u64) needs { Window, std.sys.Fs } {
+    if !d.busy { return }
+    d.busy = false
+    d.doing = ""
+    // What it was about to say when it was stopped.
+    if d.live_of == "mate" { d.add_row("mate", d.live) }
+    d.live = ""
+    d.office.ask("{\"forget\": ${quote(d.talk.job)}}")
+    d.talk.job = ""
+    d.talk.heard = 0
+    let stopped = job.state == "stopped"
+    let words = job.why.clone()
+    if words.contains(ABSENT) { d.add_row("wrong", "${d.name()} isn't on this computer. Install it, sign in once in Terminal, and try again.") } else if stopped { d.add_row("stop", "Stopped") } else if !d.over { d.add_row("wrong", d.advice(if words.trim().is_empty() { "${d.name()} stopped without an answer." } else { words.trim() })) }
+    // What came too late for it is the next thing to do.
+    let left = mail(d.box())
+    if !left.is_empty() && !stopped && d.over { 
+        let (words, pictures) = parted_mail(left)
+        d.begin(mut s, a, words, words, pictures, now)
+    }
+    d.show_talk(s)
+    d.keep_talk()
+}
+
+/// Looks after what changed on the side: what is touched, and an agent that has left.
+pub fn Home.follow(mut d: Home, mut s: Showing, a: Args, now: u64) needs { Window, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if !d.busy && !s.guest.is_empty() && s.pull is .None && s.trial is .None {
+        // Its last change may not have been seen yet.
+        s.looked = 0
+        s.follow_files(a, now)
+        s.guest = ""
+    }
+    if s.meant() != d.about || s.has_before() != d.differs {
+        d.differs = s.has_before()
+        d.show_talk(s)
+    }
+}
+
+/// What someone wants from the agent, or it from them.
+pub fn Home.converse(mut d: Home, mut s: Showing, a: Args, e: Deed, words: str, now: u64) needs { Window, std.sys.Fs } {
+    if e.kind == SAY { d.speak(mut s, a, words, e.held.to_u64(), now) } else if e.kind == STOP {
+        if d.busy {
+            d.doing = "Stopping"
+            d.steer(0, d.talk.job)
+            d.show_talk(s)
+        }
+    } else if e.kind == MODEL || e.kind == EFFORT {
+        d.choose(e.kind, words)
+        if d.busy { Window.note(std.bytes.of_str("That goes for your next message")) }
+        d.show_talk(s)
+    } else if d.busy { Window.note(std.bytes.of_str("${d.name()} is still working")) } else if e.kind == WHO && e.held < 2 {
+        d.talk.who = e.held.to_u64()
+        d.show_talk(s)
+        d.keep_talk()
+    } else if e.kind == FRESH {
+        for r in d.talk.rows { for p in r.pictures { std.sys.Fs.remove(p) catch { std.sys.IoError { .. } => {} } } }
+        d.talk = Talk { who: d.talk.who }
+        d.show_questions(mut s, 0)
+        d.show_talk(s)
+        d.keep_talk()
+    }
+}

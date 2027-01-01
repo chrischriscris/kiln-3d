@@ -1,0 +1,106 @@
+/// What `kiln compare` finds out from a photo.
+namespace kiln
+
+/// An egg with a stick out of its right side, so that it isn't the same mirrored.
+priv fn egg(side: u64, x: f32, y: f32, wide: f32, tall: f32) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for i in 0..side * side {
+        let (u, v) = (((i % side).to_f32() - x) / wide, ((i / side).to_f32() - y) / tall)
+        out.push(u * u + v * v < 1.0 || (u > 0.0 && u < 1.5 && v.abs() < 0.2))
+    }
+    move out
+}
+priv fn egg_outline(side: u64, x: f32, y: f32, wide: f32, tall: f32) -> Outline { outlined(egg(side, x, y, wide, tall), side, side) }
+
+test "photo: the same outline matches wherever and however large it is" {
+    let g = goal_of(egg_outline(300, 140.0, 150.0, 80.0, 60.0))
+    let same = g.fit(egg_outline(160, 40.0, 100.0, 20.0, 15.0)).0
+    assert same > 0.93
+    let o = egg_outline(200, 80.0, 100.0, 60.0, 30.0)
+    assert g.fit(o).0 < 0.85
+    // Half as tall for its width is a third wider for its height, twice over.
+    assert (g.wider(o) - 0.5).abs() < 0.05
+    let mirrored: Vec<bool> = []
+    let e = egg(160, 70.0, 80.0, 40.0, 30.0)
+    for i in 0u64..160 * 160 { mirrored.push(e[i / 160 * 160 + 159 - i % 160]) }
+    assert g.fit(outlined(mirrored, 160, 160)).0 < 0.95
+}
+
+test "photo: what the photo cuts off doesn't count" {
+    // Its right half isn't in the photo.
+    let g = goal_of(egg_outline(200, 199.0, 100.0, 70.0, 50.0))
+    assert g.cut[2] && !g.cut[0] && !g.cut[1] && !g.cut[3]
+    assert g.fit(egg_outline(200, 90.0, 100.0, 56.0, 40.0)).0 > 0.93
+}
+
+test "photo: holes are a part of it" {
+    let ring: Vec<bool> = []
+    for i in 0u64..50 * 50 {
+        let (x, y) = (i % 50, i / 50)
+        ring.push(x >= 10 && x < 40 && y >= 10 && y < 40 && !(x >= 20 && x < 30 && y >= 20 && y < 30))
+    }
+    let o = outlined(ring, 50, 50)
+    assert o.area == 900 && o.box == (10u64, 10u64, 40u64, 40u64)
+}
+
+priv fn in_front_of(solid: [bool], back: [u8; 4]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in solid { for k in 0u64..4 { out.push(if x { ([200u8, 60, 40, 255])[k] } else { back[k] }) } }
+    move out
+}
+
+test "photo: a plain background and a see-through one need no Mac" {
+    let e = egg(120, 50.0, 60.0, 30.0, 25.0)
+    let real = outlined(e, 120, 120).area
+    for back in [[250u8, 250, 250, 255], [0u8, 0, 0, 0]] {
+        let o = plainly_cut(in_front_of(e, back), 120, 120) ?? outlined([], 0, 0)
+        assert o.area == real
+    }
+    // Stripes are no plain background.
+    let px = in_front_of(e, [250, 250, 250, 255])
+    for i in 0u64..120 * 120 { if !e[i] && i % 120 / 10 % 2 == 0 { px[i * 4] = 20 } }
+    assert plainly_cut(px, 120, 120) is .None
+}
+
+test "photo: cameras say how they were held" {
+    let head: Vec<u8> = [0xff, 0xd8, 0xff, 0xe1, 0, 34, 0x45, 0x78, 0x69, 0x66, 0, 0]
+    let little: Vec<u8> = [0x49, 0x49, 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0]
+    let big: Vec<u8> = [0x4d, 0x4d, 0, 42, 0, 0, 0, 8, 0, 1, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, 8, 0, 0, 0, 0, 0, 0]
+    let a = head.clone()
+    for x in little { a.push(x) }
+    let b = head.clone()
+    for x in big { b.push(x) }
+    assert photo_turn(a) == 6 && photo_turn(b) == 8 && photo_turn(head) == 1 && photo_turn([0x89, 0x50]) == 1
+    // Two pixels beside each other, held upright: the left one ends up at the top.
+    let s = turned_right([1, 1, 1, 255, 2, 2, 2, 255], 2, 1, 6)
+    assert s.w == 1 && s.h == 2 && s.px[0] == 1 && s.px[4] == 2
+    assert turned_right([1, 1, 1, 255, 2, 2, 2, 255], 2, 1, 8).px[0] == 2
+}
+
+/// Something that looks different from everywhere, with its colours where one can tell its front.
+const LOPSIDED: str = r##"{"materials": {"a": {"color": "#d8b030"}, "b": {"color": "#c03010"}}, "objects": [
+    {"name": "body", "shape": "sphere", "material": "a", "scale": [0.6, 1, 0.5]}, {"name": "head", "shape": "sphere", "material": "a", "position": [0, -0.35, 0.45], "scale": 0.45},
+    {"name": "beak", "shape": "cone", "material": "b", "position": [0, -0.65, 0.4], "rotation": [90, 0, 0], "scale": [0.2, 0.2, 0.3]}, {"name": "wing", "shape": "box", "material": "b", "position": [0.35, 0.2, 0.1], "scale": [0.3, 0.4, 0.1]}]}"##
+
+test "photo: the camera is found" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Gpu, std.tasks.PoolTasks } { finds_camera(Angle { around: 52.0, above: 12.0, fov: 30.0 })? }
+}
+
+test "photo: the camera is found behind it and higher up, with a wide lens" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Gpu, std.tasks.PoolTasks } { finds_camera(Angle { around: -110.0, above: 33.0, fov: 50.0 })? }
+}
+
+priv fn finds_camera(real: Angle) needs { Gpu, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { Issue, Invalid, BadMesh, std.sys.IoError, GpuError } {
+    let st = Stage {}
+    let script = open_script(parse(LOPSIDED)?, ".", mut st.library)?
+    let s = script.at(0.0)
+    let w = st.pose(s)?
+    open_gpu()?
+    st.send(w)?
+    let j = Job { script: move script, framing: .None, width: 400, height: 400, quality: .Draft, raw: false, colors: .Some([]) }
+    j.view = .Some(w.seen_from(s.camera, real))
+    let p = st.take(j, 0.0)?
+    let g = goal_of(outline_from([x.object != NOTHING for x in p.first], 400, 400))
+    let found = g.cameras(Sided { px: move p.pixels, w: 400, h: 400 }, mut st, w, s, j, 0.0)?
+    assert found[0].match_ > 0.96 && found[0].at.apart(real) < 8.0
+}

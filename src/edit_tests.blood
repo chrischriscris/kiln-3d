@@ -1,0 +1,91 @@
+/// Edits to scene text: what changes, and that nothing else does.
+namespace kiln
+
+const NEAT: str = "{\n  \"materials\": {\n    \"clay\": {\"color\": \"#c4512d\", \"roughness\": 0.50}\n  },\n  \"objects\": [\n    {\"name\": \"cup\", \"shape\": \"box\",  \"position\": [0, 0, 1]},\n    {\"name\": \"b.a\", \"shape\": \"box\"}\n  ]\n}\n"
+
+priv fn set(move path: Vec<str>, text: str) -> Change { Change { path: move path, text: .Some(text.clone()) } }
+priv fn drop(move path: Vec<str>) -> Change { Change { path: move path, text: .None } }
+/// The new text, after making sure that taking it back gives the old one.
+priv fn there_and_back(s: str, move c: Change) -> str fails { Issue } {
+    let (now, back) = edited(s, [move c])?
+    let _ = parse(now)?
+    let again = edited(now, back)?.0
+    assert again == s
+    now
+}
+
+test "edit: only the value changes" {
+    assert there_and_back(NEAT, set(["objects", "cup", "position"], "[1, 2, 3]"))? == NEAT.replace("[0, 0, 1]", "[1, 2, 3]")
+    assert there_and_back(NEAT, set(["objects", "0", "position"], "[1, 2, 3]"))? == NEAT.replace("[0, 0, 1]", "[1, 2, 3]")
+    assert there_and_back(NEAT, set(["materials", "clay", "roughness"], "0.1"))? == NEAT.replace("0.50", "0.1")
+    assert there_and_back(NEAT, set([], "{}"))? == "{}\n"
+}
+
+test "edit: new things are written like their neighbours" {
+    assert there_and_back(NEAT, set(["objects", "b.a", "scale"], "2"))? == NEAT.replace("\"b.a\", \"shape\": \"box\"", "\"b.a\", \"shape\": \"box\", \"scale\": 2")
+    assert there_and_back(NEAT, set(["materials", "tin"], "{}"))? == NEAT.replace("0.50}\n", "0.50},\n    \"tin\": {}\n")
+    assert there_and_back(NEAT, Change { path: ["objects", "new"], text: .Some("{\"name\": \"new\"}"), at: .Some(1) })? == NEAT.replace("1]},\n", "1]},\n    {\"name\": \"new\"},\n")
+    assert there_and_back(NEAT, Change { path: ["objects", "new"], text: .Some("{\"name\": \"new\"}"), at: .Some(0) })? == NEAT.replace("[\n    {", "[\n    {\"name\": \"new\"},\n    {")
+    assert there_and_back(NEAT, set(["animate", "objects.cup.position", "0s"], "1"))?.contains("\n  ],\n  \"animate\": {\"objects.cup.position\": {\"0s\": 1}}\n}")
+    assert there_and_back("{}", set(["a", "b"], "1"))? == "{\"a\": {\"b\": 1}}"
+    assert there_and_back("{\"a\":[]}", set(["a", "x"], "{\"name\":\"x\"}"))? == "{\"a\":[{\"name\":\"x\"}]}"
+}
+
+test "edit: taking out leaves no comma behind" {
+    assert there_and_back(NEAT, drop(["objects", "cup"]))? == NEAT.replace("{\"name\": \"cup\", \"shape\": \"box\",  \"position\": [0, 0, 1]},\n    ", "")
+    assert there_and_back(NEAT, drop(["objects", "b.a"]))? == NEAT.replace(",\n    {\"name\": \"b.a\", \"shape\": \"box\"}", "")
+    assert edited(NEAT, [drop(["objects", "cup", "shape"])])?.0 == NEAT.replace(" \"shape\": \"box\",  \"pos", "  \"pos")
+    assert edited(NEAT, [drop(["materials", "clay"])])?.0.contains("\"materials\": {},")
+    assert edited(NEAT, [drop(["objects", "cup", "scale"])])?.0 == NEAT
+}
+
+test "edit: strings may hold anything" {
+    let odd = "{\"a\\\"}\": \"]\\\\\", \"b\": {\"}\": [1, \"{,\"]}, \"c\" : -1.5e3 }"
+    assert there_and_back(odd, set(["c"], "2"))? == odd.replace("-1.5e3", "2")
+    assert there_and_back(odd, set(["a\"}"], "2"))? == odd.replace("\"]\\\\\"", "2")
+    assert there_and_back(odd, set(["b", "}", "1"], "2"))? == odd.replace("\"{,\"", "2")
+}
+
+test "edit: several changes come undone in the other order" {
+    let all = [set(["materials", "cup clay"], "{}"), set(["objects", "cup", "material"], "\"cup clay\""), drop(["objects", "b.a"]), set(["materials", "cup clay", "color"], "\"#000000\"")]
+    let (now, back) = edited(NEAT, all)?
+    assert back.len() == 4 && parse(now)? != parse(NEAT)?
+    assert edited(now, back)?.0 == NEAT
+}
+
+test "edit: what can't be done says so" {
+    let said = try { edited(NEAT, [set(["objects", "nobody", "scale"], "1")])?.0 } catch { Issue { message, .. } => message.clone() }
+    assert said.contains("\"nobody\"")
+}
+
+test "edit: text and document agree on every place" {
+    let text = surfaces_scene()
+    let doc = parse(text)?
+    let paths: Vec<Vec<str>> = []
+    for m in keys_of(child(doc, "materials")) { for f in ["color", "roughness"] { paths.push(["materials", m.clone(), f.clone()]) } }
+    for i in 0..child(doc, "objects").len() { for f in ["position", "scale"] { paths.push(["objects", "$i", f.clone()]) } }
+    for p in paths {
+        let now = edited(text, [set(p.clone(), "0.123")])?.0
+        // Keys that weren't there yet come last in both.
+        assert parse(now)? == patched(doc, [Patch { path: p.clone(), text: "0.123" }])?
+    }
+}
+
+test "edit: the way back leaves alone what else was done" {
+    let (now, _) = edited(NEAT, [set(["objects", "cup", "shape"], "\"cone\""), drop(["objects", "b.a"]), set(["materials", "blue"], "{\"color\": \"#0000ff\"}")])?
+    let back = way_back(now, NEAT)
+    assert back.len() == 3 && same_value(parse(edited(now, back)?.0)?, parse(NEAT)?)
+    // Someone else adds a thing before it is used.
+    let (more, _) = edited(now, [set(["objects", "new"], "{\"name\": \"new\", \"shape\": \"box\"}")])?
+    let then = parse(edited(more, back)?.0)?
+    assert object_index(then, "new") is .Some(_) && object_index(then, "b.a") is .Some(_) && child(child(then, "materials"), "blue").is_null()
+    assert way_back(NEAT, NEAT).is_empty()
+    // What can't be read is put back as a whole.
+    assert way_back("{", NEAT).len() == 1
+}
+
+test "edit: another name can be taken back, along with what came before" {
+    let was = "{\"objects\": [{\"name\": \"cup\", \"shape\": \"box\"}]}"
+    let (now, back) = edited(was, [change(["objects", "cup", "scale"], "2"), change(["objects", "cup", "name"], "\"mug\"")])?
+    assert now.contains("\"mug\"") && edited(now, back)?.0 == was
+}

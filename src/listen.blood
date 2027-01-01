@@ -1,0 +1,339 @@
+/// `kiln listen`: what a scene sounds like, in words and numbers, for those who can't hear it: what plays when, how loud
+/// all of it is, what drowns in what, and what is cut off.
+namespace kiln
+
+/// Pieces of 50 ms, of which loudness is told.
+priv const SHRED: u64 = 2400
+/// How much weaker than all the rest at the same height something is that nobody hears any more, in decibels.
+priv const DROWNED: f32 = 14.0
+/// What is quieter than this is as good as silent.
+priv const SILENT: f32 = -60.0
+
+/// Colours of the lines in a picture of sound.
+priv const LANES: [[u8; 3]; 4] = [[96, 180, 255], [255, 176, 80], [120, 220, 140], [240, 120, 160]]
+
+@derive(std.Json)
+pub struct HeardRow {
+    sound: str
+    /// When it starts, in seconds, the first few times, and how often in all.
+    starts: Vec<f64>, times: u64
+    /// When the last of it is over.
+    ends: f64
+    /// Its loudest 50 ms, in decibels below the most there can be.
+    loudest: f64
+    /// How much of it can be heard beside everything else, in percent.
+    heard: f64
+    /// Of `hits`: what hit what, when and how fast, the loudest first.
+    @std.Json(omit_empty: true)
+    hits: Vec<HeardHit>
+}
+@derive(std.Json)
+pub struct HeardHit { objects: Vec<str>, time: f64, speed: f64 }
+
+@derive(std.Json)
+pub struct ListenReport {
+    ok: bool = true
+    said: Vec<str>
+    /// In seconds.
+    duration: f64
+    /// How loud all of it is on the whole, in LUFS, as films and music are measured.
+    @std.Json(omit_empty: true)
+    loudness: Option<f64>
+    /// The strongest moment, in decibels below the most there can be.
+    @std.Json(omit_empty: true)
+    peak: Option<f64>
+    sounds: Vec<HeardRow>
+    @std.Json(omit_empty: true)
+    file: Option<str> = .None
+    @std.Json(omit_empty: true)
+    picture: Option<str> = .None
+}
+
+// ---- Loudness, as ITU-R BS.1770 has it.
+
+priv struct Weighing { b: [f64; 3], a: [f64; 2], x1: f64 = 0.0, x2: f64 = 0.0, y1: f64 = 0.0, y2: f64 = 0.0 }
+priv fn Weighing.pass(mut s: Weighing, x: f64) -> f64 {
+    let y = s.b[0] * x + s.b[1] * s.x1 + s.b[2] * s.x2 - s.a[0] * s.y1 - s.a[1] * s.y2
+    s.x2 = s.x1
+    s.x1 = x
+    s.y2 = s.y1
+    s.y1 = y
+    y
+}
+
+/// How loud it is on the whole, or nothing if it is silent.
+pub fn loudness(x: [f32]) -> Option<f64> {
+    let piece: u64 = 4800
+    let sums: Vec<f64> = Vec.filled(x.len() / 2 / piece, 0.0)
+    for side in 0u64..2 {
+        let high = Weighing { b: [1.53512485958697, -2.69169618940638, 1.19839281085285], a: [-1.69065929318241, 0.73248077421585] }
+        let low = Weighing { b: [1.0, -2.0, 1.0], a: [-1.99004745483398, 0.99007225036621] }
+        for k in 0..sums.len() {
+            let sum: f64 = 0.0
+            for i in k * piece..(k + 1) * piece {
+                let y = low.pass(high.pass(x[i * 2 + side].to_f64()))
+                sum += y * y
+            }
+            sums[k] += sum / piece.to_f64()
+        }
+    }
+    // Something shorter than one block is all in one.
+    let blocks: Vec<f64> = if sums.len() < 4 {
+        let all: f64 = 0.0
+        for s in sums { all += s }
+        [all / std.num.max(sums.len(), 1).to_f64()]
+    } else { [(sums[k] + sums[k + 1] + sums[k + 2] + sums[k + 3]) / 4.0 for k in 0..sums.len() - 3] }
+    let gate: f64 = -70.0
+    let out: Option<f64> = .None
+    // What is far quieter than the rest doesn't count.
+    for _ in 0u64..2 {
+        let (sum, many) = (0.0f64, 0.0f64)
+        for b in blocks { if b > 0.0 && lufs(b) > gate {
+            sum += b
+            many += 1.0
+        } }
+        if many == 0.0 { return .None }
+        out = .Some(lufs(sum / many))
+        gate = lufs(sum / many) - 10.0
+    }
+    out
+}
+priv fn lufs(x: f64) -> f64 { -0.691 + 10.0 * std.f64.log10(x) }
+
+// ---- What can be heard beside the rest.
+
+/// How much there is of one noise in each piece: deep, in the middle and high.
+priv fn Mix.bands(m: Mix, records: Records, which: u64) -> Vec<[f32; 3]> needs { std.tasks.Tasks } {
+    let pieces: Vec<u64> = [i for i in 0..(m.long + SHRED - 1) / SHRED]
+    let own: Vec<(u64, u64)> = [(p.start, p.start + p.long) for p in m.plays if p.noise == which]
+    std.tasks.par_map_dynamic(pieces, 64) { i =>
+        let from_ = i * SHRED
+        let plays = false
+        for o in own { if o.0 < from_ + SHRED && o.1 > from_ { plays = true } }
+        let sums: [f32; 3] = [0.0, 0.0, 0.0]
+        if plays {
+            // The filters need a moment to get going.
+            let before = std.num.min(from_, 600)
+            let x: Vec<f32> = Vec.filled((SHRED + before) * 2, 0.0)
+            m.add_up(records, from_ - before, .Some(which), mut x)
+            let (a, b, c, d) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+            for k in 0..SHRED + before {
+                let v = (x[k * 2] + x[k * 2 + 1]) * 0.5
+                let w = (x[k * 2] - x[k * 2 + 1]) * 0.5
+                a += (v - a) * 0.0385
+                b += (a - b) * 0.0385
+                c += (v - c) * 0.32
+                d += (c - d) * 0.32
+                if k >= before {
+                    sums[0] += b * b
+                    sums[1] += (d - b) * (d - b) + w * w
+                    sums[2] += (v - d) * (v - d)
+                }
+            }
+        }
+        [sums[0] / SHRED.to_f32(), sums[1] / SHRED.to_f32(), sums[2] / SHRED.to_f32()]
+    }
+}
+priv fn power(x: [f32; 3]) -> f32 { x[0] + x[1] + x[2] }
+priv fn power_db(x: f32) -> f32 { if x <= 1.0e-12 { -120.0 } else { 10.0 * std.f32.log10(x) } }
+
+priv fn second(t: f64) -> f64 { std.f64.round(t * 100.0) / 100.0 }
+priv fn to_tenth(x: f32) -> f64 { std.f64.round(x.to_f64() * 10.0) / 10.0 }
+priv fn moment_of_play(t: u64) -> f64 { second(t.to_f64() / RATE.to_f64()) }
+
+/// Puts it all into words.
+pub fn Mix.told(m: Mix, records: Records, whole_: [f32], turned: (f32, f64), names: [str]) -> ListenReport needs { std.tasks.Tasks } {
+    let all: Vec<Vec<[f32; 3]>> = [m.bands(records, i) for i in 0..m.noises.len()]
+    let pieces = (m.long + SHRED - 1) / SHRED
+    let sum: Vec<[f32; 3]> = Vec.filled(pieces, [0.0f32; 3])
+    for a in all { for k in 0..pieces { for b in 0u64..3 { sum[k][b] += a[k][b] } } }
+    let said: Vec<str> = []
+    let more: Vec<str> = []
+    let rows: Vec<HeardRow> = []
+    let film = m.long.to_f64() / RATE.to_f64()
+    for i in 0..m.noises.len() {
+        let n = m.noises[i]
+        let called = n.name.clone()
+        let own = [p for p in m.plays if p.noise == i]
+        own.sort_by { a, b => a.start.cmp(b.start) }
+        let late: u64 = 0
+        for l in m.late { if l == i { late += 1 } }
+        if late > 0 { more.push("$called starts ${if own.is_empty() { "" } else { "$late times " }}after the film is over, which is at ${number(second(film))} s") }
+        if own.is_empty() {
+            if n.origin is .Hits { of } { more.push("nothing is heard of $called, because ${if of is .Some(o) { names[o].clone() } else { "nothing" }} ${if of is .Some(_) { "hits nothing" } else { "hits anything" }}") }
+            rows.push(HeardRow { sound: called, starts: [], times: 0, ends: 0.0, loudest: -100.0, heard: 0.0, hits: [] })
+            continue
+        }
+        // How loud, and how much of that is left beside the others.
+        let most: f32 = -120.0
+        let at: u64 = 0
+        let (kept, total) = (0.0f64, 0.0f64)
+        for k in 0..pieces {
+            let p = power(all[i][k])
+            let db = power_db(p)
+            if db > most {
+                most = db
+                at = k
+            }
+        }
+        // Whose fault it is where it drowns.
+        let worst: (f32, u64) = (0.0, at)
+        for k in 0..pieces {
+            let p = power(all[i][k])
+            // The end of something that dies away is meant to be quiet.
+            if power_db(p) < std.f32.max(most - 20.0, SILENT) { continue }
+            total += 1.0
+            let clear = false
+            for b in 0u64..3 {
+                let rest = sum[k][b] - all[i][k][b]
+                // Only the heights that matter for it.
+                if all[i][k][b] * 20.0 > p && power_db(all[i][k][b]) > power_db(rest) - DROWNED { clear = true }
+            }
+            if clear { kept += 1.0 } else {
+                let by = power_db(power(sum[k]) - p) - power_db(p)
+                if by > worst.0 { worst = (by, k) }
+            }
+        }
+        let heard = if total > 0.0 { kept / total } else { 0.0 }
+        if most < SILENT { more.push("$called is as good as silent, at ${number(to_tenth(most))} dB at its loudest: turn up its volume${if n.on is .Some(_) { ", or let it be closer" } else { "" }}") } else if heard < 0.5 {
+            let who: u64 = 0
+            for j in 0..m.noises.len() { if j != i && (who == i || power(all[j][worst.1]) > power(all[who][worst.1])) { who = j } }
+            more.push("$called ${if heard < 0.05 { "can't be heard" } else { "can hardly be heard" }}, because ${m.noises[who].name} is up to ${number(std.f64.round(worst.0.to_f64()))} dB louder, as at ${number(second((worst.1 * SHRED).to_f64() / RATE.to_f64()))} s")
+        }
+        let last = own[0]
+        for p in own { if p.start + p.long > last.start + last.long { last = p } }
+        if last.start + last.long >= m.long && n.fade_out <= 0.0 && !last.loops && !n.goes_on() && ends_loud(all[i], most) { more.push("the end of the film cuts $called off; give it a `fade_out`, or the film a longer render.duration") }
+        let hits: Vec<HeardHit> = []
+        if n.origin is .Hits { .. } {
+            let strong_ = [p for p in own]
+            strong_.sort_by { a, b => b.speed_of.cmp(a.speed_of) }
+            for p in strong_ {
+                // What only rings on into a shot has hit something before it.
+                if p.skip > 0 { continue }
+                if hits.len() >= 8 { break }
+                let t = moment_of_play(p.start)
+                let known = false
+                for h in hits { if (h.time - t).abs() < 0.03 && (h.objects[0] == names[p.who] && h.objects[1] == names[p.whom] || h.objects[1] == names[p.who] && h.objects[0] == names[p.whom]) { known = true } }
+                if !known { hits.push(HeardHit { objects: [names[p.who].clone(), names[p.whom].clone()], time: t, speed: to_tenth(p.speed_of) }) }
+            }
+        }
+        let starts: Vec<f64> = []
+        let struck = n.origin is .Hits { .. }
+        // What a cut has gone through starts with the shot, unless it is the end of a hit.
+        for p in own { if (p.skip == 0 || !struck) && (starts.is_empty() || moment_of_play(p.start) > starts[starts.len() - 1]) { starts.push(moment_of_play(p.start)) } }
+        let times = starts.len()
+        rows.push(HeardRow { sound: called, starts: starts[..std.num.min(times, 12)].to_vec(), times, ends: moment_of_play(last.start + last.long), loudest: to_tenth(most), heard: std.f64.round(heard * 100.0), hits: move hits })
+    }
+    let loud = loudness(whole_)
+    let peak: f32 = 0.0
+    for v in whole_ { peak = std.f32.max(peak, v.abs()) }
+    if m.noises.is_empty() { said.push("this scene has no `sounds`, so it is silent") } else if loud is .Some(l) {
+        let how = if l < -36.0 { "very quiet" } else if l < -26.0 { "quiet" } else if l < -13.0 { "about as loud as films and videos are" } else if l < -9.0 { "loud" } else { "very loud" }
+        said.push("it is $how on the whole, at ${number(std.f64.round(l))} LUFS")
+    } else { said.push("it is silent") }
+    if turned.0 < 0.55 { said.push("at ${number(second(turned.1))} s it is ${number(to_tenth(-decibels(turned.0)))} dB too loud, so all of it is turned down there: turn down what plays then") }
+    // Where nothing is heard for a while.
+    let quiet: u64 = 0
+    let holes: Vec<str> = []
+    if loud is .Some(_) { for k in 0..pieces + 1 {
+        if k < pieces && power_db(power(sum[k])) < SILENT { quiet += 1 } else {
+            if (quiet * SHRED).to_f64() / RATE.to_f64() > 1.0 { holes.push("from ${number(second(((k - quiet) * SHRED).to_f64() / RATE.to_f64()))} to ${number(second(std.f64.min((k * SHRED).to_f64() / RATE.to_f64(), film)))} s") }
+            quiet = 0
+        }
+    } }
+    if holes.len() > 0 { said.push("nothing is heard ${std.text.join(holes[..std.num.min(holes.len(), 4)].to_vec(), ", ")}") }
+    for x in more { said.push(x.clone()) }
+    ListenReport { said: move said, duration: second(film), loudness: if loud is .Some(l) { .Some(std.f64.round(l * 10.0) / 10.0) } else { .None }, peak: if peak > 0.0 { .Some(to_tenth(decibels(peak))) } else { .None }, sounds: move rows }
+}
+
+/// Whether it is one that is there until the film is over, such as rain.
+priv fn Noise.goes_on(n: Noise) -> bool { if n.origin is .Made { what } { n.length is .None && what != "hit" && made_length(what) is .None } else { false } }
+
+/// Whether there is still much of it in the last moment.
+priv fn ends_loud(x: [[f32; 3]], most: f32) -> bool {
+    let n = x.len()
+    n > 1 && power_db(power(x[n - 2])) > most - 24.0 && power_db(power(x[n - 2])) > SILENT
+}
+
+// ---- A picture of it.
+
+/// The strongest moments of what is heard, one for each of `many` columns, from 0 to 1.
+pub fn outline_of(x: [f32], many: u64) -> Vec<f32> {
+    let n = x.len() / 2
+    let out: Vec<f32> = Vec.filled(many, 0.0)
+    for c in 0..many {
+        let end = std.num.min(std.num.max((c + 1) * n / many, c * n / many + 1), n)
+        for i in c * n / many..end { out[c] = std.f32.max(out[c], std.f32.max(x[i * 2].abs(), x[i * 2 + 1].abs())) }
+    }
+    move out
+}
+
+/// Each sound on a line of its own, and below them all together, with a mark for every second or so.
+priv fn Mix.drawn(m: Mix, records: Records, whole_: [f32]) -> (Vec<u8>, u32, u32) {
+    let wide: u64 = 1400
+    let tall: u64 = 74
+    let rows = m.noises.len() + 1
+    let high = rows * tall + 24
+    let px: Vec<u8> = Vec.filled(wide * high * 4, 255)
+    for i in 0..wide * high { for c in 0u64..3 { px[i * 4 + c] = 22 } }
+    let film = m.long.to_f64() / RATE.to_f64()
+    let step: f64 = 0.1
+    for s in [0.2f64, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 300.0, 600.0] { if film / step > 16.0 { step = s } }
+    let t: f64 = 0.0
+    while t <= film {
+        let x = std.num.min((t / film * wide.to_f64()).to_u64(), wide - 1)
+        for y in 0..high { for c in 0u64..3 { px[(y * wide + x) * 4 + c] = 60 } }
+        label(mut px, wide, high, std.num.min(x + 3, wide - 60), high - 18, "${number(second(t))}s", 2)
+        t += step
+        if film - t < step * 0.4 { break }
+    }
+    let part_: Vec<f32> = []
+    for r in 0..rows {
+        if r + 1 < rows {
+            part_ = Vec.filled(m.long * 2, 0.0)
+            m.add_up(records, 0, .Some(r), mut part_)
+        }
+        let line = if r + 1 < rows { outline_of(part_, wide) } else { outline_of(whole_, wide) }
+        let color: [u8; 3] = if r + 1 == rows { [235, 235, 235] } else { LANES[r % 4] }
+        for x in 0..wide {
+            // Quiet ones show too.
+            let h = (std.f32.sqrt(std.f32.min(line[x], 1.0)) * (tall - 12).to_f32() * 0.5).to_u64()
+            if line[x] <= 0.0 { continue }
+            let middle = r * tall + tall / 2
+            for y in middle - h..middle + h + 1 { for c in 0u64..3 { px[(y * wide + x) * 4 + c] = color[c] } }
+        }
+        label(mut px, wide, high, 4, r * tall + 4, if r + 1 == rows { "all" } else { m.noises[r].name.clone() }, 2)
+    }
+    (move px, wide.to_u32(), high.to_u32())
+}
+
+// ---- The command.
+
+priv fn cmd_listen(a: Args, person: bool) needs { std.sys.Host, Ears, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, image.Error, std.sys.IoError } {
+    if a.words.len() != 2 { fail Usage { message: "listen takes one scene: kiln listen scene.json, and -o sound.wav to have it, or -o sound.png to see it" } }
+    let out: str = if a.out is .Some(o) { o.clone() } else { "" }
+    if !out.is_empty() && !out.ends_with(".wav") && !out.ends_with(".png") { fail Usage { message: "can't write $out; sound goes into a .wav, and a picture of it into a .png" } }
+    let (doc, dir) = read_doc(a)?
+    let st = Stage {}
+    let r = st.reel(doc, dir, [], a, 1)?
+    if r.duration <= 0.0 { fail Usage { message: "nothing moves in this scene, so it has no length: set `render.duration`" } }
+    let records = Records {}
+    let m = st.mix_all(r, mut records)?
+    if m.long == 0 { m.long = (r.duration * RATE.to_f64()).to_u64() }
+    let (x, turned) = m.finished(records)
+    let r = m.told(records, x, turned, r.things())
+    if out.ends_with(".wav") {
+        std.sys.Fs.write(out, to_wav(x))?
+        r.file = .Some(out)
+    } else if out.ends_with(".png") {
+        let (px, w, h) = m.drawn(records, x)
+        save(out, move px, [], w, h)?
+        r.picture = .Some(out)
+    }
+    if !person { return say("${std.json.encode(r)}\n")? }
+    for s in r.said { say("$s\n")? }
+    let wide: u64 = 5
+    for s in r.sounds { wide = std.num.max(wide, s.sound.len()) }
+    if r.sounds.len() > 0 { say("\n${padded("sound", wide)}    from      to  loudest  heard\n")? }
+    for s in r.sounds { say("${padded(s.sound, wide)} ${in_column(if s.times > 0 { "${number(s.starts[0])} s" } else { "-" }, 7)} ${in_column("${number(s.ends)} s", 7)} ${in_column("${number(s.loudest)} dB", 8)} ${in_column("${number(s.heard)}%", 6)}${if s.times > 1 { "   ${s.times} times" } else { "" }}\n")? }
+}

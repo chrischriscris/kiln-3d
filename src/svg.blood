@@ -1,0 +1,751 @@
+/// Reads .svg files: shapes, groups, colours, blends of colours, clips and words.
+namespace kiln
+
+pub struct BadSvg { message: str }
+
+/// A colour as it is written, from 0 to 1, and how much of it there is.
+@derive(Copy)
+pub struct Dye { r: f64, g: f64, b: f64, a: f64 = 1.0 }
+
+/// Colours that run into each other. `to` leads from the shape to where the first is at 0 and the last at 1: along x, or if
+/// it is `round`, going out from the middle.
+pub struct Blend { round: bool = false, stops: Vec<(f64, Dye)> = [], to: Flat = Flat {} }
+
+pub enum Coat { Plain { dye: Dye }, Mixed { blend: Blend } }
+
+/// Lines that cut others off.
+pub struct Cutter { lines: Vec<Trace>, to: Flat, odd: bool }
+
+/// A shape out of a file.
+pub struct Cutout {
+    /// The names of the groups that it is in, and its own.
+    ids: Vec<str>
+    lines: Vec<Trace>
+    to: Flat
+    fill: Option<Coat> = .None
+    odd: bool = false
+    edge: Option<Coat> = .None
+    pen: Pen
+    dashes: Vec<f64> = []
+    dash_from: f64 = 0.0
+    clips: Vec<Cutter> = []
+}
+
+pub struct Svg {
+    path: str = ""
+    shapes: Vec<Cutout> = []
+    /// Left, top, width and height of what it shows.
+    left: f64 = 0.0
+    top: f64 = 0.0
+    wide: f64 = 0.0
+    tall: f64 = 0.0
+    /// The names in it, in order.
+    ids: Vec<str> = []
+    skipped: Vec<str> = []
+}
+
+// ---- XML
+
+priv struct Tag { name: str, fields: Vec<(str, str)>, kids: Vec<u64> = [], text: str = "" }
+
+priv fn unescaped(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != '&' {
+            let j = i
+            while j < s.len() && s.byte(j) != '&' { j += 1 }
+            out.push(s[i..j])
+            i = j
+            continue
+        }
+        let end = i + 1
+        while end < s.len() && s.byte(end) != ';' && end < i + 12 { end += 1 }
+        let word: str = s[i + 1..s.floor_char_boundary(end)].clone()
+        let c: u32 = if word == "amp" { '&' } else if word == "lt" { '<' } else if word == "gt" { '>' } else if word == "quot" { '"' } else if word == "apos" { '\'' } else if word == "nbsp" { 0xa0 } else if word.starts_with("#x") { hex_number(word[2..]) } else if word.starts_with("#") { (std.num.parse_u64(word[1..]) ?? 0).to_u32() } else { 0 }
+        if c == 0 || end >= s.len() {
+            out.push("&")
+            i += 1
+            continue
+        }
+        out.push(char_text(c))
+        i = end + 1
+    }
+    move out
+}
+
+priv fn hex_number(s: str) -> u32 {
+    let v: u32 = 0
+    for i in 0..std.num.min(s.len(), 6) {
+        let c = s.byte(i) | 32
+        v = v * 16 + (if c >= '0' && c <= '9' { (c - '0').to_u32() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 } else { 0 })
+    }
+    v
+}
+
+/// A letter as text.
+pub fn char_text(c: u32) -> str {
+    let b: Vec<u8> = []
+    if c < 0x80 { b.push(c.to_u8()) } else if c < 0x800 {
+        b.push((0xc0 | c >> 6).to_u8())
+        b.push((0x80 | c & 63).to_u8())
+    } else if c < 0x1_0000 {
+        b.push((0xe0 | c >> 12).to_u8())
+        b.push((0x80 | c >> 6 & 63).to_u8())
+        b.push((0x80 | c & 63).to_u8())
+    } else {
+        b.push((0xf0 | c >> 18 & 7).to_u8())
+        b.push((0x80 | c >> 12 & 63).to_u8())
+        b.push((0x80 | c >> 6 & 63).to_u8())
+        b.push((0x80 | c & 63).to_u8())
+    }
+    std.text.from_utf8_lossy(b)
+}
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+
+/// All tags of a file. The first one holds the others.
+priv fn read_tags(s: str) -> Vec<Tag> fails { BadSvg } {
+    let out: Vec<Tag> = [Tag { name: "", fields: [] }]
+    let up: Vec<u64> = [0]
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        if s.byte(i) != '<' {
+            let j = s.find_from("<", i) catch { NotFound => n }
+            let here = up[up.len() - 1]
+            // Words between tags are kept in order as tags without a name.
+            let words = unescaped(s[i..j].clone())
+            if out[here].name == "style" { out[here].text.push(words) } else if out[here].name == "text" || out[here].name == "tspan" {
+                out[here].kids.push(out.len())
+                out.push(Tag { name: "", fields: [], text: words })
+            }
+            i = j
+            continue
+        }
+        let rest: str = s[i..std.num.min(s.floor_char_boundary(i + 9), n)].clone()
+        if rest.starts_with("<!--") {
+            i = (s.find_from("-->", i) catch { NotFound => fail BadSvg { message: "has a comment without an end" } }) + 3
+            continue
+        }
+        if rest.starts_with("<![CDATA[") {
+            let j = s.find_from("]]>", i) catch { NotFound => fail BadSvg { message: "is cut short" } }
+            out[up[up.len() - 1]].text.push(s[i + 9..j])
+            i = j + 3
+            continue
+        }
+        if rest.starts_with("<?") || rest.starts_with("<!") {
+            // A list of entities may have more of these inside.
+            let depth: u64 = 0
+            while i < n {
+                let c = s.byte(i)
+                if c == '[' { depth += 1 } else if c == ']' && depth > 0 { depth -= 1 } else if c == '>' && depth == 0 { break }
+                i += 1
+            }
+            i += 1
+            continue
+        }
+        if rest.starts_with("</") {
+            i = (s.find_from(">", i) catch { NotFound => fail BadSvg { message: "is cut short" } }) + 1
+            if up.len() > 1 { up.truncate(up.len() - 1) }
+            continue
+        }
+        i += 1
+        let from_ = i
+        while i < n && !is_blank(s.byte(i)) && s.byte(i) != '>' && s.byte(i) != '/' { i += 1 }
+        let t = Tag { name: plain_name(s[from_..i]), fields: [] }
+        let shut = false
+        while true {
+            while i < n && is_blank(s.byte(i)) { i += 1 }
+            if i >= n { fail BadSvg { message: "is cut short" } }
+            if s.byte(i) == '>' {
+                i += 1
+                break
+            }
+            if s.byte(i) == '/' {
+                shut = true
+                i += 1
+                continue
+            }
+            let a = i
+            while i < n && !is_blank(s.byte(i)) && s.byte(i) != '=' && s.byte(i) != '>' && s.byte(i) != '/' { i += 1 }
+            if i == a { fail BadSvg { message: "has a tag that can't be read, <${t.name}>" } }
+            let key: str = s[a..i].clone()
+            while i < n && is_blank(s.byte(i)) { i += 1 }
+            if i >= n || s.byte(i) != '=' { continue }
+            i += 1
+            while i < n && is_blank(s.byte(i)) { i += 1 }
+            if i >= n || (s.byte(i) != '"' && s.byte(i) != '\'') { fail BadSvg { message: "has a value without quotes in <${t.name}>" } }
+            let j = s.find_from(if s.byte(i) == '"' { "\"" } else { "'" }, i + 1) catch { NotFound => fail BadSvg { message: "is cut short" } }
+            t.fields.push((if key == "xlink:href" { "href" } else { key }, unescaped(s[i + 1..j].clone())))
+            i = j + 1
+        }
+        out[up[up.len() - 1]].kids.push(out.len())
+        if !shut { up.push(out.len()) }
+        out.push(move t)
+        if out.len() > 2_000_000 || up.len() > 2000 { fail BadSvg { message: "is too large" } }
+    }
+    move out
+}
+
+/// Without what stands before a colon.
+priv fn plain_name(s: str) -> str {
+    let at: u64 = 0
+    for i in 0..s.len() { if s.byte(i) == ':' { at = i + 1 } }
+    s[at..].clone()
+}
+
+priv fn Tag.has(t: Tag, k: str) -> Option<str> {
+    for f in t.fields { if f.0 == k { return .Some(f.1.clone()) } }
+    .None
+}
+
+// ---- Colours
+
+const DYES: str = "aliceblue f0f8ff antiquewhite faebd7 aqua 00ffff aquamarine 7fffd4 azure f0ffff beige f5f5dc bisque ffe4c4 black 000000 blanchedalmond ffebcd blue 0000ff blueviolet 8a2be2 brown a52a2a burlywood deb887 cadetblue 5f9ea0 chartreuse 7fff00 chocolate d2691e coral ff7f50 cornflowerblue 6495ed cornsilk fff8dc crimson dc143c cyan 00ffff darkblue 00008b darkcyan 008b8b darkgoldenrod b8860b darkgray a9a9a9 darkgreen 006400 darkgrey a9a9a9 darkkhaki bdb76b darkmagenta 8b008b darkolivegreen 556b2f darkorange ff8c00 darkorchid 9932cc darkred 8b0000 darksalmon e9967a darkseagreen 8fbc8f darkslateblue 483d8b darkslategray 2f4f4f darkslategrey 2f4f4f darkturquoise 00ced1 darkviolet 9400d3 deeppink ff1493 deepskyblue 00bfff dimgray 696969 dimgrey 696969 dodgerblue 1e90ff firebrick b22222 floralwhite fffaf0 forestgreen 228b22 fuchsia ff00ff gainsboro dcdcdc ghostwhite f8f8ff gold ffd700 goldenrod daa520 gray 808080 green 008000 greenyellow adff2f grey 808080 honeydew f0fff0 hotpink ff69b4 indianred cd5c5c indigo 4b0082 ivory fffff0 khaki f0e68c lavender e6e6fa lavenderblush fff0f5 lawngreen 7cfc00 lemonchiffon fffacd lightblue add8e6 lightcoral f08080 lightcyan e0ffff lightgoldenrodyellow fafad2 lightgray d3d3d3 lightgreen 90ee90 lightgrey d3d3d3 lightpink ffb6c1 lightsalmon ffa07a lightseagreen 20b2aa lightskyblue 87cefa lightslategray 778899 lightslategrey 778899 lightsteelblue b0c4de lightyellow ffffe0 lime 00ff00 limegreen 32cd32 linen faf0e6 magenta ff00ff maroon 800000 mediumaquamarine 66cdaa mediumblue 0000cd mediumorchid ba55d3 mediumpurple 9370db mediumseagreen 3cb371 mediumslateblue 7b68ee mediumspringgreen 00fa9a mediumturquoise 48d1cc mediumvioletred c71585 midnightblue 191970 mintcream f5fffa mistyrose ffe4e1 moccasin ffe4b5 navajowhite ffdead navy 000080 oldlace fdf5e6 olive 808000 olivedrab 6b8e23 orange ffa500 orangered ff4500 orchid da70d6 palegoldenrod eee8aa palegreen 98fb98 paleturquoise afeeee palevioletred db7093 papayawhip ffefd5 peachpuff ffdab9 peru cd853f pink ffc0cb plum dda0dd powderblue b0e0e6 purple 800080 rebeccapurple 663399 red ff0000 rosybrown bc8f8f royalblue 4169e1 saddlebrown 8b4513 salmon fa8072 sandybrown f4a460 seagreen 2e8b57 seashell fff5ee sienna a0522d silver c0c0c0 skyblue 87ceeb slateblue 6a5acd slategray 708090 slategrey 708090 snow fffafa springgreen 00ff7f steelblue 4682b4 tan d2b48c teal 008080 thistle d8bfd8 tomato ff6347 turquoise 40e0d0 violet ee82ee wheat f5deb3 white ffffff whitesmoke f5f5f5 yellow ffff00 yellowgreen 9acd32 "
+
+priv fn dye_of(hex: str) -> Dye {
+    let n = hex.len()
+    if n == 3 || n == 4 {
+        let v = [hex_number(hex[i..i + 1]).to_f64() / 15.0 for i in 0..n]
+        return Dye { r: v[0], g: v[1], b: v[2], a: if n == 4 { v[3] } else { 1.0 } }
+    }
+    let v: Vec<f64> = [hex_number(hex[i * 2..i * 2 + 2]).to_f64() / 255.0 for i in 0..n / 2]
+    if v.len() < 3 { return Dye { r: 0.0, g: 0.0, b: 0.0 } }
+    Dye { r: v[0], g: v[1], b: v[2], a: if v.len() > 3 { v[3] } else { 1.0 } }
+}
+
+/// Reads a colour in any of the ways that .svg and .css write them.
+pub fn read_dye(word: str) -> Option<Dye> {
+    let w: str = std.text.lower(word.trim())
+    if w.starts_with("#") { return .Some(dye_of(w[1..])) }
+    if w == "transparent" { return .Some(Dye { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }) }
+    if w.starts_with("rgb") || w.starts_with("hsl") {
+        let from_ = (w.find("(") catch { NotFound => return .None }) + 1
+        let s = Scan { text: w[from_..].clone().replace("/", " ").replace("deg", " ") }
+        let v: Vec<f64> = []
+        while s.has_number() {
+            let x = s.number() catch { BadPath { .. } => return .None }
+            if s.at < s.text.len() && s.text.byte(s.at) == '%' {
+                s.at += 1
+                x = x / 100.0
+            } else if w.starts_with("rgb") && v.len() < 3 { x = x / 255.0 }
+            v.push(x)
+        }
+        if v.len() < 3 { return .None }
+        let a = if v.len() > 3 { std.f64.clamp(v[3], 0.0, 1.0) } else { 1.0 }
+        if w.starts_with("rgb") { return .Some(Dye { r: std.f64.clamp(v[0], 0.0, 1.0), g: std.f64.clamp(v[1], 0.0, 1.0), b: std.f64.clamp(v[2], 0.0, 1.0), a }) }
+        let h = std.f64.rem_euclid(v[0], 360.0) / 30.0
+        let most = v[1] * std.f64.min(v[2], 1.0 - v[2])
+        let c: Vec<f64> = []
+        for n in [0.0f64, 8.0, 4.0] {
+            let k = std.f64.rem_euclid(n + h, 12.0)
+            c.push(v[2] - most * std.f64.max(-1.0, std.f64.min(1.0, std.f64.min(k - 3.0, 9.0 - k))))
+        }
+        return .Some(Dye { r: c[0], g: c[1], b: c[2], a })
+    }
+    let list: str = " $DYES"
+    let at = list.find(" $w ") catch { NotFound => return .None }
+    let from_ = at + w.len() + 2
+    .Some(dye_of(list[from_..from_ + 6]))
+}
+
+// ---- Styles
+
+/// What a shape gets from the groups around it.
+priv struct Manner { fill: str = "black", fill_much: f64 = 1.0, odd: bool = false, clip_odd: bool = false, edge: str = "none", edge_much: f64 = 1.0, pen: Pen = Pen { wide: 1.0, ends: .Flat, corner: .Sharp }, dashes: Vec<f64> = [], dash_from: f64 = 0.0, own: str = "black", much: f64 = 1.0, hidden: bool = false, letters: f64 = 16.0, heavy: bool = false, anchor: str = "start", family: str = "" }
+
+priv struct Rule { selector: str, sets: Vec<(str, str)> }
+
+priv fn read_sets(s: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for one in s.split(";") {
+        let at = one.find(":") catch { NotFound => continue }
+        let value: str = one[at + 1..].clone()
+        value = value.replace("!important", "")
+        out.push((one[..at].trim().clone(), value.trim().clone()))
+    }
+    move out
+}
+
+priv fn read_rules(s: str, mut skipped: Vec<str>) -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    let text = s.clone()
+    while text.contains("/*") {
+        let a = text.find("/*") ?? 0
+        let b = text.find_from("*/", a) catch { NotFound => text.len() - 2 }
+        text = "${text[..a]}${text[b + 2..]}"
+    }
+    for block in text.split("}") {
+        let at = block.find("{") catch { NotFound => continue }
+        let who: str = block[..at].trim()
+        if who.starts_with("@") {
+            note(mut skipped, "styles that depend on the page")
+            continue
+        }
+        for w in who.split(",") {
+            let one = w.trim()
+            // Only the last part of a chain says what it is about.
+            let words = one.split(" ")
+            if words.len() > 1 || one.contains(">") || one.contains("[") || one.contains(":") { note(mut skipped, "styles for things inside of others") }
+            out.push(Rule { selector: words[words.len() - 1].clone(), sets: read_sets(block[at + 1..]) })
+        }
+    }
+    move out
+}
+
+priv fn note(mut skipped: Vec<str>, what: str) { if !skipped.contains(what) { skipped.push(what.clone()) } }
+
+priv fn Rule.fits(r: Rule, t: Tag) -> u32 {
+    let s = r.selector
+    if s == "*" { return 1 }
+    let tag: str = ""
+    let kind: str = ""
+    let id: str = ""
+    let part: u8 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '.' || c == '#' || c == ':' || c == '[' {
+            if (c == '.' && !kind.is_empty()) || c == ':' || c == '[' { return 0 }
+            part = c
+            continue
+        }
+        if part == '.' { kind.push(s[i..i + 1]) } else if part == '#' { id.push(s[i..i + 1]) } else { tag.push(s[i..i + 1]) }
+    }
+    if !tag.is_empty() && tag != t.name { return 0 }
+    if !id.is_empty() && (t.has("id") ?? "") != id { return 0 }
+    if !kind.is_empty() && !" ${(t.has("class") ?? "").replace("\n", " ")} ".contains(" $kind ") { return 0 }
+    1 + (if id.is_empty() { 0 } else { 4 }) + (if kind.is_empty() { 0 } else { 2 })
+}
+
+/// A length. Percentages are of `whole`.
+priv fn measure(s: str, whole: f64) -> Option<f64> {
+    let k = Scan { text: s.clone() }
+    if !k.has_number() { return .None }
+    let v = k.number() catch { BadPath { .. } => return .None }
+    let unit: str = s[k.at..].trim()
+    .Some(v * (if unit == "%" { whole / 100.0 } else if unit == "pt" { 4.0 / 3.0 } else if unit == "pc" { 16.0 } else if unit == "mm" { 96.0 / 25.4 } else if unit == "cm" { 96.0 / 2.54 } else if unit == "in" { 96.0 } else if unit == "em" || unit == "rem" { 16.0 } else { 1.0 }))
+}
+
+priv fn share(s: str, other: f64) -> f64 { std.f64.clamp(measure(s, 1.0) ?? other, 0.0, 1.0) }
+
+priv fn numbers_of(s: str) -> Vec<f64> {
+    let k = Scan { text: s.clone() }
+    let out: Vec<f64> = []
+    while k.has_number() { out.push(k.number() catch { BadPath { .. } => return move out }) }
+    move out
+}
+
+priv fn read_transform(s: str) -> Flat {
+    let m = Flat {}
+    let rest: str = s.clone()
+    while true {
+        let a = rest.find("(") catch { NotFound => return m }
+        let b = rest.find_from(")", a) catch { NotFound => return m }
+        let what: str = rest[..a].clone()
+        what = what.replace(",", " ")
+        what = what.trim().clone()
+        let v = numbers_of(rest[a + 1..b])
+        let n = v.len()
+        let one = if what == "matrix" && n == 6 { Flat { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] } } else if what == "translate" && n > 0 { slid(pt(v[0], if n > 1 { v[1] } else { 0.0 })) } else if what == "scale" && n > 0 { scaled_by(v[0], if n > 1 { v[1] } else { v[0] }) } else if what == "rotate" && n > 0 {
+            if n > 2 { slid(pt(v[1], v[2])).after(spun(v[0])).after(slid(pt(-v[1], -v[2]))) } else { spun(v[0]) }
+        } else if what == "skewX" && n > 0 { Flat { c: std.f64.tan(v[0] * std.f64.PI / 180.0) } } else if what == "skewY" && n > 0 { Flat { b: std.f64.tan(v[0] * std.f64.PI / 180.0) } } else { Flat {} }
+        m = m.after(one)
+        rest = rest[b + 1..].clone()
+    }
+    m
+}
+
+// ---- The file
+
+priv struct Reading { tags: Vec<Tag>, rules: Vec<Rule>, out: Svg, sans: Option<Font>, bold: Option<Font>, count: u64 = 0 }
+
+/// What the tag says about `k`: its own style first, then the styles of the file, then its fields.
+priv fn Reading.says(r: Reading, i: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [f.clone() for f in r.tags[i].fields]
+    for level in 1u32..8 { for u in r.rules { if u.fits(r.tags[i]) == level { for s in u.sets { out.push(s.clone()) } } } }
+    if r.tags[i].has("style") is .Some(s) { for p in read_sets(s) { out.push(p.clone()) } }
+    move out
+}
+
+priv fn Manner.like(m: Manner) -> Manner { Manner { fill: m.fill.clone(), edge: m.edge.clone(), dashes: m.dashes.clone(), own: m.own.clone(), anchor: m.anchor.clone(), family: m.family.clone(), fill_much: m.fill_much, odd: m.odd, clip_odd: m.clip_odd, edge_much: m.edge_much, pen: Pen { wide: m.pen.wide, ends: m.pen.ends, corner: m.pen.corner, sharp_most: m.pen.sharp_most }, dash_from: m.dash_from, much: m.much, hidden: m.hidden, letters: m.letters, heavy: m.heavy } }
+
+priv fn Manner.take(mut m: Manner, sets: [(str, str)], whole: f64) {
+    for s in sets {
+        let v = s.1.clone()
+        if v == "inherit" { continue }
+        match s.0[..] {
+            "color" => { m.own = v }
+            "fill" => { m.fill = v }
+            "fill-opacity" => { m.fill_much = share(v, 1.0) }
+            "fill-rule" => { m.odd = v == "evenodd" }
+            "clip-rule" => { m.clip_odd = v == "evenodd" }
+            "stroke" => { m.edge = v }
+            "stroke-opacity" => { m.edge_much = share(v, 1.0) }
+            "stroke-width" => { m.pen.wide = measure(v, whole) ?? 1.0 }
+            "stroke-linecap" => { m.pen.ends = if v == "round" { .Round } else if v == "square" { .Square } else { .Flat } }
+            "stroke-linejoin" => { m.pen.corner = if v == "round" { .Round } else if v == "bevel" { .Cut } else { .Sharp } }
+            "stroke-miterlimit" => { m.pen.sharp_most = measure(v, 1.0) ?? 4.0 }
+            "stroke-dasharray" => {
+                let d = numbers_of(v)
+                // An odd number of them goes around twice.
+                if d.len() % 2 == 1 { for i in 0..d.len() { d.push(d[i]) } }
+                m.dashes = move d
+            }
+            "stroke-dashoffset" => { m.dash_from = measure(v, whole) ?? 0.0 }
+            "visibility" => { m.hidden = v != "visible" }
+            "font-size" => { m.letters = measure(v, m.letters) ?? m.letters }
+            "font-weight" => { m.heavy = v == "bold" || v == "bolder" || (measure(v, 1.0) ?? 400.0) >= 600.0 }
+            "font-family" => { m.family = v }
+            "text-anchor" => { m.anchor = v }
+            _ => {}
+        }
+    }
+}
+
+priv fn last_said(sets: [(str, str)], k: str) -> Option<str> {
+    let out: Option<str> = .None
+    for s in sets { if s.0 == k { out = .Some(s.1.clone()) } }
+    move out
+}
+
+priv fn Reading.by_id(r: Reading, id: str) -> Option<u64> {
+    for i in 0..r.tags.len() { for f in r.tags[i].fields { if f.0 == "id" && f.1 == id { return .Some(i) } } }
+    .None
+}
+
+/// The name in url(#name) or #name.
+priv fn link_in(s: str) -> str {
+    let at = s.find("#") catch { NotFound => return "" }
+    let end = s.find_from(")", at) catch { NotFound => s.len() }
+    let word: str = s[at + 1..end].clone()
+    word = word.replace("\"", "")
+    word = word.replace("'", "")
+    word.trim().clone()
+}
+
+/// The box around some lines.
+pub fn box_of_lines(lines: [Trace]) -> (Pt, Pt) {
+    let lo = pt(1.0e300, 1.0e300)
+    let hi = pt(-1.0e300, -1.0e300)
+    for t in lines {
+        for p in t.spots(1.0) {
+            lo = pt(std.f64.min(lo.x, p.x), std.f64.min(lo.y, p.y))
+            hi = pt(std.f64.max(hi.x, p.x), std.f64.max(hi.y, p.y))
+        }
+        // Curves are loose here, so take a closer look at the ones that bend.
+        let from_ = t.start
+        for c in t.curves {
+            if !c.straight { for i in 1u64..16 {
+                let p = c.at(from_, i.to_f64() / 16.0)
+                lo = pt(std.f64.min(lo.x, p.x), std.f64.min(lo.y, p.y))
+                hi = pt(std.f64.max(hi.x, p.x), std.f64.max(hi.y, p.y))
+            } }
+            from_ = c.to
+        }
+    }
+    (lo, hi)
+}
+
+priv fn Reading.coat(r: Reading, word: str, much: f64, own: str, lines: [Trace]) -> Option<Coat> {
+    let w: str = if word == "currentColor" || word == "currentcolor" { own.clone() } else { word.trim() }
+    if w == "none" || w.is_empty() { return .None }
+    if w.starts_with("url(") {
+        if r.by_id(link_in(w)) is .Some(i) && r.blend(i, lines, much) is .Some(b) { return .Some(.Mixed { blend: b }) }
+        // What stands after it is for when it isn't there.
+        let end = w.find(")") catch { NotFound => return .None }
+        return r.coat(w[end + 1..].trim(), much, own, lines)
+    }
+    let .Some(d) = read_dye(w) else { return .None }
+    .Some(.Plain { dye: Dye { a: d.a * much, ..d } })
+}
+
+priv fn Reading.blend(r: Reading, i: u64, lines: [Trace], much: f64) -> Option<Blend> {
+    let kind = r.tags[i].name.clone()
+    let round = kind == "radialGradient"
+    if !round && kind != "linearGradient" { return .None }
+    // It may take what it doesn't say from another one.
+    let chain: Vec<u64> = [i]
+    while chain.len() < 8 {
+        let .Some(h) = r.tags[chain[chain.len() - 1]].has("href") else { break }
+        let .Some(k) = r.by_id(link_in(h)) else { break }
+        chain.push(k)
+    }
+    let b = Blend { round }
+    for k in chain {
+        for s in r.tags[k].kids {
+            if r.tags[s].name != "stop" { continue }
+            let says = r.says(s)
+            let d = read_dye(last_said(says, "stop-color") ?? "black") ?? Dye { r: 0.0, g: 0.0, b: 0.0 }
+            let at = share(last_said(says, "offset") ?? "0", 0.0)
+            if b.stops.len() > 0 { at = std.f64.max(at, b.stops[b.stops.len() - 1].0) }
+            b.stops.push((at, Dye { a: d.a * share(last_said(says, "stop-opacity") ?? "1", 1.0) * much, ..d }))
+        }
+        if b.stops.len() > 0 { break }
+    }
+    if b.stops.len() == 0 { return .None }
+    let field: Vec<Option<str>> = []
+    for name in ["gradientUnits", "gradientTransform", "x1", "y1", "x2", "y2", "cx", "cy", "r"] {
+        let v: Option<str> = .None
+        for k in chain { if v is .None { v = r.tags[k].has(name) } }
+        field.push(move v)
+    }
+    let user = (field[0].clone() ?? "") == "userSpaceOnUse"
+    let w = if user { r.out.wide } else { 1.0 }
+    let h = if user { r.out.tall } else { 1.0 }
+    let own = if round {
+        let far = measure(field[8].clone() ?? "50%", std.f64.sqrt((w * w + h * h) * 0.5)) ?? 0.5
+        Flat { a: far, d: far, e: measure(field[6].clone() ?? "50%", w) ?? 0.5, f: measure(field[7].clone() ?? "50%", h) ?? 0.5 }
+    } else {
+        let a = pt(measure(field[2].clone() ?? "0%", w) ?? 0.0, measure(field[3].clone() ?? "0%", h) ?? 0.0)
+        let e = pt(measure(field[4].clone() ?? "100%", w) ?? 1.0, measure(field[5].clone() ?? "0%", h) ?? 0.0)
+        let d = e.less(a)
+        Flat { a: d.x, b: d.y, c: -d.y, d: d.x, e: a.x, f: a.y }
+    }
+    let m = read_transform(field[1].clone() ?? "").after(own)
+    if !user {
+        let (lo, hi) = box_of_lines(lines)
+        m = Flat { a: hi.x - lo.x, d: hi.y - lo.y, e: lo.x, f: lo.y }.after(m)
+    }
+    if m.undone() is .Some(u) { b.to = u } else {
+        // Without a length, the last colour is everywhere.
+        let last = b.stops[b.stops.len() - 1]
+        b.stops = [last]
+    }
+    .Some(move b)
+}
+
+priv fn Tag.size(t: Tag, k: str, whole: f64) -> f64 { if t.has(k) is .Some(v) { measure(v, whole) ?? 0.0 } else { 0.0 } }
+
+/// The lines of a shape that isn't words, or none if the tag is something else.
+priv fn Reading.lines_of(mut r: Reading, i: u64) -> Option<Vec<Trace>> {
+    let t = r.tags[i]
+    let w = r.out.wide
+    let h = r.out.tall
+    let out: Vec<Trace> = []
+    match t.name[..] {
+        "path" => {
+            let d = t.has("d") ?? ""
+            out = try { read_path(d)? } catch { BadPath { .. } => {
+                note(mut r.out.skipped, "a path that can't be read")
+                []
+            } }
+        }
+        "rect" => {
+            let at = pt(t.size("x", w), t.size("y", h))
+            let size = pt(t.size("width", w), t.size("height", h))
+            if size.x <= 0.0 || size.y <= 0.0 { return .Some(move out) }
+            let rx = t.size("rx", w)
+            let ry = t.size("ry", h)
+            if t.has("rx") is .None { rx = ry }
+            if t.has("ry") is .None { ry = rx }
+            out.push(rounded(at, at.plus(size), rx, ry))
+        }
+        "circle" => {
+            let k = t.size("r", w)
+            if k > 0.0 { out.push(ellipse_at(pt(t.size("cx", w), t.size("cy", h)), k, k)) }
+        }
+        "ellipse" => {
+            let x = t.size("rx", w)
+            let y = t.size("ry", h)
+            if x > 0.0 && y > 0.0 { out.push(ellipse_at(pt(t.size("cx", w), t.size("cy", h)), x, y)) }
+        }
+        "line" => {
+            let l = Trace { start: pt(t.size("x1", w), t.size("y1", h)) }
+            l.line_to(pt(t.size("x2", w), t.size("y2", h)))
+            out.push(move l)
+        }
+        "polyline" | "polygon" => {
+            let v = numbers_of(t.has("points") ?? "")
+            let p: Vec<Pt> = [pt(v[k * 2], v[k * 2 + 1]) for k in 0..v.len() / 2]
+            if p.len() > 1 { out.push(through_points(p, t.name == "polygon", false)) }
+        }
+        _ => return .None
+    }
+    .Some(move out)
+}
+
+/// The lines of words, letter by letter.
+priv fn Reading.words(r: Reading, i: u64, mut at: Pt, m: Manner, mut out: Vec<Trace>) {
+    let t = r.tags[i]
+    if t.name.is_empty() {
+        let f = if m.heavy { r.bold } else { r.sans }
+        let .Some(f) = f else { return }
+        let plain = t.text.replace("\n", " ").replace("\t", " ")
+        while plain.contains("  ") { plain = plain.replace("  ", " ") }
+        // Blanks at the start of a line don't show.
+        if out.len() == 0 { plain = if plain.starts_with(" ") { plain[1..].clone() } else { plain } }
+        let b = f.set(plain, 0.0, 1.2, .Left, .None)
+        let far: f64 = 0.0
+        for l in b.letters {
+            let place = Flat { a: m.letters, d: -m.letters, e: at.x + l.at.x * m.letters, f: at.y }
+            for k in f.outline(l.glyph) { out.push(k.through(place)) }
+            far = l.at.x + l.wide
+        }
+        at = pt(at.x + far * m.letters, at.y)
+        return
+    }
+    let own = m.like()
+    own.take(r.says(i), r.out.wide)
+    let fresh = t.has("x") is .Some(_) || t.has("y") is .Some(_)
+    if t.has("x") is .Some(x) { at = pt(measure(x, r.out.wide) ?? at.x, at.y) }
+    if t.has("y") is .Some(y) { at = pt(at.x, measure(y, r.out.tall) ?? at.y) }
+    at = at.plus(pt((measure(t.has("dx") ?? "0", 1.0) ?? 0.0) * (if (t.has("dx") ?? "").contains("em") { own.letters / 16.0 } else { 1.0 }), (measure(t.has("dy") ?? "0", 1.0) ?? 0.0) * (if (t.has("dy") ?? "").contains("em") { own.letters / 16.0 } else { 1.0 })))
+    if !fresh && t.name == "tspan" || own.anchor == "start" {
+        for k in t.kids { r.words(k, mut at, own, mut out) }
+        return
+    }
+    // Its length has to be known before it can be put in the middle.
+    let from_ = at
+    let mine: Vec<Trace> = []
+    for k in t.kids { if !(r.tags[k].name == "tspan" && r.tags[k].has("x") is .Some(_)) { r.words(k, mut at, own, mut mine) } }
+    let back = (at.x - from_.x) * (if own.anchor == "middle" { 0.5 } else { 1.0 })
+    for l in mine { out.push(l.through(slid(pt(-back, 0.0)))) }
+    for k in t.kids { if r.tags[k].name == "tspan" && r.tags[k].has("x") is .Some(_) { r.words(k, mut at, own, mut out) } }
+}
+
+/// What a clip lets through.
+priv fn Reading.cutter(mut r: Reading, i: u64, to: Flat, m: Manner, shape: [Trace]) -> Cutter {
+    let own = to.after(read_transform(r.tags[i].has("transform") ?? ""))
+    if (r.tags[i].has("clipPathUnits") ?? "") == "objectBoundingBox" {
+        let (lo, hi) = box_of_lines(shape)
+        own = own.after(Flat { a: hi.x - lo.x, d: hi.y - lo.y, e: lo.x, f: lo.y })
+    }
+    let out = Cutter { lines: [], to: own, odd: false }
+    let todo: Vec<(u64, Flat)> = [(k, Flat {}) for k in r.tags[i].kids]
+    let at: u64 = 0
+    while at < todo.len() && at < 10000 {
+        let (k, by) = todo[at]
+        at += 1
+        let here = by.after(read_transform(r.tags[k].has("transform") ?? ""))
+        if r.tags[k].name == "use" {
+            if r.by_id(link_in(r.tags[k].has("href") ?? "")) is .Some(q) { todo.push((q, here.after(slid(pt(r.tags[k].size("x", 1.0), r.tags[k].size("y", 1.0)))))) }
+            continue
+        }
+        if r.tags[k].name == "g" {
+            for q in r.tags[k].kids { todo.push((q, here)) }
+            continue
+        }
+        let style = m.like()
+        style.take(r.says(k), r.out.wide)
+        if style.clip_odd { out.odd = true }
+        if r.lines_of(k) is .Some(l) { for t in l { out.lines.push(t.through(here)) } }
+    }
+    move out
+}
+
+const QUIET_TAGS: [str; 14] = ["defs", "symbol", "clipPath", "linearGradient", "radialGradient", "style", "title", "desc", "metadata", "stop", "script", "namedview", "RDF", ""]
+
+priv fn Reading.walk(mut r: Reading, i: u64, up: Flat, m: Manner, ids: [str], clips: [(u64, Flat)], depth: u64) {
+    let kind = r.tags[i].name.clone()
+    r.count += 1
+    if depth > 200 || r.count > 1_000_000 { return }
+    if (position_of(QUIET_TAGS, kind) is .Some(_) && !(kind == "symbol" && depth > 0 && ids.len() > 0 && ids[ids.len() - 1] == "\u{1}")) || kind == "marker" { return }
+    let says = r.says(i)
+    if (last_said(says, "display") ?? "") == "none" { return }
+    let own = m.like()
+    own.take(says, std.f64.sqrt((r.out.wide * r.out.wide + r.out.tall * r.out.tall) * 0.5))
+    own.much = m.much * share(last_said(says, "opacity") ?? "1", 1.0)
+    let to = up.after(read_transform(last_said(says, "transform") ?? ""))
+    let names: Vec<str> = [n.clone() for n in ids if n != "\u{1}"]
+    if r.tags[i].has("id") is .Some(id) && !id.is_empty() {
+        if !r.out.ids.contains(id) { r.out.ids.push(id.clone()) }
+        names.push(id)
+    }
+    let cuts: Vec<(u64, Flat)> = [c for c in clips]
+    if last_said(says, "clip-path") is .Some(c) && c != "none" { if r.by_id(link_in(c)) is .Some(k) { cuts.push((k, to)) } }
+    for f in [("filter", "effects such as blur and shadows"), ("mask", "masks")] { if last_said(says, f.0) is .Some(v) && v != "none" { note(mut r.out.skipped, f.1) } }
+    for f in ["marker-start", "marker-mid", "marker-end"] { if last_said(says, f) is .Some(v) && v != "none" { note(mut r.out.skipped, "arrow heads made with markers") } }
+    if kind == "g" || kind == "svg" || kind == "a" || kind == "symbol" || kind == "switch" {
+        let inner = to
+        if (kind == "svg" && depth > 0) || kind == "symbol" {
+            inner = inner.after(slid(pt(r.tags[i].size("x", r.out.wide), r.tags[i].size("y", r.out.tall))))
+            let v = numbers_of(r.tags[i].has("viewBox") ?? "")
+            let w = r.tags[i].size("width", r.out.wide)
+            let h = r.tags[i].size("height", r.out.tall)
+            if v.len() == 4 && w > 0.0 && h > 0.0 && v[2] > 0.0 && v[3] > 0.0 {
+                let k = std.f64.min(w / v[2], h / v[3])
+                inner = inner.after(Flat { a: k, d: k, e: (w - v[2] * k) * 0.5 - v[0] * k, f: (h - v[3] * k) * 0.5 - v[1] * k })
+            }
+        }
+        let kids = r.tags[i].kids.clone()
+        for k in kids {
+            r.walk(k, inner, own, names, cuts, depth + 1)
+            if kind == "switch" { break }
+        }
+        return
+    }
+    if kind == "use" {
+        let .Some(k) = r.by_id(link_in(r.tags[i].has("href") ?? "")) else { return }
+        names.push("\u{1}")
+        r.walk(k, to.after(slid(pt(r.tags[i].size("x", r.out.wide), r.tags[i].size("y", r.out.tall)))), own, names, cuts, depth + 1)
+        return
+    }
+    let lines: Vec<Trace> = []
+    if kind == "text" {
+        let at = pt(0.0, 0.0)
+        r.words(i, mut at, m, mut lines)
+        note(mut r.out.skipped, "the fonts of its words, which show in Kiln's own")
+    } else if r.lines_of(i) is .Some(l) { lines = move l } else {
+        note(mut r.out.skipped, if kind == "image" { "pictures inside of it" } else if kind == "foreignObject" { "parts of web pages" } else { "<$kind>" })
+        return
+    }
+    if lines.len() == 0 || own.hidden { return }
+    let c = Cutout { ids: move names, to, odd: own.odd, pen: Pen { wide: own.pen.wide, ends: own.pen.ends, corner: own.pen.corner, sharp_most: own.pen.sharp_most }, dashes: own.dashes.clone(), dash_from: own.dash_from, lines: [] }
+    if kind != "line" { c.fill = r.coat(own.fill, own.fill_much * own.much, own.own, lines) }
+    if own.pen.wide > 0.0 { c.edge = r.coat(own.edge, own.edge_much * own.much, own.own, lines) }
+    if c.fill is .None && c.edge is .None { return }
+    for k in cuts {
+        let cut = r.cutter(k.0, k.1, own, lines)
+        c.clips.push(move cut)
+    }
+    c.lines = move lines
+    r.out.shapes.push(move c)
+}
+
+pub fn read_svg(text: str, path: str) -> Svg fails { BadSvg } {
+    let r = Reading { tags: read_tags(text)?, rules: [], out: Svg { path: path.clone() }, sans: .None, bold: .None }
+    let root: Option<u64> = .None
+    for i in 0..r.tags.len() { if root is .None && r.tags[i].name == "svg" { root = .Some(i) } }
+    let .Some(top) = root else { fail BadSvg { message: "has no <svg> in it" } }
+    for i in 0..r.tags.len() {
+        if r.tags[i].name == "style" {
+            let more = read_rules(r.tags[i].text, mut r.out.skipped)
+            r.rules.append_move(move more)
+        } else if r.tags[i].name == "text" && r.sans is .None {
+            r.sans = open_own(0)
+            r.bold = open_own(1)
+        } else if r.tags[i].name.starts_with("animate") { note(mut r.out.skipped, "its own movement") }
+    }
+    let v = numbers_of(r.tags[top].has("viewBox") ?? "")
+    if v.len() == 4 && v[2] > 0.0 && v[3] > 0.0 {
+        r.out.left = v[0]
+        r.out.top = v[1]
+        r.out.wide = v[2]
+        r.out.tall = v[3]
+    } else {
+        r.out.wide = r.tags[top].size("width", 0.0)
+        r.out.tall = r.tags[top].size("height", 0.0)
+    }
+    let known = r.out.wide > 0.0 && r.out.tall > 0.0
+    r.walk(top, Flat {}, Manner {}, [], [], 0)
+    if r.out.shapes.len() == 0 { fail BadSvg { message: "has nothing in it to show" } }
+    if !known {
+        let lo = pt(1.0e300, 1.0e300)
+        let hi = pt(-1.0e300, -1.0e300)
+        for s in r.out.shapes {
+            let placed: Vec<Trace> = [t.through(s.to) for t in s.lines]
+            let (a, b) = box_of_lines(placed)
+            lo = pt(std.f64.min(lo.x, a.x), std.f64.min(lo.y, a.y))
+            hi = pt(std.f64.max(hi.x, b.x), std.f64.max(hi.y, b.y))
+        }
+        r.out.left = lo.x
+        r.out.top = lo.y
+        r.out.wide = std.f64.max(hi.x - lo.x, 1.0e-9)
+        r.out.tall = std.f64.max(hi.y - lo.y, 1.0e-9)
+    }
+    let Reading { out, .. } = move r
+    move out
+}
+

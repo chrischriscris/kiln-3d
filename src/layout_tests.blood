@@ -1,0 +1,149 @@
+/// Blood and the kernel each say what the data between them looks like. These read both and compare, because a
+/// mistake there gives a wrong picture, not an error.
+namespace kiln
+
+priv struct Field { name: str, at: u64, kind: str, words: u64 }
+
+/// How many words a type takes, and what is in them.
+priv fn type_of(name: str) -> (u64, str) {
+    match name.trim() {
+        "f32" | "float" => (1, "f")
+        "float2p" => (2, "f")
+        "math.Vec3" | "float3p" => (3, "f")
+        "float4" => (4, "f")
+        "math.Transform" | "Placing" => (12, "f")
+        "u32" | "uint" => (1, "u")
+        t => {
+            // Such as `[f32; 6]`.
+            let semi = t.find(";") ?? 0
+            if !t.starts_with("[") || semi == 0 { return (0, "unknown $t") }
+            let one = type_of(t[1..semi])
+            (one.0 * (std.num.parse_u64(t[semi + 1..t.len() - 1].trim()) ?? 0), one.1)
+        }
+    }
+}
+
+priv fn bare_name(name: str) -> str { std.text.lower(name.trim().replace("_", "")) }
+
+/// What is between the braces of a struct, without comments.
+priv fn body(source: str, name: str) -> str {
+    let head = source.find("struct $name {") catch { _ => return "" }
+    let from_ = head + "struct $name {".len()
+    let end = from_ + (source[from_..].find("}") ?? 0)
+    let out = ""
+    let inside: str = source[from_..end].clone()
+    for l in inside.split("\n") { out.push("${l[..l.find("//") ?? l.len()].trim()}\n") }
+    out
+}
+
+priv fn in_blood(source: str, name: str) -> (Vec<Field>, u64) {
+    let out: Vec<Field> = []
+    let at: u64 = 0
+    for line in body(source, name).split("\n") {
+        // Commas and semicolons inside of brackets belong to a type or a default.
+        let depth: u64 = 0
+        let start: u64 = 0
+        for i in 0..line.len() + 1 {
+            let c: u8 = if i < line.len() { line.byte(i) } else { ',' }
+            if c == '[' { depth += 1 } else if c == ']' { depth -= 1 } else if c == ',' && depth == 0 {
+                let one = line[start..i]
+                start = i + 1
+                let colon = one.find(":") catch { _ => continue }
+                let (words, kind) = type_of(one[colon + 1..one.find("=") ?? one.len()])
+                out.push(Field { name: bare_name(one[..colon]), at, kind, words })
+                at += words
+            }
+        }
+    }
+    (move out, at)
+}
+
+priv fn in_kernel(source: str, name: str) -> (Vec<Field>, u64) {
+    let out: Vec<Field> = []
+    let at: u64 = 0
+    for part in body(source, name).replace("\n", " ").split(";") {
+        let p = part.trim()
+        let space = p.find(" ") catch { _ => continue }
+        let (words, kind) = type_of(p[..space])
+        let list: str = p[space..].clone()
+        for n in list.split(",") {
+            let open = n.find("[") ?? n.len()
+            let many = if open < n.len() { std.num.parse_u64(n[open + 1..n.find("]") ?? n.len()]) ?? 0 } else { 1 }
+            out.push(Field { name: bare_name(n[..open]), at, kind: kind.clone(), words: words * many })
+            at += words * many
+        }
+    }
+    (move out, at)
+}
+
+/// What is different, or nothing.
+priv fn difference(blood: str, name: str, kernel: str, its_name: str) -> str {
+    let (a, a_words) = in_blood(blood, name)
+    let (b, b_words) = in_kernel(kernel, its_name)
+    if a_words != b_words { return "$name has ${a_words * 4} bytes here and ${b_words * 4} in the kernel" }
+    if b.len() == 0 { return "$name is empty" }
+    for f in b {
+        let found = false
+        for g in a { if g.at == f.at { found = g.name == f.name && g.kind == f.kind } }
+        if !found { return "$name has something else than ${f.name} at byte ${f.at * 4}" }
+    }
+    ""
+}
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) }
+
+test "Blood and the kernel agree on every struct" {
+    provide { std.sys.Host } {
+        let kernel = text_of("native/kernel.slang")?
+        let gpu = text_of("src/gpu.blood")?
+        for n in ["Tri", "Normals", "Instance", "Paint", "Sheet", "SkyCell", "LightTri", "Params", "First", "Pick", "Glint", "Drawing"] { assert difference(gpu, n, kernel, n) == "" }
+        assert difference(gpu, "GpuMaterial", kernel, "Material") == ""
+        assert difference(gpu, "GpuLayer", kernel, "Layer") == ""
+        assert difference(text_of("src/bvh.blood")?, "Node", kernel, "Node") == ""
+        assert difference(text_of("src/effort.blood")?, "Unit", kernel, "Unit") == ""
+        // Does it notice?
+        assert difference(gpu, "Sheet", kernel.replace("uint first, w, h, flags;", "uint first, h, w, flags;"), "Sheet") == "Sheet has something else than h at byte 4"
+        assert difference(gpu, "Tri", kernel.replace("float3p v0, e1, e2;", "float3p v0, e1;"), "Tri") == "Tri has 36 bytes here and 24 in the kernel"
+    }
+}
+
+test "Blood, the kernel and the bridges agree on every flag" {
+    provide { std.sys.Host } {
+        let kernel = text_of("native/kernel.slang")?
+        for f in [("OVER", OVER), ("OWN", OWN), ("STRAIGHT", STRAIGHT), ("BOUNCED", BOUNCED), ("BLOCKED", BLOCKED), ("AWAY", AWAY), ("ELSEWHERE", ELSEWHERE), ("COLOUR", COLOUR)] { assert kernel.contains("${f.0} = ${f.1}u") }
+        assert kernel.contains("THE_SUN = 0xfffffffeu, THE_SKY = 0xfffffffdu, BEHIND = 0xfffffffcu, A_LAMP = 1u << 31") && THE_SUN == 0xffff_fffe && THE_SKY == 0xffff_fffd && BEHIND == 0xffff_fffc && A_LAMP == 1 << 31
+        for f in [("SMOOTH", SMOOTH), ("LAMP", LAMP), ("FLOOR", FLOOR), ("PAINTED", PAINTED), ("SHEER", SHEER), ("UNLINED", UNLINED), ("BEAM", BEAM), ("REAL", REAL), ("STEPS", STEPS), ("PLAIN", UNSHADED), ("PAPER", PAPER), ("HATCH", HATCH), ("DOTS", DOTTED), ("COLORED", COLORED), ("EACH", EACH), ("IN_WORLD", IN_WORLD), ("AROUND", AROUND), ("ONCE", ONCE), ("SIDES", SIDES)] { assert kernel.contains("${f.0} = ${f.1}u") }
+        let bridge = text_of("native/bridge.h")?
+        for f in [("PROCESSOR", PROCESSOR), ("SHARED_MEMORY", SHARED_MEMORY), ("RAY_HARDWARE", RAY_HARDWARE), ("SLIM_KERNELS", SLIM_KERNELS), ("DIRECT_MEMORY", DIRECT_MEMORY), ("METALFX", METALFX), ("FIRST_HITS", FIRST_HITS), ("OIDN", OIDN), ("TRIANGLES", TRIANGLES), ("WITH_PAINT", WITH_PAINT), ("WITH_LAYERS", WITH_LAYERS)] { assert bridge.contains("${f.0} = ${f.1}") }
+        let denoiser = text_of("native/oidn.h")?
+        assert denoiser.contains("enum { OWN_WAY, QUICK_LOOK, FILM_FRAME, BEST };") && OWN_WAY == 0 && QUICK_LOOK == 1 && FILM_FRAME == 2 && BEST == 3
+    }
+}
+
+/// The sum that the `cksum` program gives.
+priv fn cksum(data: [u8]) -> u32 {
+    let sum: u32 = 0
+    let left = data.len()
+    let i: u64 = 0
+    while i < data.len() || left > 0 {
+        let b: u32 = if i < data.len() { data[i].to_u32() } else { (left & 255).to_u32() }
+        if i >= data.len() { left >>= 8 }
+        i += 1
+        sum ^= b << 24
+        for _ in 0u64..8 { sum = if sum >> 31 != 0 { (sum << 1) ^ 0x04c1_1db7 } else { sum << 1 } }
+    }
+    sum ^ 0xffff_ffff
+}
+
+test "the kernel for Vulkan is up to date" {
+    provide { std.sys.Host } {
+        assert cksum(b"123456789") == 930766865
+        let source = std.bytes.of_str("${text_of("native/shared.h")?}${text_of("native/kernel.slang")?}")
+        // If this fails, run native/build_vulkan.sh.
+        assert text_of("native/kernel_spv.h")?.contains("// kernel.slang ${cksum(source)} ${source.len()}\n")
+    }
+}
+
+test "the kernel has room for all samples of a unit" {
+    provide { std.sys.Host } { assert text_of("native/kernel.slang")?.contains("CONST uint MOST = $SLICE;") }
+}

@@ -1,0 +1,391 @@
+/// Surfaces made of layers, each a pattern painted over what is below it. The kernel paints them; this reads them, and
+/// has some ready-made ones.
+namespace kiln
+
+/// The patterns, in the kernel's order.
+pub const PATTERNS: [str; 13] = ["all", "noise", "cells", "bricks", "wood", "veins", "weave", "speckles", "stripes", "checks", "top", "ramp", "image"]
+/// How much of the surface each covers, and how soft its edges are, when a layer doesn't say.
+const USUAL: [(f32, f32); 13] = [(1.0, 0.0), (0.5, 0.4), (1.0, 0.3), (1.0, 0.2), (1.0, 0.0), (0.12, 0.6), (0.5, 0.0), (0.4, 0.1), (0.5, 0.0), (0.5, 0.0), (0.3, 0.3), (1.0, 0.0), (1.0, 0.0)]
+const BRICKS: u64 = 3
+const WEAVE: u64 = 6
+const IMAGE: u64 = 12
+
+/// Materials to start from with `like`. They are written as anyone could in a scene.
+pub const READY: str = r##"{
+  "oak": {"color": "#b98a5a", "roughness": 0.45, "layers": [
+    {"name": "grain", "pattern": "wood", "size": 0.012, "color": "#7d5330", "amount": 0.75, "warp": 0.5, "roughness": 0.6, "height": -0.0001},
+    {"name": "tone", "pattern": "noise", "size": [0.6, 0.08, 0.08], "color": "#8f6238", "amount": 0.35}]},
+  "walnut": {"color": "#6b4630", "roughness": 0.4, "layers": [
+    {"name": "grain", "pattern": "wood", "size": 0.016, "color": "#2e1a10", "amount": 0.8, "warp": 1.4, "roughness": 0.5, "height": -0.0001},
+    {"name": "tone", "pattern": "noise", "size": [0.7, 0.1, 0.1], "color": "#402718", "amount": 0.5}]},
+  "planks": {"color": "#1c120b", "roughness": 0.9, "layers": [
+    {"name": "boards", "pattern": "bricks", "size": [1.4, 0.14], "gap": 0.003, "shift": "random", "color": "#a87a4e", "roughness": 0.42, "vary": 0.28, "height": 0.002},
+    {"name": "grain", "pattern": "wood", "each": true, "size": 0.014, "color": "#6d4526", "amount": 0.7, "warp": 1, "roughness": 0.55, "height": -0.0001}]},
+  "bricks": {"color": "#a39a8c", "roughness": 0.95, "layers": [
+    {"name": "mortar", "pattern": "noise", "size": 0.01, "color": "#7e766b", "height": 0.0008},
+    {"name": "bricks", "pattern": "bricks", "size": [0.22, 0.075], "gap": 0.012, "warp": 0.02, "soft": 0.35, "color": "#96452f", "roughness": 0.85, "vary": 0.35, "height": 0.008},
+    {"name": "burnt", "pattern": "noise", "each": true, "size": 0.08, "cover": 0.35, "soft": 0.7, "color": "#5c2a20", "amount": 0.7},
+    {"name": "grit", "pattern": "noise", "size": 0.008, "detail": 5, "cover": 0.5, "soft": 1, "height": 0.0015}]},
+  "tiles": {"color": "#b5b0a6", "roughness": 0.9, "layers": [
+    {"name": "tiles", "pattern": "bricks", "size": [0.2, 0.2], "gap": 0.004, "shift": 0, "soft": 0.08, "color": "#e9e6dd", "roughness": 0.12, "vary": 0.05, "height": 0.002}]},
+  "concrete": {"color": "#9b9890", "roughness": 0.85, "layers": [
+    {"name": "clouds", "pattern": "noise", "size": 0.7, "detail": 6, "soft": 1, "color": "#76736c", "amount": 0.4},
+    {"name": "stains", "pattern": "noise", "size": 0.25, "detail": 6, "cover": 0.3, "color": "#b4b1a8", "amount": 0.45},
+    {"name": "pits", "pattern": "speckles", "size": 0.018, "cover": 0.12, "warp": 0.8, "color": "#5d5a54", "height": -0.001},
+    {"name": "grain", "pattern": "noise", "size": 0.006, "detail": 3, "soft": 1, "height": 0.0004}]},
+  "plaster": {"color": "#e3ddd0", "roughness": 0.9, "layers": [
+    {"name": "strokes", "pattern": "noise", "size": [0.12, 0.12, 0.05], "detail": 5, "soft": 1, "warp": 0.6, "height": 0.002},
+    {"name": "tone", "pattern": "noise", "size": 0.8, "soft": 1, "color": "#cfc6b4", "amount": 0.5}]},
+  "marble": {"color": "#eceae6", "roughness": 0.12, "layers": [
+    {"name": "clouds", "pattern": "noise", "size": 0.35, "detail": 6, "soft": 1, "warp": 1, "color": "#c9c8c6", "amount": 0.6},
+    {"name": "veins", "pattern": "veins", "size": 0.7, "detail": 5, "warp": 0.6, "cover": 0.022, "soft": 1, "color": "#5f6266", "amount": 0.8},
+    {"name": "fine", "pattern": "veins", "size": 0.25, "detail": 5, "warp": 0.8, "cover": 0.018, "soft": 1, "color": "#85878a", "amount": 0.45}]},
+  "granite": {"color": "#a9a39c", "roughness": 0.25, "layers": [
+    {"name": "pink", "pattern": "cells", "size": 0.009, "color": "#b39a8d", "vary": 0.5},
+    {"name": "grey", "pattern": "noise", "size": 0.009, "detail": 3, "cover": 0.35, "soft": 0.05, "color": "#6d6b6a"},
+    {"name": "black", "pattern": "noise", "size": 0.006, "detail": 3, "cover": 0.16, "soft": 0.05, "color": "#171717", "roughness": 0.12}]},
+  "terrazzo": {"color": "#dcd6ca", "roughness": 0.2, "layers": [
+    {"name": "large", "pattern": "speckles", "size": 0.045, "cover": 0.85, "warp": 1, "soft": 0.02, "color": "#a65f45", "vary": 0.5},
+    {"name": "dark", "pattern": "speckles", "size": 0.036, "cover": 0.7, "warp": 1, "soft": 0.02, "seed": 3, "color": "#4c5a58", "vary": 0.5},
+    {"name": "small", "pattern": "speckles", "size": 0.018, "cover": 0.8, "warp": 1, "soft": 0.02, "seed": 7, "color": "#c39b5f", "vary": 0.6}]},
+  "cobbles": {"color": "#4b443b", "roughness": 0.95, "layers": [
+    {"name": "stones", "pattern": "cells", "size": [0.13, 0.13, 0.13], "gap": 0.006, "soft": 0.45, "warp": 0.15, "color": "#8b867e", "vary": 0.35, "roughness": 0.7, "height": 0.018},
+    {"name": "wear", "pattern": "noise", "size": 0.05, "detail": 6, "soft": 1, "color": "#5f5b55", "amount": 0.5, "height": 0.002}]},
+  "asphalt": {"color": "#2f2f31", "roughness": 0.9, "layers": [
+    {"name": "stones", "pattern": "cells", "size": 0.012, "soft": 1, "color": "#4a4a4c", "vary": 0.7, "height": 0.003},
+    {"name": "patches", "pattern": "noise", "size": 0.9, "soft": 1, "color": "#232325", "amount": 0.6}]},
+  "sand": {"color": "#d0b183", "roughness": 0.95, "layers": [
+    {"name": "ripples", "pattern": "noise", "size": [0.08, 0.5, 0.25], "detail": 2, "soft": 1, "warp": 0.8, "height": 0.006},
+    {"name": "tone", "pattern": "noise", "size": 0.7, "soft": 1, "color": "#b89465", "amount": 0.5},
+    {"name": "grains", "pattern": "noise", "size": 0.004, "detail": 2, "soft": 1, "color": "#a5834f", "amount": 0.4, "height": 0.0008}]},
+  "soil": {"color": "#4e3725", "roughness": 0.95, "layers": [
+    {"name": "clumps", "pattern": "noise", "size": 0.05, "detail": 6, "soft": 1, "color": "#33231a", "height": 0.012},
+    {"name": "stones", "pattern": "speckles", "size": 0.06, "cover": 0.15, "warp": 0.5, "soft": 0.5, "color": "#6b5f52", "vary": 0.4, "height": 0.008}]},
+  "snow": {"color": "#eef2f7", "roughness": 0.6, "layers": [
+    {"name": "drifts", "pattern": "noise", "size": 0.3, "detail": 3, "soft": 1, "height": 0.02},
+    {"name": "crystals", "pattern": "noise", "size": 0.004, "detail": 2, "soft": 1, "height": 0.0008}]},
+  "moss": {"color": "#46591f", "roughness": 0.95, "layers": [
+    {"name": "cushions", "pattern": "cells", "size": 0.05, "soft": 1, "warp": 0.6, "color": "#6b8431", "vary": 0.4, "height": 0.01},
+    {"name": "tufts", "pattern": "noise", "size": 0.006, "detail": 4, "soft": 1, "color": "#33450f", "amount": 0.8, "height": 0.003}]},
+  "rust": {"color": "#7d4526", "roughness": 0.9, "layers": [
+    {"name": "dark", "pattern": "noise", "size": 0.09, "detail": 7, "soft": 1, "warp": 0.5, "color": "#43241a", "height": 0.0008},
+    {"name": "bright", "pattern": "noise", "size": 0.05, "detail": 7, "cover": 0.3, "soft": 0.8, "color": "#a8622f", "amount": 0.8, "height": 0.0006},
+    {"name": "metal", "pattern": "noise", "size": 0.35, "detail": 7, "cover": 0.25, "soft": 0.08, "warp": 0.6, "seed": 5, "color": "#8c8a86", "metallic": 1, "roughness": 0.38, "height": -0.0012}]},
+  "brushed steel": {"color": "#c3c5c8", "metallic": 1, "roughness": 0.3, "layers": [
+    {"name": "strokes", "pattern": "noise", "size": [0.3, 0.0015, 0.0015], "detail": 3, "soft": 1, "color": "#a9abae", "roughness": 0.42, "height": 0.00001}]},
+  "gold": {"color": "#ffcf70", "metallic": 1, "roughness": 0.18},
+  "copper": {"color": "#e59a74", "metallic": 1, "roughness": 0.28, "layers": [
+    {"name": "tarnish", "pattern": "noise", "size": 0.2, "detail": 5, "soft": 1, "color": "#a45f40", "amount": 0.5, "roughness": 0.45},
+    {"name": "patina", "pattern": "noise", "size": 0.12, "detail": 7, "cover": 0.22, "soft": 0.4, "warp": 0.8, "color": "#4f9383", "metallic": 0, "roughness": 0.85, "height": 0.0003}]},
+  "linen": {"color": "#c9bda3", "roughness": 0.95, "layers": [
+    {"name": "threads", "pattern": "weave", "size": 0.0016, "color": "#ddd2ba", "vary": 0.25, "height": 0.0005}]},
+  "denim": {"color": "#27406b", "roughness": 0.95, "layers": [
+    {"name": "threads", "pattern": "weave", "size": 0.0014, "cover": 0.25, "color": "#b9c0c8", "vary": 0.3, "height": 0.0005},
+    {"name": "worn", "pattern": "noise", "size": 0.25, "detail": 5, "soft": 1, "color": "#7d93b5", "amount": 0.35}]},
+  "leather": {"color": "#5b321d", "roughness": 0.5, "layers": [
+    {"name": "folds", "pattern": "cells", "size": 0.006, "gap": 0.0005, "soft": 1, "warp": 0.8, "color": "#734228", "vary": 0.12, "roughness": 0.4, "height": 0.0007},
+    {"name": "tone", "pattern": "noise", "size": 0.12, "soft": 1, "color": "#46240f", "amount": 0.5}]},
+  "bark": {"color": "#33261c", "roughness": 0.95, "layers": [
+    {"name": "ridges", "pattern": "cells", "size": [0.045, 0.045, 0.2], "gap": 0.003, "soft": 0.8, "warp": 0.8, "color": "#6d5743", "vary": 0.3, "height": 0.014},
+    {"name": "grit", "pattern": "noise", "size": [0.012, 0.012, 0.04], "detail": 5, "soft": 1, "color": "#4a392b", "amount": 0.6, "height": 0.003}]}
+}"##
+
+pub fn ready_made() -> std.json.Value { try { std.json.Value.parse(READY)? } catch { std.json.Bad { .. } => .Null } }
+
+priv fn write_object(fields: [(str, str)]) -> str { "{${std.text.join(["${quote(f.0)}: ${f.1}" for f in fields], ", ")}}" }
+
+priv fn field_texts(v: std.json.Value) -> Vec<(str, str)> { [(k.clone(), child(v, k).encode()) for k in keys_of(v)] }
+
+/// `mine` laid over `theirs`, field by field.
+priv fn laid_over(theirs: std.json.Value, mine: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [f.clone() for f in field_texts(theirs) if mine.get_view(f.0) is .None]
+    for f in field_texts(mine) { out.push(f.clone()) }
+    move out
+}
+
+/// Fills in what materials with a `like` take from the ready-made one. A layer with a name it has already changes that layer,
+/// and any other goes on top.
+pub fn dress_up(doc: std.json.Value) -> std.json.Value fails { Issue } {
+    let all = child(doc, "materials")
+    let ready: std.json.Value = .Null
+    let patches: Vec<Patch> = []
+    for name in keys_of(all) {
+        let mine = child(all, name)
+        let like = text(mine, .Null, "like")
+        if like.is_empty() { continue }
+        if ready.is_null() { ready = ready_made() }
+        let theirs = child(ready, like)
+        // The check that follows says what is wrong with it.
+        if !theirs.is_object() { continue }
+        let fields: Vec<(str, str)> = [f.clone() for f in laid_over(theirs, mine) if f.0 != "layers"]
+        let below = child(theirs, "layers")
+        let above = child(mine, "layers")
+        let layers: Vec<str> = []
+        let used: Vec<str> = []
+        for i in 0..below.len() {
+            let .Some(b) = below.at_view(i) else { continue }
+            let own = text(b, .Null, "name")
+            let done = false
+            for j in 0..above.len() {
+                if above.at_view(j) is .Some(a) && text(a, .Null, "name") == own {
+                    layers.push(write_object(laid_over(b, a)))
+                    used.push(own.clone())
+                    done = true
+                }
+            }
+            if !done { layers.push(b.encode()) }
+        }
+        for j in 0..above.len() { if above.at_view(j) is .Some(a) && position_of(used, text(a, .Null, "name")) is .None { layers.push(a.encode()) } }
+        if layers.len() > 0 { fields.push(("layers", "[${std.text.join(layers, ", ")}]")) }
+        patches.push(Patch { path: ["materials", name.clone()], text: write_object(fields) })
+    }
+    if patches.len() == 0 { return doc.clone() }
+    patched(doc, patches)?
+}
+
+/// Makes a place for `materials.floor.layers.grain.size` when `grain` comes from what the floor is `like`.
+pub fn make_room(doc: std.json.Value, path: [str]) -> std.json.Value fails { Issue } {
+    if path.len() < 4 || path[0] != "materials" || path[2] != "layers" { return doc.clone() }
+    let m = child(child(doc, "materials"), path[1])
+    let theirs = child(child(ready_made(), text(m, .Null, "like")), "layers")
+    let mine = child(m, "layers")
+    let there = false
+    for i in 0..mine.len() { if mine.at_view(i) is .Some(x) && text(x, .Null, "name") == path[3] { there = true } }
+    let known = false
+    for i in 0..theirs.len() { if theirs.at_view(i) is .Some(x) && text(x, .Null, "name") == path[3] { known = true } }
+    if there || !known { return doc.clone() }
+    let list: Vec<str> = []
+    for i in 0..mine.len() { if mine.at_view(i) is .Some(x) { list.push(x.encode()) } }
+    list.push("{\"name\": ${quote(path[3])}}")
+    patched(doc, [Patch { path: ["materials", path[1].clone(), "layers"], text: "[${std.text.join(list, ", ")}]" }])?
+}
+
+/// The pictures a layer can have: what they are called, in the kernel's order.
+pub const PICTURES: [str; 4] = ["image", "roughness_image", "metallic_image", "normal_image"]
+
+/// Opens a picture once. A sky's holds light, not colours.
+pub fn Library.photo(mut l: Library, path: str, sky: bool) -> u64 needs { std.sys.Fs } fails { BadMesh, std.sys.IoError } {
+    let key = if sky { "sky $path" } else { path.clone() }
+    for i in 0..l.photos.len() { if l.photos[i].path == key { return i } }
+    if !sky && is_clip(path) {
+        let (w, h) = size_of_clip(path)?
+        l.photos.push(Photo { path: key, w, h, pixels: [], clip: path.clone() })
+        return l.photos.len() - 1
+    }
+    let data = std.sys.Fs.read(path)?
+    let p = if sky && path.ends_with(".hdr") { read_hdr(data)? } else {
+        let pic = image.decode(data, image.Caps { max_pixels: 1 << 28 }) catch { _ => fail BadMesh { path: "", message: "can't be read; use a .png or .jpg${if sky { ", or a .hdr" } else { "" }}" } }
+        let image.Image { w, h, pixels } = move pic
+        let p = Photo { path: "", w, h, pixels: move pixels }
+        if sky { light_of(move p) } else { move p }
+    }
+    p.path = key
+    l.photos.push(move p)
+    l.photos.len() - 1
+}
+
+/// Opens every picture that the materials and the sky ask for, so that what is wrong with them shows early.
+pub fn open_photos(doc: std.json.Value, dir: str, mut l: Library, mut out: Vec<Issue>) needs { std.sys.Fs } {
+    let wanted: Vec<(str, str, bool)> = []
+    let all = child(doc, "materials")
+    for m in keys_of(all) {
+        let layers = child(child(all, m), "layers")
+        for i in 0..layers.len() {
+            let .Some(y) = layers.at_view(i) else { continue }
+            let any = false
+            for f in PICTURES { if y.get_view(f) is .Some(v) && v.as_str() is .Some(file) {
+                wanted.push(("materials.$m.layers[$i].$f", file, false))
+                any = true
+            } }
+            let kind = text(y, .Null, "pattern")
+            let plays = false
+            for f in PICTURES { if is_clip(text(y, .Null, f)) { plays = true } }
+            if y.get_view("moment") is .Some(_) && !plays { out.push(Issue { path: "materials.$m.layers[$i].moment", message: "is for videos, and this layer has none" }) }
+            if any && kind != "image" { out.push(Issue { path: "materials.$m.layers[$i]", message: "has pictures, so its \"pattern\" has to be \"image\"" }) }
+            if !any && kind == "image" { out.push(Issue { path: "materials.$m.layers[$i]", message: "needs an \"image\", or one of ${std.text.join([quote(f) for f in PICTURES[1..]], ", ")}" }) }
+        }
+    }
+    let e = child(doc, "environment")
+    if e.get_view("image") is .Some(v) && v.as_str() is .Some(file) { wanted.push(("environment.image", file, true)) }
+    for w in wanted {
+        try { let _ = l.photo(std.path.join(dir, w.1), w.2)? } catch {
+            BadMesh { message, .. } => out.push(Issue { path: w.0.clone(), message: "${w.1} $message" })
+            std.sys.IoError { .. } => out.push(Issue { path: w.0.clone(), message: "there is no picture at ${std.path.join(dir, w.1)}" })
+        }
+    }
+}
+
+/// Reads the layers of one material onto the end of `out`, and says so in `m`.
+pub fn read_layers(doc: std.json.Value, schema: std.json.Value, photos: [Photo], dir: str, mut m: GpuMaterial, mut out: Vec<GpuLayer>) {
+    let list = child(doc, "layers")
+    let s = child(child(child(schema, "properties"), "layers"), "items")
+    let tint = color(doc, schema, "tint")
+    let big = num(doc, schema, "pattern_scale")
+    m.color = m.color.mul(tint)
+    let rough = num(doc, schema, "roughness_scale")
+    m.roughness = std.f32.min(m.roughness * rough, 1.0)
+    m.layer = out.len().to_u32()
+    m.layers = list.len().to_u32()
+    for i in 0..list.len() {
+        let .Some(o) = list.at_view(i) else { continue }
+        let kind = position_of(PATTERNS, text(o, s, "pattern")) ?? 0
+        let y = GpuLayer { kind: kind.to_u32(), amount: num(o, s, "amount"), vary: num(o, s, "vary"), warp: num(o, s, "warp"), glow: num(o, s, "glow"), bumps: num(o, s, "normal_strength")
+            detail: whole(o, s, "detail"), seed: whole(o, s, "seed") * 7919 + i.to_u32() * 104729, height: num(o, s, "height") * big, gap: num(o, s, "gap") * big
+            at: (vec(o, s, "position") ?? math.Vec3.ZERO).scale(big), cover: USUAL[kind].0, soft: USUAL[kind].1 }
+        if o.get_view("cover") is .Some(_) { y.cover = num(o, s, "cover") }
+        if o.get_view("soft") is .Some(_) { y.soft = num(o, s, "soft") }
+        if o.get_view("roughness") is .Some(_) || o.get_view("roughness_image") is .Some(_) { y.roughness = std.f32.min((if o.get_view("roughness") is .Some(_) { num(o, s, "roughness") } else { 1.0 }) * rough, 1.0) }
+        if o.get_view("metallic") is .Some(_) || o.get_view("metallic_image") is .Some(_) { y.metallic = if o.get_view("metallic") is .Some(_) { num(o, s, "metallic") } else { 1.0 } }
+        if o.get_view("color") is .Some(_) || o.get_view("image") is .Some(_) {
+            y.color = (if o.get_view("color") is .Some(_) { color(o, s, "color") } else { math.Vec3.ONE }).mul(tint)
+            y.flags |= COLORED
+        }
+        if y.height != 0.0 || o.get_view("normal_image") is .Some(_) { m.layers |= RELIEF }
+        if field(o, s, "each") is .Some(v) && v.as_bool() == .Some(true) { y.flags |= EACH }
+        if text(o, s, "space") == "world" { y.flags |= IN_WORLD }
+        if text(o, s, "wrap") == "around" { y.flags |= AROUND }
+        if field(o, s, "tiled") is .Some(v) && v.as_bool() == .Some(false) { y.flags |= ONCE }
+        y.flags |= (position_of(["all", "left", "right", "front", "back", "bottom", "top"], text(o, s, "side")) ?? 0).to_u32() << SIDES
+        // A word means that every row is somewhere else.
+        y.shift = if field(o, s, "shift") is .Some(v) { (v.as_f64() ?? -1.0).to_f32() } else { 0.5 }
+        for k in 0u64..4 {
+            let file = text(o, .Null, PICTURES[k])
+            if file.is_empty() { continue }
+            let path = std.path.join(dir, file)
+            for q in 0..photos.len() { if photos[q].path == path { y.tex[k] = q.to_u32() } }
+        }
+        let size = field(o, s, "size")
+        y.size = if size is .Some(v) && v.is_array() { v3(item(v, 0), item(v, 1), if v.len() > 2 { item(v, 2) } else { item(v, 0) }) } else {
+            let n = num(o, s, "size")
+            let first = y.tex[0] & y.tex[1] & y.tex[2] & y.tex[3]
+            for k in 0u64..4 { if y.tex[k] != NOTHING { first = y.tex[k] } }
+            v3(n, if kind == BRICKS { n / 3.0 } else if kind == IMAGE && first != NOTHING { n * photos[first.to_u64()].h.to_f32() / photos[first.to_u64()].w.to_f32() } else { n }, n)
+        }
+        y.size = y.size.scale(big)
+        let q = turn_of(vec(o, s, "rotation") ?? math.Vec3.ZERO)
+        y.x = q.mul_vec3(math.Vec3.X)
+        y.y = q.mul_vec3(math.Vec3.Y)
+        y.z = q.mul_vec3(math.Vec3.Z)
+        y.share = share_of(y)
+        out.push(y)
+    }
+}
+
+/// The layers of a scene, with their pictures on the GPU.
+pub fn Stage.hang_layers(mut st: Stage, s: Scene) -> Vec<GpuLayer> {
+    let out = s.layers.clone()
+    for i in 0..out.len() { for k in 0u64..4 { if out[i].tex[k] != NOTHING {
+        let which = out[i].tex[k].to_u64()
+        let then: Option<f64> = .None
+        if !st.library.photos[which].clip.is_empty() { for p in s.playing { if p.0 == i { then = .Some(p.1) } } }
+        out[i].tex[k] = if then is .Some(t) { st.screen(which, t) } else { st.sheet_of(which) }
+    } } }
+    move out
+}
+
+/// How much of a surface a pattern covers on average. The kernel uses this where nobody can tell the pattern itself. The numbers for
+/// veins, speckles, cells and wood fit what comes out of 400,000 spots each, to within 0.04.
+priv fn share_of(y: GpuLayer) -> f32 {
+    let k = PATTERNS[y.kind.to_u64()]
+    let (s, gap) = (y.soft, y.gap / y.size.x)
+    if k == "noise" || k == "top" || k == "stripes" || k == "weave" { return y.cover }
+    if k == "speckles" { return y.cover * (0.182 - 0.262 * s + 0.118 * s * s) }
+    if k == "veins" { return 1.0 - std.f32.exp(-y.cover * (0.3 + 0.45 * y.detail.to_f32()) * (1.0 - 0.5 * s)) }
+    if k == "cells" { return (0.922 - 0.36 * s + 0.05 * s * s) * std.f32.exp(-4.0 * gap - 3.5 * gap * gap) }
+    if k == "wood" { return 0.4 }
+    if k == "ramp" || k == "checks" { return 0.5 }
+    if k == "bricks" { return std.f32.max(1.0 - gap, 0.0) * std.f32.max(1.0 - y.gap / y.size.y, 0.0) }
+    1.0
+}
+
+/// A material as it looks from afar, without its layers.
+pub fn overall(m: GpuMaterial, layers: [GpuLayer]) -> GpuMaterial {
+    let out = m
+    let first = m.layer.to_u64()
+    // Of the last bricks or cells, for what is on each of them.
+    let below: f32 = 1.0
+    for i in first..first + (m.layers & ~RELIEF).to_u64() {
+        let y = layers[i]
+        let k = y.amount * y.share * (if (y.flags & EACH) != 0 { below } else { 1.0 })
+        if (y.flags & COLORED) != 0 {
+            if y.tex[0] == NOTHING { out.color = blend3(out.color, y.color, k) }
+            out.emission = blend3(out.emission, y.color.scale(y.glow), k)
+            out.transmission *= 1.0 - k
+        }
+        if y.roughness >= 0.0 { out.roughness += (y.roughness - out.roughness) * k }
+        if y.metallic >= 0.0 { out.metallic += (y.metallic - out.metallic) * k }
+        if position_of(["bricks", "cells", "speckles", "stripes", "checks"], PATTERNS[y.kind.to_u64()]) is .Some(_) { below = y.share * (if (y.flags & EACH) != 0 { below } else { 1.0 }) }
+    }
+    out.layers = 0
+    out
+}
+
+/// How large the patterns of a material are, for someone who sees only light that comes from it. Faint ones count for less, and what
+/// isn't the same everywhere for more than any.
+priv fn widest_of(m: GpuMaterial, whole: GpuMaterial, layers: [GpuLayer]) -> f32 {
+    let most: f32 = 0.0
+    let first = m.layer.to_u64()
+    for i in first..first + (m.layers & ~RELIEF).to_u64() {
+        let y = layers[i]
+        let off: f32 = 0.0
+        if (y.flags & COLORED) != 0 {
+            let d = y.color.sub(whole.color)
+            off = std.f32.max(std.f32.max(d.x.abs(), d.y.abs()), d.z.abs()) + y.glow + y.vary * 0.5
+        }
+        if y.roughness >= 0.0 { off = std.f32.max(off, (y.roughness - whole.roughness).abs() * 0.3) }
+        if y.metallic >= 0.0 { off = std.f32.max(off, (y.metallic - whole.metallic).abs() * 0.5) }
+        let kind = PATTERNS[y.kind.to_u64()]
+        // From 0.2 on, which is what stripes of black and light grey have, it counts in full.
+        let weight = std.f32.min(off * y.amount * std.f32.sqrt(std.f32.max(y.share * (1.0 - y.share), 0.0)) * 5.0, 1.0)
+        if kind == "image" { weight = 1.0 }
+        let once = kind == "image" || kind == "top" || kind == "ramp" || (y.flags >> SIDES) != 0
+        most = std.f32.max(most, weight * (if once { 1.0e6 } else { std.f32.min(y.size.x, std.f32.min(y.size.y, y.size.z)) }))
+    }
+    most
+}
+
+/// Puts the average of every material with layers next to it, for paths that are too blurred to tell them apart.
+pub fn add_averages(mut all: Vec<GpuMaterial>, layers: [GpuLayer]) {
+    for i in 0..all.len() {
+        if all[i].layers == 0 { continue }
+        let whole = overall(all[i], layers)
+        all[i].plain = all.len().to_u32()
+        all[i].widest = widest_of(all[i], whole, layers)
+        all.push(whole)
+    }
+}
+
+/// `kiln example surfaces`: every ready-made material on a ball, before a wall that shows how to make one.
+pub fn surfaces_scene() -> str {
+    let names = keys_of(ready_made())
+    let materials: Vec<str> = []
+    let objects: Vec<str> = []
+    for i in 0..names.len() {
+        let id = names[i].replace(" ", "_")
+        materials.push("    ${quote(id)}: {\"like\": ${quote(names[i])}}")
+        let x = ((i % 8).to_f64() - 3.5) * 0.7
+        let y = 1.4 - (i / 8).to_f64() * 0.7
+        objects.push("    {\"name\": ${quote(id)}, \"shape\": \"sphere\", \"material\": ${quote(id)}, \"anchor\": \"bottom\", \"position\": [${short(x.to_f32())}, ${short(y.to_f32())}, 0], \"scale\": 0.56}")
+    }
+    r##"{
+  "render": {"width": 1280, "height": 720, "samples": 128},
+  "camera": {"position": [0, -4.6, 1.9], "look_at": [0, 1, 0.42], "fov": 36},
+  "environment": {"sky": {"sun_height": 40, "sun_turn": -140}},
+  "materials": {
+    "floor": {"like": "concrete", "tint": [0.8, 0.8, 0.8]},
+    "old_wall": {"like": "bricks", "layers": [
+      {"name": "bricks", "color": "#b9b0a0", "vary": 0.2},
+      {"name": "paint", "pattern": "noise", "size": 0.5, "detail": 7, "cover": 0.6, "soft": 0.05, "color": "#3f6f73", "roughness": 0.6, "height": 0.001},
+      {"name": "damp", "pattern": "ramp", "size": 0.5, "warp": 1, "color": "#3b3a30", "amount": 0.7},
+      {"name": "dust", "pattern": "top", "cover": 0.3, "color": "#cfc8b8"}
+    ]},
+@materials
+  },
+  "objects": [
+    {"name": "ground", "shape": "plane", "material": "floor", "scale": 400},
+    {"name": "wall", "shape": "box", "material": "old_wall", "anchor": "bottom", "position": [0, 2.3, 0], "scale": [6.4, 0.25, 1.3]},
+@objects
+  ]
+}
+"##.replace("@materials", std.text.join(materials, ",\n")).replace("@objects", std.text.join(objects, ",\n"))
+}

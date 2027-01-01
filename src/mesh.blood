@@ -1,0 +1,385 @@
+/// Built-in shapes, and packing any mesh into the triangle and normal buffers the GPU reads.
+namespace kiln
+
+@derive(Copy, Eq)
+pub struct Corners { a: u32, b: u32, c: u32 }
+
+pub struct Mesh {
+    verts: Vec<math.Vec3> = []
+    /// Empty, or indexed by `normal_idx`.
+    normals: Vec<math.Vec3> = []
+    tris: Vec<Corners> = []
+    /// Empty when normals share the position indices.
+    normal_idx: Vec<Corners> = []
+}
+
+@derive(Copy, Eq)
+pub enum Shading { Auto, Flat, Smooth }
+
+/// A mesh placed in the shared buffers.
+@derive(Copy)
+pub struct Placed {
+    root: u32, bounds: Box3, smooth: bool, first: u64, count: u64
+    first_node: u64 = 0, nodes: u64 = 0
+    /// Where its colours start in `paints`, if it has any.
+    paint: Option<u64> = .None
+}
+
+/// Every triangle and node in the scene. Meshes are appended one after another.
+pub struct Geometry {
+    tris: Vec<Tri> = []
+    normals: Vec<Normals> = []
+    nodes: Vec<Node> = []
+    paints: Vec<Paint> = []
+    /// Whether what `put` adds will hardly meet any rays, see `plain_tree`.
+    hasty: bool = false
+}
+
+@inline(always)
+pub fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3 { x, y, z } }
+
+pub fn plane() -> Mesh {
+    Mesh {
+        verts: [v3(-0.5, -0.5, 0.0), v3(0.5, -0.5, 0.0), v3(0.5, 0.5, 0.0), v3(-0.5, 0.5, 0.0)]
+        tris: [Corners { a: 0, b: 1, c: 2 }, Corners { a: 0, b: 2, c: 3 }]
+    }
+}
+
+pub fn cube() -> Mesh {
+    let m = Mesh {}
+    for i in 0u64..8 {
+        m.verts.push(v3(if i & 1 == 0 { -0.5 } else { 0.5 }, if i & 2 == 0 { -0.5 } else { 0.5 }, if i & 4 == 0 { -0.5 } else { 0.5 }))
+    }
+    let quads: [[u32; 4]; 6] = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]]
+    for q in quads {
+        m.tris.push(Corners { a: q[0], b: q[1], c: q[2] })
+        m.tris.push(Corners { a: q[0], b: q[2], c: q[3] })
+    }
+    m
+}
+
+/// Spins runs of [radius, height] points around z. Runs meet at a sharp edge.
+priv fn spin(runs: [Vec<(f32, f32)>], steps: u64) -> Mesh {
+    let m = Mesh {}
+    for run in runs {
+        let first = m.verts.len().to_u32()
+        for i in 0..run.len() {
+            let a = run[if i > 0 { i - 1 } else { 0 }]
+            let b = run[std.num.min(i + 1, run.len() - 1)]
+            for k in 0..steps {
+                let (s, c) = std.f32.sin_cos(k.to_f32() * std.f32.TAU / steps.to_f32())
+                m.verts.push(v3(run[i].0 * c, run[i].0 * s, run[i].1))
+                m.normals.push(v3((b.1 - a.1) * c, (b.1 - a.1) * s, a.0 - b.0).normalize_or_zero())
+            }
+        }
+        for i in 0..run.len() - 1 { for k in 0..steps {
+            let p = first + (i * steps + k).to_u32()
+            let q = first + (i * steps + (k + 1) % steps).to_u32()
+            let up = steps.to_u32()
+            if run[i].0 > 0.0 { m.tris.push(Corners { a: p, b: q, c: q + up }) }
+            if run[i + 1].0 > 0.0 { m.tris.push(Corners { a: p, b: q + up, c: p + up }) }
+        } }
+    }
+    m
+}
+
+pub fn cylinder() -> Mesh { spin([[(0.0, -0.5), (0.5, -0.5)], [(0.5, -0.5), (0.5, 0.5)], [(0.5, 0.5), (0.0, 0.5)]], 128) }
+pub fn cone_mesh() -> Mesh { spin([[(0.0, -0.5), (0.5, -0.5)], [(0.5, -0.5), (0.0, 0.5)]], 128) }
+/// 1 m across and a quarter as thick.
+pub fn torus() -> Mesh {
+    let run: Vec<(f32, f32)> = []
+    for i in 0u64..49 {
+        let (s, c) = std.f32.sin_cos(i.to_f32() * std.f32.TAU / 48.0)
+        run.push((0.375 + 0.125 * c, 0.125 * s))
+    }
+    spin([run], 128)
+}
+
+priv fn midpoint(mut m: Mesh, mut seen: Map<u64, u32>, a: u32, b: u32) -> u32 {
+    let key: u64 = if a < b { (a.to_u64() << 32) | b.to_u64() } else { (b.to_u64() << 32) | a.to_u64() }
+    if seen.lookup(key) is .Some(i) { return i }
+    let p = m.normals[a.to_u64()].add(m.normals[b.to_u64()]).normalize_or_zero()
+    let i = m.normals.len().to_u32()
+    m.normals.push(p)
+    seen.insert(key, i)
+    i
+}
+
+/// Icosphere of diameter 1 with exact normals.
+pub fn sphere(levels: u64) -> Mesh {
+    let g: f32 = 1.618034
+    let corners: [[f32; 3]; 12] = [
+        [-1.0, g, 0.0], [1.0, g, 0.0], [-1.0, -g, 0.0], [1.0, -g, 0.0], [0.0, -1.0, g], [0.0, 1.0, g],
+        [0.0, -1.0, -g], [0.0, 1.0, -g], [g, 0.0, -1.0], [g, 0.0, 1.0], [-g, 0.0, -1.0], [-g, 0.0, 1.0],
+    ]
+    let faces: [[u32; 3]; 20] = [
+        [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11], [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+        [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9], [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
+    ]
+    let m = Mesh {}
+    for p in corners { m.normals.push(v3(p[0], p[1], p[2]).normalize_or_zero()) }
+    for f in faces { m.tris.push(Corners { a: f[0], b: f[1], c: f[2] }) }
+    for _ in 0..levels {
+        let seen: Map<u64, u32> = Map.new()
+        let next: Vec<Corners> = []
+        for i in 0..m.tris.len() {
+            let t = m.tris[i]
+            let x = midpoint(mut m, mut seen, t.a, t.b)
+            let y = midpoint(mut m, mut seen, t.b, t.c)
+            let z = midpoint(mut m, mut seen, t.c, t.a)
+            next.push(Corners { a: t.a, b: x, c: z })
+            next.push(Corners { a: t.b, b: y, c: x })
+            next.push(Corners { a: t.c, b: z, c: y })
+            next.push(Corners { a: x, b: y, c: z })
+        }
+        m.tris = move next
+    }
+    for n in m.normals { m.verts.push(n.scale(0.5)) }
+    m
+}
+
+/// Octahedral encoding: 16 bits per axis, error under 0.01 degrees.
+pub fn pack_normal(n: math.Vec3) -> u32 {
+    let s = n.x.abs() + n.y.abs() + n.z.abs()
+    let k: f32 = if s > 1e-20 { 1.0 / s } else { 0.0 }
+    let x = n.x * k
+    let y = n.y * k
+    if n.z < 0.0 {
+        let fx = (1.0 - y.abs()) * std.f32.copysign(1.0, x)
+        y = (1.0 - x.abs()) * std.f32.copysign(1.0, y)
+        x = fx
+    }
+    let qx = ((x * 0.5 + 0.5) * 65535.0 + 0.5).to_u32()
+    let qy = ((y * 0.5 + 0.5) * 65535.0 + 0.5).to_u32()
+    qx | (qy << 16)
+}
+
+/// Area-weighted vertex normals, for meshes that ask for smooth shading but bring none.
+pub fn make_normals(mut m: Mesh) {
+    m.normals = Vec.filled(m.verts.len(), math.Vec3.ZERO)
+    m.normal_idx = []
+    for t in m.tris {
+        let a = m.verts[t.a.to_u64()]
+        let n = m.verts[t.b.to_u64()].sub(a).cross(m.verts[t.c.to_u64()].sub(a))
+        for i in [t.a, t.b, t.c] { m.normals[i.to_u64()] = m.normals[i.to_u64()].add(n) }
+    }
+}
+
+/// A place in the buffers for a mesh that keeps being replaced by another one. It has as many nodes and colours as triangles.
+@derive(Copy)
+pub struct Plot { first: u64, count: u64, node: u64, paint: u64, taken: bool = true }
+
+/// Adds a mesh that will be gone again before long, where one was before if it fits.
+pub fn Geometry.put(mut g: Geometry, mut rooms: Vec<Plot>, mut m: Mesh, shading: Shading, uv: [(f32, f32)], tint: [u32]) -> (Placed, u64) needs { std.tasks.Tasks } {
+    let own = Geometry { hasty: g.hasty }
+    let p = own.add(mut m, shading)
+    own.paint(mut p, m.tris, uv, tint)
+    g.put_own(mut rooms, own, p)
+}
+
+/// The same for what is in `own`, where `p` is all there is.
+pub fn Geometry.put_own(mut g: Geometry, mut rooms: Vec<Plot>, own: Geometry, p: Placed) -> (Placed, u64) {
+    let n = own.tris.len()
+    let best = rooms.len()
+    for i in 0..rooms.len() { if !rooms[i].taken && rooms[i].count >= n && (best == rooms.len() || rooms[i].count < rooms[best].count) { best = i } }
+    if best == rooms.len() {
+        let r = Plot { first: g.tris.len(), count: n + n / 2 + 64, node: g.nodes.len(), paint: g.paints.len() }
+        for _ in 0..r.count {
+            g.tris.push(Tri { v0: math.Vec3.ZERO, e1: math.Vec3.ZERO, e2: math.Vec3.ZERO })
+            g.normals.push(Normals { n: [0, 0, 0] })
+            g.nodes.push(Node { lmin: math.Vec3.ZERO, left: 0, lmax: math.Vec3.ZERO, right: 0, rmin: math.Vec3.ZERO, rmax: math.Vec3.ZERO })
+            g.paints.push(Paint { uv: [0.0; 6], tint: [0; 3] })
+        }
+        rooms.push(r)
+    }
+    rooms[best].taken = true
+    let r = rooms[best]
+    let _ = std.slice.copy_from(mut g.tris[r.first..r.first + n], own.tris)
+    let _ = std.slice.copy_from(mut g.normals[r.first..r.first + n], own.normals)
+    let nodes: Vec<Node> = []
+    let root = plant(mut nodes, own.nodes, p.root, r.first, r.node)
+    let _ = std.slice.copy_from(mut g.nodes[r.node..r.node + nodes.len()], nodes)
+    let paint: Option<u64> = .None
+    if p.paint is .Some(_) {
+        let _ = std.slice.copy_from(mut g.paints[r.paint..r.paint + n], own.paints)
+        paint = .Some(r.paint)
+    }
+    (Placed { root, bounds: p.bounds, smooth: p.smooth, first: r.first, count: p.count, first_node: r.node, nodes: p.nodes, paint }, best)
+}
+
+/// Builds the mesh's tree and appends it to `g`. Leaves the mesh's triangles in the tree's order.
+pub fn Geometry.add(mut g: Geometry, mut m: Mesh, shading: Shading) -> Placed needs { std.tasks.Tasks } { g.add_from(mut m, shading, g.tris.len(), g.nodes.len()) }
+
+/// Appends what is in `own`, where `p` is all there is.
+pub fn Geometry.graft(mut g: Geometry, own: Geometry, move p: Placed) -> Placed {
+    let first = g.tris.len()
+    assert first + own.tris.len() <= 0x1000_0000
+    let node = g.nodes.len()
+    let root = plant(mut g.nodes, own.nodes, p.root, first, node)
+    g.tris.append_copy(own.tris)
+    g.normals.append_copy(own.normals)
+    let paint: Option<u64> = if p.paint is .Some(_) { .Some(g.paints.len()) } else { .None }
+    g.paints.append_copy(own.paints)
+    Placed { root, bounds: p.bounds, smooth: p.smooth, first, count: p.count, first_node: node, nodes: p.nodes, paint }
+}
+
+/// The same for a `g` whose first triangle and node to come will be these.
+priv fn Geometry.add_from(mut g: Geometry, mut m: Mesh, shading: Shading, first: u64, first_node: u64) -> Placed needs { std.tasks.Tasks } {
+    let smooth = match shading { .Auto => m.normals.len() > 0, .Flat => false, .Smooth => true }
+    if smooth && m.normals.len() == 0 { make_normals(mut m) }
+    let prims: Vec<Prim> = Vec.with_capacity<Prim>(m.tris.len())
+    for i in 0..m.tris.len() {
+        let t = m.tris[i]
+        let b = Box3 {}.add(m.verts[t.a.to_u64()]).add(m.verts[t.b.to_u64()]).add(m.verts[t.c.to_u64()])
+        prims.push(Prim { b, id: i.to_u32() })
+    }
+    let tree = if g.hasty { plain_tree(prims, first_node, first, false) } else { wide_tree(mut prims, first_node, first) }
+    g.tris.reserve(prims.len())
+    g.normals.reserve(prims.len())
+    let own_idx = m.normal_idx.len() > 0
+    let sorted: Vec<Corners> = Vec.with_capacity<Corners>(prims.len())
+    for p in prims {
+        let i = p.id.to_u64()
+        let t = m.tris[i]
+        sorted.push(t)
+        let a = m.verts[t.a.to_u64()]
+        g.tris.push(Tri { v0: a, e1: m.verts[t.b.to_u64()].sub(a), e2: m.verts[t.c.to_u64()].sub(a) })
+        // Indexed by triangle, so flat meshes still need their slots.
+        g.normals.push(if smooth {
+            let n = if own_idx { m.normal_idx[i] } else { t }
+            Normals { n: [pack_normal(m.normals[n.a.to_u64()]), pack_normal(m.normals[n.b.to_u64()]), pack_normal(m.normals[n.c.to_u64()])] }
+        } else { Normals { n: [0, 0, 0] } })
+    }
+    m.tris = move sorted
+    m.normal_idx = []
+    g.nodes.append_copy(tree.nodes)
+    Placed { root: tree.root, bounds: tree.bounds, smooth, first, count: prims.len(), first_node, nodes: tree.nodes.len() }
+}
+
+/// Gives a placed mesh its texture coordinates and colours.
+pub fn Geometry.paint(mut g: Geometry, mut p: Placed, tris: [Corners], uv: [(f32, f32)], tint: [u32]) {
+    if uv.len() == 0 && tint.len() == 0 { return }
+    p.paint = .Some(g.paints.len())
+    for t in tris {
+        let q = Paint { uv: [0.0; 6], tint: [0xffff_ffff; 3] }
+        let k: u64 = 0
+        for c in [t.a, t.b, t.c] {
+            if uv.len() > 0 {
+                q.uv[k * 2] = uv[c.to_u64()].0
+                q.uv[k * 2 + 1] = uv[c.to_u64()].1
+            }
+            if tint.len() > 0 { q.tint[k] = tint[c.to_u64()] }
+            k += 1
+        }
+        g.paints.push(q)
+    }
+}
+
+/// Where a vertex went, and its packed normal.
+@derive(Copy)
+pub struct Moved { at: math.Vec3 = math.Vec3.ZERO, normal: u32 = 0 }
+
+priv fn leaf_box(tris: [Tri], child: u32) -> Box3 {
+    let first = (child & 0x0fff_ffff).to_u64()
+    let b = Box3 {}
+    for i in first..first + ((child >> 28) & 7).to_u64() + 1 {
+        let q = tris[i]
+        b = b.add(q.v0).add(q.v0.add(q.e1)).add(q.v0.add(q.e2))
+    }
+    b
+}
+
+/// The box around whatever a child reference leads to.
+priv fn Geometry.box_of(g: Geometry, child: u32) -> Box3 { if child & LEAF != 0 { leaf_box(g.tris, child) } else { g.nodes[child.to_u64()].around() } }
+
+/// Exact bounds of a placed mesh. Rotated boxes of boxes are too loose to stand things on a floor, but
+/// good enough to skip whatever they show to be inside already, which is nearly everything.
+pub fn Geometry.extent(g: Geometry, p: Placed, t: math.Transform) -> Box3 {
+    let b = Box3 {}
+    let wait: [u32; 64] = [p.root; 64]
+    let n: u64 = 1
+    while n > 0 {
+        n -= 1
+        let c = wait[n]
+        if c & LEAF != 0 {
+            let first = (c & 0x0fff_ffff).to_u64()
+            for i in first..first + ((c >> 28) & 7).to_u64() + 1 {
+                let q = g.tris[i]
+                b = b.add(t.transform_point3(q.v0)).add(t.transform_point3(q.v0.add(q.e1))).add(t.transform_point3(q.v0.add(q.e2)))
+            }
+            continue
+        }
+        let k = g.nodes[c.to_u64()]
+        if sticks_out(k.rmin, k.rmax, t, b) {
+            wait[n] = k.right
+            n += 1
+        }
+        if sticks_out(k.lmin, k.lmax, t, b) {
+            wait[n] = k.left
+            n += 1
+        }
+    }
+    b
+}
+
+/// The same for some of the triangles, one after the other.
+pub fn Geometry.extent_of(g: Geometry, from: u64, to: u64, t: math.Transform) -> Box3 {
+    let b = Box3 {}
+    for i in from..to {
+        let q = g.tris[i]
+        b = b.add(t.transform_point3(q.v0)).add(t.transform_point3(q.v0.add(q.e1))).add(t.transform_point3(q.v0.add(q.e2)))
+    }
+    b
+}
+
+@inline(always)
+priv fn sticks_out(min: math.Vec3, max: math.Vec3, t: math.Transform, b: Box3) -> bool {
+    let c = t.transform_point3(min.add(max).scale(0.5))
+    let h = max.sub(min).scale(0.5)
+    let x = h.x * t.x_axis.x.abs() + h.y * t.y_axis.x.abs() + h.z * t.z_axis.x.abs()
+    let y = h.x * t.x_axis.y.abs() + h.y * t.y_axis.y.abs() + h.z * t.z_axis.y.abs()
+    let z = h.x * t.x_axis.z.abs() + h.y * t.y_axis.z.abs() + h.z * t.z_axis.z.abs()
+    // Written so that a box with no inside yet, or one that isn't a number, counts as sticking out.
+    !(c.x - x >= b.min.x && c.x + x <= b.max.x && c.y - y >= b.min.y && c.y + y <= b.max.y && c.z - z >= b.min.z && c.z + z <= b.max.z)
+}
+
+/// Triangles or nodes that one thread takes at a time.
+const SHARE: u64 = 2048
+
+/// Finds the boxes of a mesh's tree again after its triangles moved, which takes a fraction of the time of building one. Children always come after their parents, so each stretch
+/// of nodes can be done from its end, and the few that need a box from another stretch wait.
+pub fn Geometry.refit(mut g: Geometry, p: Placed) needs { std.tasks.Tasks } {
+    let all = g.tris[..]
+    std.tasks.par_for_chunks_mut(mut g.nodes[p.first_node..p.first_node + p.nodes], SHARE) { c, own =>
+        let from = p.first_node + c * SHARE
+        let i = own.len()
+        while i > 0 {
+            i -= 1
+            let n = own[i]
+            let l = near_box(own, from, all, n.left)
+            let r = near_box(own, from, all, n.right)
+            match (l, r) {
+                (.Some(a), .Some(b)) => { own[i] = Node { lmin: a.min, left: n.left, lmax: a.max, right: n.right, rmin: b.min, rmax: b.max } }
+                _ => { own[i].waits = 1 }
+            }
+        }
+    }
+    let i = p.first_node + p.nodes
+    while i > p.first_node {
+        i -= 1
+        let n = g.nodes[i]
+        if n.waits == 0 { continue }
+        let l = g.box_of(n.left)
+        let r = g.box_of(n.right)
+        g.nodes[i] = Node { lmin: l.min, left: n.left, lmax: l.max, right: n.right, rmin: r.min, rmax: r.max }
+    }
+}
+
+/// The box of a child, if this stretch of nodes knows it.
+@inline(always)
+priv fn near_box(own: [Node], from: u64, tris: [Tri], child: u32) -> Option<Box3> {
+    if child & LEAF != 0 { return .Some(leaf_box(tris, child)) }
+    let at = child.to_u64() - from
+    if at >= own.len() || own[at].waits != 0 { return .None }
+    .Some(own[at].around())
+}

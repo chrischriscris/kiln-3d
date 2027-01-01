@@ -1,0 +1,389 @@
+/// Checks a scene against `SCHEMA` and collects every mistake, so one round trip fixes them all.
+namespace kiln
+
+@derive(std.Json)
+pub struct Issue {
+    path: str
+    message: str
+    @std.Json(omit_empty: true)
+    suggestion: str = ""
+}
+
+pub fn Issue.text(i: Issue) -> str {
+    let s: str = ""
+    if !i.path.is_empty() { s.push("${i.path}: ") }
+    s.push(i.message)
+    if !i.suggestion.is_empty() { s.push(" (did you mean ${i.suggestion}?)") }
+    s
+}
+
+pub fn quote(s: str) -> str { std.json.encode(s) }
+
+/// Edit distance, ignoring case.
+priv fn distance(a: str, b: str) -> u64 {
+    let row: Vec<u64> = [j for j in 0u64..b.len() + 1]
+    for i in 0..a.len() {
+        let diag = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let same = (a.byte(i) | 32) == (b.byte(j) | 32)
+            let next = std.num.min(diag + (if same { 0u64 } else { 1 }), std.num.min(row[j] + 1, row[j + 1] + 1))
+            diag = row[j + 1]
+            row[j + 1] = next
+        }
+    }
+    row[b.len()]
+}
+
+/// Names people bring from Blender, glTF and other tools.
+const ALIASES: [(str, str); 127] = [
+    ("rigid_body", "physics"), ("rigidbody", "physics"), ("dynamics", "physics"), ("simulation", "physics"), ("restitution", "bounce"), ("bounciness", "bounce"), ("elasticity", "bounce"), ("weight", "mass"), ("angular_velocity", "spin"), ("linear_velocity", "velocity"), ("collider", "fit"), ("collision_shape", "fit"), ("constraints", "joints"), ("target", "to"), ("limits", "opens"), ("pinned", "fixed"), ("static", "fixed"), ("dynamic", "free"),
+    ("texture", "layers"), ("textures", "layers"), ("texture", "image"), ("map", "image"), ("hdri", "image"), ("hdr", "image"), ("preset", "like"), ("base", "like"), ("template", "like"),
+    ("coverage", "cover"), ("density", "cover"), ("softness", "soft"), ("contrast", "soft"), ("octaves", "detail"), ("distortion", "warp"), ("mortar", "gap"), ("displacement", "height"), ("bump", "height"),
+    ("elevation", "sun_height"), ("turbidity", "haze"), ("voronoi", "cells"),
+    ("action", "clip"), ("pose", "bones"), ("joints", "bones"), ("skeleton", "bones"), ("loop", "clip_loop"),
+    ("location", "position"), ("base_color", "color"), ("albedo", "color"), ("target", "look_at"), ("size", "scale"),
+    ("dimensions", "scale"), ("mesh", "shape"), ("type", "shape"), ("intensity", "power"), ("energy", "power"), ("strength", "power"),
+    ("strength", "emission_strength"), ("spp", "samples"), ("metalness", "metallic"), ("path", "file"), ("rotate", "rotation"),
+    ("translation", "position"), ("focal_length", "fov"), ("azimuth", "orbit"), ("direction", "from"), ("side", "from"), ("motion_blur", "shutter"), ("animation", "animate"), ("keyframes", "animate"), ("cube", "box"), ("resolution", "width"), ("array", "repeat"),
+    ("operation", "op"), ("boolean", "op"), ("mode", "op"), ("subtract", "cut"), ("difference", "cut"), ("union", "add"), ("intersect", "keep"), ("intersection", "keep"), ("color", "paint"),
+    ("smooth", "blend"), ("bevel", "round"), ("corner_radius", "round"), ("thickness", "shell"), ("profile", "outline"), ("path", "points"), ("taper", "top"), ("noise", "bumps"), ("symmetry", "mirror"),
+    ("capsule", "tube"), ("pipe", "tube"), ("donut", "torus"), ("revolve", "lathe"),
+    ("head", "at"), ("tail", "to"), ("pivot", "at"), ("origin", "at"), ("end", "to"), ("rig", "bones"), ("armature", "bones"), ("animations", "clips"), ("actions", "clips"), ("joint", "bone"),
+    ("ik", "reach"), ("ik_target", "reach"), ("goal", "reach"), ("target", "reach"), ("influence", "reach_amount"), ("pole", "bend"), ("chain_length", "joints"), ("offset", "grip"),
+    ("parent", "on"), ("attach", "on"), ("attached_to", "on"), ("child_of", "on"), ("socket", "on"), ("held_by", "on"),
+    ("shape_keys", "morphs"), ("shapekeys", "morphs"), ("morph_targets", "morphs"), ("blend_shapes", "morphs"), ("blendshapes", "morphs"), ("expressions", "morphs"), ("visemes", "morphs"), ("face", "morphs"), ("weights", "morphs"), ("shapes", "morphs"),
+]
+
+/// The closest option in quotes, or "" when nothing is close.
+pub fn suggest(word: str, options: [str]) -> str {
+    for a in ALIASES {
+        if distance(a.0, word) == 0 {
+            for o in options { if o == a.1 { return quote(o) } }
+        }
+    }
+    let best: str = ""
+    let least = std.num.max(word.len() / 3, 1u64) + 2
+    for o in options {
+        let d = distance(word, o)
+        if d < least {
+            least = d
+            best = o.clone()
+        }
+    }
+    if best.is_empty() { "" } else { quote(best) }
+}
+
+priv fn kind_of(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { .. } => "true or false",
+        .Number { .. } => "a number",
+        .Str { .. } => "a string",
+        .List { .. } => "a list",
+        .Object { .. } => "an object",
+    }
+}
+
+priv fn shown(v: std.json.Value) -> str {
+    let s = v.encode()
+    if s.len() > 60 { kind_of(v) } else { s }
+}
+
+pub fn at(v: std.json.Value, key: str) -> Option<view std.json.Value> from { v } { v.get_view(key) }
+
+/// Keys of an object, in order.
+pub fn keys_of(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } { for i in 0..keys.len() { out.push(keys.get(i).clone()) } }
+    out
+}
+
+priv fn limit(s: std.json.Value, key: str, fallback: f64) -> f64 {
+    if s.get_view(key) is .Some(v) { v.as_f64() ?? fallback } else { fallback }
+}
+
+/// 16 when `c` isn't a hex digit.
+pub fn hex_digit(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { (c - '0').to_u32() } else if (c | 32) >= 'a' && (c | 32) <= 'f' { ((c | 32) - 'a').to_u32() + 10 } else { 16 }
+}
+
+pub fn is_hex_color(s: str) -> bool {
+    if s.len() != 7 || s.byte(0) != '#' { return false }
+    for i in 1u64..7 { if hex_digit(s.byte(i)) > 15 { return false } }
+    true
+}
+
+/// Whether a plain value fits. Objects never come through here.
+priv fn fits(v: std.json.Value, s: std.json.Value) -> bool {
+    if s.get_view("anyOf") is .Some(any) {
+        for i in 0..any.len() { if any.at_view(i) is .Some(o) && fits(v, o) { return true } }
+        return false
+    }
+    if s.get_view("enum") is .Some(options) {
+        for i in 0..options.len() { if options.at_view(i) is .Some(o) && o == v { return true } }
+        return false
+    }
+    let ty = if s.get_view("type") is .Some(t) { t.as_str() ?? "" } else { "" }
+    if ty == "string" {
+        let text = v.as_str() ?? return false
+        let .Some(p) = s.get_view("pattern") else { return true }
+        return is_hex_color(text) || ((p.as_str() ?? "").ends_with(")?$$") && is_clear_color(text))
+    }
+    if ty == "array" {
+        if !v.is_array() || v.len().to_f64() < limit(s, "minItems", 0.0) || v.len().to_f64() > limit(s, "maxItems", 1.0e18) { return false }
+        if s.get_view("items") is .Some(item) {
+            for i in 0..v.len() { if v.at_view(i) is .Some(x) && !fits(x, item) { return false } }
+        }
+        return true
+    }
+    if ty == "boolean" { return v.is_bool() }
+    let x = v.as_f64() ?? return false
+    if !v.is_number() || !x.is_finite() || x.abs() > 1.0e12 { return false }
+    if ty == "integer" && x != std.f64.floor(x) { return false }
+    x >= limit(s, "minimum", -1.0e12) && x <= limit(s, "maximum", 1.0e12) && x > limit(s, "exclusiveMinimum", -1.0e13)
+}
+
+/// `#rrggbbaa`, which only drawings take.
+pub fn is_clear_color(s: str) -> bool { s.len() == 9 && is_hex_color(s[..7].clone()) && hex_digit(s.byte(7)) < 16 && hex_digit(s.byte(8)) < 16 }
+
+pub fn number(x: f64) -> str { if x == std.f64.floor(x) { "${x.to_i64()}" } else { "$x" } }
+
+priv fn wanted(s: std.json.Value) -> str {
+    if s.get_view("title") is .Some(t) { return t.as_str() ?? "" }
+    let ty = if s.get_view("type") is .Some(t) { t.as_str() ?? "" } else { "" }
+    if ty == "string" { return "a string" }
+    if ty == "boolean" { return "true or false" }
+    let what = if ty == "integer" { "a whole number" } else { "a number" }
+    let low = limit(s, "minimum", 0.0)
+    if s.get_view("minimum") is .None && s.get_view("maximum") is .None { what } else if s.get_view("maximum") is .Some(_) { "$what from ${number(low)} to ${number(limit(s, "maximum", 0.0))}" } else { "$what of at least ${number(low)}" }
+}
+
+pub fn check(v: std.json.Value, s: std.json.Value, root: std.json.Value, path: str, mut out: Vec<Issue>) {
+    if s.get_view("$$ref") is .Some(r) {
+        let name = (r.as_str() ?? "").replace("#/$$defs/", "")
+        if root.get_view("$$defs") is .Some(defs) && defs.get_view(name) is .Some(def) {
+            // One of the ways to write it may be an object, which has fields to look at.
+            if v.is_object() && def.get_view("anyOf") is .Some(any) {
+                for i in 0..any.len() { if any.at_view(i) is .Some(o) && o.get_view("properties") is .Some(_) { return check(v, o, root, path, mut out) } }
+            }
+            if !fits(v, def) { out.push(Issue { path: path.clone(), message: "expected ${wanted(def)}, got ${shown(v)}" }) }
+        }
+        return
+    }
+    if s.get_view("enum") is .Some(options) {
+        if fits(v, s) { return }
+        let names: Vec<str> = []
+        for i in 0..options.len() { if options.at_view(i) is .Some(o) { names.push(o.as_str() ?? "") } }
+        let hint = if v.as_str() is .Some(word) { suggest(word, names) } else { "" }
+        let list = std.text.join([quote(n) for n in names], ", ")
+        out.push(Issue { path: path.clone(), message: "expected one of $list, got ${shown(v)}", suggestion: hint })
+        return
+    }
+    // What is only told about may be anything.
+    let told = keys_of(s)
+    if told.is_empty() || told.len() == 1 && told[0] == "description" { return }
+    let ty = if s.get_view("type") is .Some(t) { t.as_str() ?? "" } else { "" }
+    if ty == "array" {
+        if !v.is_array() {
+            out.push(Issue { path: path.clone(), message: "expected a list, got ${kind_of(v)}" })
+            return
+        }
+        if s.get_view("items") is .Some(item) {
+            for i in 0..v.len() { if v.at_view(i) is .Some(x) { check(x, item, root, "$path[$i]", mut out) } }
+        }
+        return
+    }
+    if ty != "object" {
+        if !fits(v, s) { out.push(Issue { path: path.clone(), message: "expected ${wanted(s)}, got ${shown(v)}" }) }
+        return
+    }
+    if !v.is_object() {
+        out.push(Issue { path: path.clone(), message: "expected an object, got ${kind_of(v)}" })
+        return
+    }
+    let keys = keys_of(v)
+    let known: Vec<str> = if s.get_view("properties") is .Some(p) { keys_of(p) } else { [] }
+    for i in 0..keys.len() {
+        let k: str = keys[i].clone()
+        let here = if path.is_empty() { k.clone() } else { "$path.$k" }
+        for j in 0..i {
+            if keys[j] == k { out.push(Issue { path: here.clone(), message: "is written twice" }) }
+        }
+        let .Some(child) = v.get_view(k) else { continue }
+        if s.get_view("properties") is .Some(props) {
+            if props.get_view(k) is .Some(field) {
+                check(child, field, root, here, mut out)
+                continue
+            }
+            if s.get_view("additionalProperties") is .Some(item) && item.is_object() {
+                check(child, item, root, here, mut out)
+                continue
+            }
+            // Fields already present are not what a typo was meant to be.
+            let free: Vec<str> = []
+            for n in known { if v.get_view(n) is .None { free.push(n.clone()) } }
+            let hint = suggest(k, free)
+            let message: str = "unknown field"
+            if hint.is_empty() { message.push("; the fields here are ${std.text.join(known, ", ")}") }
+            out.push(Issue { path: here, message, suggestion: hint })
+        } else if s.get_view("additionalProperties") is .Some(item) {
+            check(child, item, root, here, mut out)
+        }
+    }
+    if s.get_view("required") is .Some(req) {
+        for i in 0..req.len() {
+            if req.at_view(i) is .Some(r) {
+                let name = r.as_str() ?? ""
+                if v.get_view(name) is .None { out.push(Issue { path: path.clone(), message: "missing required field ${quote(name)}" }) }
+            }
+        }
+    }
+}
+
+/// A new value, as JSON, for one place in a document.
+pub struct Patch { path: Vec<str>, text: str }
+
+/// Which item of a list `key` means: its number or its `name`.
+pub fn item_index(list: std.json.Value, key: str) -> u64 fails { Issue } {
+    let index = std.num.parse_u64(key) ?? std.u64.MAX
+    for i in 0..list.len() { if list.at_view(i) is .Some(x) && x.get_view("name") is .Some(n) && (n.as_str() ?? "") == key { index = i } }
+    if index >= list.len() {
+        let names: Vec<str> = []
+        for i in 0..list.len() { if list.at_view(i) is .Some(x) && x.get_view("name") is .Some(n) { names.push(n.as_str() ?? "") } }
+        fail Issue { path: "", message: "nothing in this list is called ${quote(key)}", suggestion: suggest(key, names) }
+    }
+    index
+}
+
+/// The same for many keys of one list, without going through all of it for each of them.
+priv fn item_indices(list: std.json.Value, keys: Vec<str>) -> Vec<u64> fails { Issue } {
+    if keys.len() < 8 { return [item_index(list, k)? for k in keys] }
+    let known: Map<str, u64> = Map.new()
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(x) && x.get_view("name") is .Some(n) { known.insert(n.as_str() ?? "", i) }
+    }
+    [known.get(k) ?? item_index(list, k)? for k in keys]
+}
+
+/// The patches in `active` that continue with `key`.
+priv fn under(patches: [Patch], active: [u64], depth: u64, key: str) -> Vec<u64> { [i for i in active if patches[i].path[depth] == key] }
+
+/// Whether the patches take `key` out. Setting a field to null leaves it out, as if it was never written.
+priv fn removed(patches: [Patch], active: [u64], depth: u64, key: str) -> bool {
+    let out = false
+    for i in active { if patches[i].path[depth] == key { out = patches[i].path.len() == depth + 1 && patches[i].text == "null" } }
+    out
+}
+
+priv fn insides<T>(move v: Vec<T>) -> buf<T> { match move v { Vec { items } => items } }
+
+/// An object of these fields.
+pub fn object_with(move keys: Vec<str>, move values: Vec<std.json.Value>) -> std.json.Value { std.json.Value.Object { keys: insides(move keys), values: insides(move values) } }
+
+pub fn list_with(move items: Vec<std.json.Value>) -> std.json.Value { std.json.Value.List { items: insides(move items) } }
+
+/// `v` with these fields instead of what it had, those that are new at its end. None takes one out.
+pub fn with_values(v: std.json.Value, move new: Vec<(str, Option<std.json.Value>)>) -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    if v is .Object { keys: had, .. } {
+        for i in 0..had.len() {
+            let k = had.get(i).clone()
+            let mine = false
+            for n in new { if n.0 == k { mine = true } }
+            if mine { continue }
+            values.push(if v.get_view(k) is .Some(x) { x.to_owned() } else { .Null })
+            keys.push(k)
+        }
+    }
+    for n in move new {
+        let (k, x) = move n
+        if move x is .Some(y) {
+            keys.push(k)
+            values.push(move y)
+        }
+    }
+    object_with(move keys, move values)
+}
+
+priv fn json_of(text: str) -> std.json.Value fails { Issue } {
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail Issue { path: "", message: "isn't a valid value" } }
+}
+
+/// `v` with every patch in `active` applied.
+priv fn mended(v: std.json.Value, patches: [Patch], active: [u64], depth: u64) -> std.json.Value fails { Issue } {
+    if active.len() == 0 { return v.clone() }
+    let last = active[active.len() - 1]
+    if patches[last].path.len() == depth { return json_of(patches[last].text)? }
+    // One that gives all of this a new value, and later ones that change something in that.
+    for n in 0..active.len() {
+        let k = active.len() - 1 - n
+        if patches[active[k]].path.len() > depth { continue }
+        let new = json_of(patches[active[k]].text)?
+        let later: Vec<u64> = [active[i] for i in k + 1..active.len()]
+        return mended(new, patches, later, depth)?
+    }
+    if v.is_array() {
+        let hits: Vec<Vec<u64>> = [[] for _ in 0u64..v.len()]
+        let which = item_indices(v, [patches[i].path[depth].clone() for i in active])?
+        for i in 0..active.len() { hits[which[i]].push(active[i]) }
+        let items: Vec<std.json.Value> = []
+        for i in 0..v.len() { if v.at_view(i) is .Some(x) { items.push(mended(x, patches, hits[i], depth + 1)?) } }
+        return list_with(move items)
+    }
+    if !v.is_object() && !v.is_null() { fail Issue { path: "", message: "can't set ${quote(patches[last].path[depth])} inside a plain value" } }
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for k in keys_of(v) {
+        let mine = under(patches, active, depth, k)
+        if mine.len() > 0 && removed(patches, active, depth, k) { continue }
+        if v.get_view(k) is .Some(x) { values.push(mended(x, patches, mine, depth + 1)?) } else { values.push(.Null) }
+        keys.push(k.clone())
+    }
+    let had = keys.len()
+    for i in active {
+        let k = patches[i].path[depth].clone()
+        if v.get_view(k) is .Some(_) { continue }
+        let seen = false
+        for a in had..keys.len() { if keys[a] == k { seen = true } }
+        if seen || removed(patches, active, depth, k) { continue }
+        values.push(mended(.Null, patches, under(patches, active, depth, k), depth + 1)?)
+        keys.push(k)
+    }
+    object_with(move keys, move values)
+}
+
+/// `v` with every patch applied in one go.
+pub fn patched(v: std.json.Value, patches: [Patch]) -> std.json.Value fails { Issue } {
+    let all: Vec<u64> = [i for i in 0u64..patches.len()]
+    mended(v, patches, all, 0)?
+}
+
+pub fn split_path(text: str) -> Vec<str> { [k.clone() for k in text.split(".")] }
+
+/// Applies `objects.ball.position=[0,0,1]`. Text that isn't JSON is taken as a string.
+pub fn assign(v: std.json.Value, text: str) -> std.json.Value fails { Issue } {
+    let eq = text.find("=") catch { NotFound => fail Issue { path: "--set $text", message: "expected path=value" } }
+    let raw: str = text[eq + 1..].clone()
+    let new = try { std.json.Value.parse(raw)?.encode() } catch { std.json.Bad { .. } => quote(raw) }
+    let left: str = text[..eq].clone()
+    try { patched(make_room(v, split_path(left))?, [Patch { path: split_path(left), text: new }])? } catch { Issue { message, suggestion, .. } => fail Issue { path: "--set $text", message, suggestion } }
+}
+
+/// Parses JSON, naming the line and column of a syntax error.
+pub fn parse(text: str) -> std.json.Value fails { Issue } {
+    try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { at, .. } => {
+            let line: u64 = 1
+            let col: u64 = 1
+            for i in 0..std.num.min(at, text.len()) {
+                if text.byte(i) == '\n' {
+                    line += 1
+                    col = 1
+                } else { col += 1 }
+            }
+            fail Issue { path: "line $line, column $col", message: "not valid JSON here" }
+        }
+    }
+}

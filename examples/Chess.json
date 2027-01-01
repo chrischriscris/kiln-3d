@@ -1,0 +1,673 @@
+{
+  "render": {"width": 1920, "height": 1200, "samples": 110, "exposure": 0.95},
+  "environment": {"sky": {"sun_height": 20, "sun_turn": -108, "sun_size": 1.2}},
+  "materials": {
+    "wall": {"like": "plaster", "tint": [1, 0.95, 0.88], "layers": [{"name": "strokes", "height": 0.0009}]},
+    "table": {"like": "oak", "tint": [0.62, 0.55, 0.5]},
+    "frame": {"color": "#3b3b3b"},
+    "light": {"like": "oak", "tint": [1, 0.97, 0.88], "roughness_scale": 0.6, "pattern_scale": 0.5},
+    "dark": {"like": "walnut", "tint": [0.6, 0.55, 0.55], "roughness_scale": 0.6, "pattern_scale": 0.5},
+    "box": {
+      "color": "#e0bd84",
+      "roughness": 0.28,
+      "layers": [{"name": "grain", "pattern": "wood", "size": 0.004, "color": "#c79a5c", "amount": 0.5}]
+    },
+    "ebony": {
+      "color": "#2c1c15",
+      "roughness": 0.25,
+      "layers": [{"name": "grain", "pattern": "wood", "size": 0.004, "color": "#170e0a", "amount": 0.6}]
+    }
+  },
+  "meshes": {
+    "pawn": {
+      "parts": [
+        {
+          "name": "body",
+          "shape": "lathe",
+          "outline": [
+            [0, 0],
+            [0.019, 0],
+            [0.019, 0.004],
+            [0.017, 0.007],
+            [0.0175, 0.01],
+            [0.013, 0.014],
+            [0.008, 0.022],
+            [0.0065, 0.031],
+            [0.011, 0.033],
+            [0.011, 0.035],
+            [0.006, 0.036],
+            [0, 0.036]
+          ],
+          "curve": false
+        },
+        {"name": "head", "shape": "sphere", "size": [0.018, 0.018, 0.018], "position": [0, 0, 0.043], "blend": 0.002}
+      ]
+    },
+    "rook": {
+      "parts": [
+        {
+          "name": "body",
+          "shape": "lathe",
+          "outline": [
+            [0, 0],
+            [0.019, 0],
+            [0.019, 0.004],
+            [0.017, 0.007],
+            [0.0175, 0.01],
+            [0.013, 0.014],
+            [0.0105, 0.022],
+            [0.0095, 0.04],
+            [0.0145, 0.044],
+            [0.0145, 0.056],
+            [0, 0.056]
+          ],
+          "curve": false
+        },
+        {"name": "hollow", "shape": "cylinder", "op": "cut", "size": [0.019, 0.019, 0.012], "position": [0, 0, 0.055]},
+        {"name": "gaps", "shape": "box", "op": "cut", "size": [0.05, 0.006, 0.009], "position": [0, 0, 0.0555]},
+        {"name": "gaps 2", "shape": "box", "op": "cut", "size": [0.006, 0.05, 0.009], "position": [0, 0, 0.0555]}
+      ]
+    },
+    "bishop": {
+      "parts": [
+        {
+          "name": "body",
+          "shape": "lathe",
+          "outline": [
+            [0, 0],
+            [0.019, 0],
+            [0.019, 0.004],
+            [0.017, 0.007],
+            [0.0175, 0.01],
+            [0.013, 0.014],
+            [0.0085, 0.024],
+            [0.0065, 0.045],
+            [0.012, 0.048],
+            [0.012, 0.0505],
+            [0.007, 0.052],
+            [0, 0.052]
+          ],
+          "curve": false
+        },
+        {
+          "name": "head",
+          "shape": "sphere",
+          "size": [0.0205, 0.0205, 0.029],
+          "position": [0, 0, 0.063],
+          "blend": 0.002
+        },
+        {
+          "name": "slit",
+          "shape": "box",
+          "op": "cut",
+          "size": [0.03, 0.0022, 0.016],
+          "rotation": [35, 0, 0],
+          "position": [0, 0.004, 0.069]
+        },
+        {"name": "tip", "shape": "sphere", "size": [0.006, 0.006, 0.006], "position": [0, 0, 0.079]}
+      ]
+    },
+    "queen": {
+      "parts": [
+        {
+          "name": "body",
+          "shape": "lathe",
+          "outline": [
+            [0, 0],
+            [0.019, 0],
+            [0.019, 0.004],
+            [0.017, 0.007],
+            [0.0175, 0.01],
+            [0.013, 0.014],
+            [0.01, 0.024],
+            [0.0068, 0.055],
+            [0.0135, 0.059],
+            [0.0135, 0.062],
+            [0.0085, 0.064],
+            [0.0145, 0.08],
+            [0.01, 0.081],
+            [0, 0.081]
+          ],
+          "curve": false
+        },
+        {
+          "name": "notches",
+          "shape": "sphere",
+          "op": "cut",
+          "size": [0.007, 0.007, 0.007],
+          "position": [0.0145, 0, 0.082],
+          "around": {"count": 9}
+        },
+        {"name": "ball", "shape": "sphere", "size": [0.01, 0.01, 0.01], "position": [0, 0, 0.084]}
+      ]
+    },
+    "king": {
+      "parts": [
+        {
+          "name": "body",
+          "shape": "lathe",
+          "outline": [
+            [0, 0],
+            [0.019, 0],
+            [0.019, 0.004],
+            [0.017, 0.007],
+            [0.0175, 0.01],
+            [0.013, 0.014],
+            [0.0105, 0.024],
+            [0.0072, 0.06],
+            [0.014, 0.064],
+            [0.014, 0.067],
+            [0.009, 0.069],
+            [0.0135, 0.087],
+            [0.004, 0.091],
+            [0, 0.091]
+          ],
+          "curve": false
+        },
+        {"name": "up", "shape": "box", "size": [0.0045, 0.0045, 0.016], "position": [0, 0, 0.098]},
+        {"name": "across", "shape": "box", "size": [0.013, 0.0045, 0.0045], "position": [0, 0, 0.099]}
+      ]
+    }
+  },
+  "objects": [
+    {"name": "table", "shape": "box", "material": "table", "scale": [2.6, 1.1, 0.05], "position": [0, 0, -0.046]},
+    {"name": "wall", "shape": "box", "material": "wall", "scale": [6, 0.1, 4], "position": [0, 0.62, 0.5]},
+    {
+      "name": "window",
+      "shape": "box",
+      "material": "frame",
+      "scale": [0.02, 0.05, 1.6],
+      "position": [-1.6, -0.5, 0.8],
+      "repeat": {"count": [1, 6, 1], "spacing": [1, 0.36, 1]}
+    },
+    {
+      "name": "window bar",
+      "shape": "box",
+      "material": "frame",
+      "scale": [0.02, 2.6, 0.05],
+      "position": [-1.6, -0.2, 0.55],
+      "repeat": {"count": [1, 1, 3], "spacing": [1, 1, 0.42]}
+    },
+    {"name": "board", "shape": "box", "material": "dark", "scale": [0.466, 0.466, 0.02], "position": [0, 0, -0.0108]},
+    {
+      "name": "square 00",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.182, -0.182, -0.002]
+    },
+    {
+      "name": "square 01",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.182, -0.13, -0.002]
+    },
+    {
+      "name": "square 02",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.182, -0.078, -0.002]
+    },
+    {
+      "name": "square 03",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.182, -0.026, -0.002]
+    },
+    {
+      "name": "square 04",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.182, 0.026, -0.002]
+    },
+    {
+      "name": "square 05",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.182, 0.078, -0.002]
+    },
+    {
+      "name": "square 06",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.182, 0.13, -0.002]
+    },
+    {
+      "name": "square 07",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.182, 0.182, -0.002]
+    },
+    {
+      "name": "square 10",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.13, -0.182, -0.002]
+    },
+    {
+      "name": "square 11",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.13, -0.13, -0.002]
+    },
+    {
+      "name": "square 12",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.13, -0.078, -0.002]
+    },
+    {
+      "name": "square 13",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.13, -0.026, -0.002]
+    },
+    {
+      "name": "square 14",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.13, 0.026, -0.002]
+    },
+    {
+      "name": "square 15",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.13, 0.078, -0.002]
+    },
+    {
+      "name": "square 16",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.13, 0.13, -0.002]
+    },
+    {
+      "name": "square 17",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.13, 0.182, -0.002]
+    },
+    {
+      "name": "square 20",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.078, -0.182, -0.002]
+    },
+    {
+      "name": "square 21",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.078, -0.13, -0.002]
+    },
+    {
+      "name": "square 22",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.078, -0.078, -0.002]
+    },
+    {
+      "name": "square 23",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.078, -0.026, -0.002]
+    },
+    {
+      "name": "square 24",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.078, 0.026, -0.002]
+    },
+    {
+      "name": "square 25",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.078, 0.078, -0.002]
+    },
+    {
+      "name": "square 26",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.078, 0.13, -0.002]
+    },
+    {
+      "name": "square 27",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.078, 0.182, -0.002]
+    },
+    {
+      "name": "square 30",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.026, -0.182, -0.002]
+    },
+    {
+      "name": "square 31",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.026, -0.13, -0.002]
+    },
+    {
+      "name": "square 32",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.026, -0.078, -0.002]
+    },
+    {
+      "name": "square 33",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.026, -0.026, -0.002]
+    },
+    {
+      "name": "square 34",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.026, 0.026, -0.002]
+    },
+    {
+      "name": "square 35",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.026, 0.078, -0.002]
+    },
+    {
+      "name": "square 36",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.026, 0.13, -0.002]
+    },
+    {
+      "name": "square 37",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [-0.026, 0.182, -0.002]
+    },
+    {
+      "name": "square 40",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.026, -0.182, -0.002]
+    },
+    {
+      "name": "square 41",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.026, -0.13, -0.002]
+    },
+    {
+      "name": "square 42",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.026, -0.078, -0.002]
+    },
+    {
+      "name": "square 43",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.026, -0.026, -0.002]
+    },
+    {
+      "name": "square 44",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.026, 0.026, -0.002]
+    },
+    {
+      "name": "square 45",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.026, 0.078, -0.002]
+    },
+    {
+      "name": "square 46",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.026, 0.13, -0.002]
+    },
+    {
+      "name": "square 47",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.026, 0.182, -0.002]
+    },
+    {
+      "name": "square 50",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.078, -0.182, -0.002]
+    },
+    {
+      "name": "square 51",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.078, -0.13, -0.002]
+    },
+    {
+      "name": "square 52",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.078, -0.078, -0.002]
+    },
+    {
+      "name": "square 53",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.078, -0.026, -0.002]
+    },
+    {
+      "name": "square 54",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.078, 0.026, -0.002]
+    },
+    {
+      "name": "square 55",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.078, 0.078, -0.002]
+    },
+    {
+      "name": "square 56",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.078, 0.13, -0.002]
+    },
+    {
+      "name": "square 57",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.078, 0.182, -0.002]
+    },
+    {
+      "name": "square 60",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.13, -0.182, -0.002]
+    },
+    {
+      "name": "square 61",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.13, -0.13, -0.002]
+    },
+    {
+      "name": "square 62",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.13, -0.078, -0.002]
+    },
+    {
+      "name": "square 63",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.13, -0.026, -0.002]
+    },
+    {
+      "name": "square 64",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.13, 0.026, -0.002]
+    },
+    {
+      "name": "square 65",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.13, 0.078, -0.002]
+    },
+    {
+      "name": "square 66",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.13, 0.13, -0.002]
+    },
+    {
+      "name": "square 67",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.13, 0.182, -0.002]
+    },
+    {
+      "name": "square 70",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.182, -0.182, -0.002]
+    },
+    {
+      "name": "square 71",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.182, -0.13, -0.002]
+    },
+    {
+      "name": "square 72",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.182, -0.078, -0.002]
+    },
+    {
+      "name": "square 73",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.182, -0.026, -0.002]
+    },
+    {
+      "name": "square 74",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.182, 0.026, -0.002]
+    },
+    {
+      "name": "square 75",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.182, 0.078, -0.002]
+    },
+    {
+      "name": "square 76",
+      "shape": "box",
+      "material": "light",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.182, 0.13, -0.002]
+    },
+    {
+      "name": "square 77",
+      "shape": "box",
+      "material": "dark",
+      "scale": [0.0512, 0.0512, 0.004],
+      "position": [0.182, 0.182, -0.002]
+    },
+    {"name": "king w40", "shape": "king", "material": "box", "position": [0.026, -0.182, 0]},
+    {"name": "queen w33", "shape": "queen", "material": "box", "position": [-0.026, -0.026, 0]},
+    {"name": "rook w50", "shape": "rook", "material": "box", "position": [0.078, -0.182, 0]},
+    {"name": "rook w00", "shape": "rook", "material": "box", "position": [-0.182, -0.182, 0]},
+    {"name": "bishop w23", "shape": "bishop", "material": "box", "position": [-0.078, -0.026, 0]},
+    {"name": "pawn w01", "shape": "pawn", "material": "box", "position": [-0.182, -0.13, 0]},
+    {"name": "pawn w11", "shape": "pawn", "material": "box", "position": [-0.13, -0.13, 0]},
+    {"name": "pawn w22", "shape": "pawn", "material": "box", "position": [-0.078, -0.078, 0]},
+    {"name": "pawn w43", "shape": "pawn", "material": "box", "position": [0.026, -0.026, 0]},
+    {"name": "pawn w51", "shape": "pawn", "material": "box", "position": [0.078, -0.13, 0]},
+    {"name": "pawn w61", "shape": "pawn", "material": "box", "position": [0.13, -0.13, 0]},
+    {"name": "pawn w72", "shape": "pawn", "material": "box", "position": [0.182, -0.078, 0]},
+    {"name": "king b67", "shape": "king", "material": "ebony", "position": [0.13, 0.182, 0]},
+    {"name": "queen b36", "shape": "queen", "material": "ebony", "position": [-0.026, 0.13, 0]},
+    {"name": "rook b57", "shape": "rook", "material": "ebony", "position": [0.078, 0.182, 0]},
+    {"name": "rook b07", "shape": "rook", "material": "ebony", "position": [-0.182, 0.182, 0]},
+    {"name": "bishop b45", "shape": "bishop", "material": "ebony", "position": [0.026, 0.078, 0]},
+    {"name": "bishop b26", "shape": "bishop", "material": "ebony", "position": [-0.078, 0.13, 0]},
+    {"name": "pawn b06", "shape": "pawn", "material": "ebony", "position": [-0.182, 0.13, 0]},
+    {"name": "pawn b15", "shape": "pawn", "material": "ebony", "position": [-0.13, 0.078, 0]},
+    {"name": "pawn b35", "shape": "pawn", "material": "ebony", "position": [-0.026, 0.078, 0]},
+    {"name": "pawn b44", "shape": "pawn", "material": "ebony", "position": [0.026, 0.026, 0]},
+    {"name": "pawn b56", "shape": "pawn", "material": "ebony", "position": [0.078, 0.13, 0]},
+    {"name": "pawn b66", "shape": "pawn", "material": "ebony", "position": [0.13, 0.13, 0]},
+    {"name": "pawn b75", "shape": "pawn", "material": "ebony", "position": [0.182, 0.078, 0]}
+  ],
+  "camera": {
+    "position": [-0.37, -0.49, 0.235],
+    "look_at": [-0.005, 0, 0.012],
+    "fov": 35,
+    "aperture": 0.004,
+    "focus_distance": 0.5
+  }
+}

@@ -1,0 +1,174 @@
+/// How one Kiln talks to another: over a socket on this computer, or through anything else that carries bytes both ways.
+/// Every message is a head in JSON, and a body of plain bytes for pictures and files. `docs/background.md` has them all.
+namespace kiln
+
+/// Which version of the messages this is. Another one isn't understood.
+pub const WIRE: u64 = 1
+const MOST_HEAD: u64 = 64 << 20
+const MOST_BODY: u64 = 4 << 30
+const GULP: u64 = 1 << 20
+
+pub struct Word { head: std.json.Value, body: Vec<u8> = [] }
+
+/// One end of a connection. Neither reading nor writing ever waits.
+pub struct Line {
+    fd: i32 = -1
+    inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    outbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How much of `outbox` has left.
+    sent: u64 = 0
+    open: bool = true
+}
+
+/// Adds a message to `out`: the lengths of head and body, then both.
+pub fn pack(mut out: std.bytes.Bytes, head: str, body: [u8]) {
+    out.push_u32_le(head.len().to_u32())
+    out.push_u32_le(body.len().to_u32())
+    out.push_str(head)
+    out.push_bytes(body)
+}
+
+/// Takes the first whole message out of `from_`, if there is one.
+pub fn unpack(mut from_: std.bytes.Bytes) -> Option<Word> fails { Issue } {
+    if from_.len() < 8 { return .None }
+    let (h, b) = (length_at(from_, 0), length_at(from_, 4))
+    if h > MOST_HEAD || b > MOST_BODY { fail Issue { path: "", message: "that isn't Kiln at the other end" } }
+    if from_.len() < 8 + h + b { return .None }
+    let head = parse(std.text.from_utf8_lossy(from_.view_range(8, 8 + h).to_vec()))?
+    let body: Vec<u8> = from_.view_range(8 + h, 8 + h + b).to_vec()
+    from_.consume(8 + h + b)
+    .Some(Word { head: move head, body: move body })
+}
+
+priv fn length_at(b: std.bytes.Bytes, i: u64) -> u64 { b.byte(i).to_u64() | b.byte(i + 1).to_u64() << 8 | b.byte(i + 2).to_u64() << 16 | b.byte(i + 3).to_u64() << 24 }
+
+pub fn Line.say(mut l: Line, head: str) { pack(mut l.outbox, head, []) }
+pub fn Line.send(mut l: Line, head: str, body: [u8]) { pack(mut l.outbox, head, body) }
+/// Whether everything said has left.
+pub fn Line.quiet(l: Line) -> bool { l.sent == l.outbox.len() }
+
+/// Sends as much as the other end takes right now.
+pub fn Line.flush(mut l: Line) needs { std.sys.Net } {
+    while l.open && l.sent < l.outbox.len() {
+        let f = std.os.from_raw(l.fd)
+        let n: u64 = try { std.sys.Net.send_from(f, l.outbox, l.sent)? } catch { e => {
+            if !passes(e) { l.open = false }
+            0
+        } }
+        let _ = std.os.into_raw(move f)
+        if n == 0 { break }
+        l.sent += n
+    }
+    if l.sent == l.outbox.len() {
+        // A large file leaves a large box behind.
+        if l.outbox.cap() > 4 * GULP { l.outbox = std.bytes.Bytes.new() } else { l.outbox.clear() }
+        l.sent = 0
+    }
+}
+
+/// Whether an error only means that there is nothing to do right now.
+priv fn passes(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .WouldBlock => true
+        .Other(code) => code == std.os.EINTR
+        _ => false
+    }
+}
+
+/// Reads what is there. Gives whether there was anything.
+pub fn Line.hear(mut l: Line) -> bool needs { std.sys.Net } {
+    let any = false
+    let room: u64 = 32
+    while l.open && room > 0 {
+        room -= 1
+        let f = std.os.from_raw(l.fd)
+        let n: u64 = try {
+            let n = std.sys.Net.recv_upto(f, mut l.inbox, GULP)?
+            if n == 0 { l.open = false }
+            n
+        } catch { e => {
+            if !passes(e) { l.open = false }
+            0
+        } }
+        let _ = std.os.into_raw(move f)
+        if n == 0 { break }
+        any = true
+    }
+    any
+}
+
+/// The next message that has arrived as a whole. Whoever sends anything else is hung up on.
+pub fn Line.next(mut l: Line) -> Option<Word> {
+    unpack(mut l.inbox) catch { Issue { .. } => {
+        l.open = false
+        .None
+    } }
+}
+
+pub fn Line.close(mut l: Line) needs { std.sys.Net } {
+    if l.fd >= 0 {
+        let f = std.os.from_raw(l.fd)
+        std.sys.Net.close_quiet(move f)
+    }
+    l.fd = -1
+    l.open = false
+}
+
+/// Goes on until all is sent, for those with nothing else to do.
+pub fn Line.push_out(mut l: Line) needs { std.sys.Net, std.sys.Clock } {
+    l.flush()
+    while l.open && !l.quiet() {
+        std.sys.Clock.sleep(std.time.millis(1))
+        l.flush()
+    }
+}
+
+/// Waits for the next message, but no longer than this.
+pub fn Line.wait(mut l: Line, nanos: u64) -> Option<Word> needs { std.sys.Net, std.sys.Clock } {
+    let end = std.sys.Clock.now() + nanos
+    let nap: u64 = 1
+    loop {
+        if l.next() is .Some(w) { return .Some(move w) }
+        if l.hear() { continue }
+        if !l.open || std.sys.Clock.now() >= end { return .None }
+        std.sys.Clock.sleep(std.time.millis(nap.to_i64()))
+        nap = std.num.min(nap + 1, 20)
+        l.flush()
+    }
+}
+
+/// Where the background Kiln of this folder listens. A socket can't have a long name.
+pub fn socket_of(memory: str) -> str {
+    let p = std.path.join(memory, "kiln.sock")
+    if p.len() <= 100 { p } else { "/tmp/kiln-${std.enc.hex_str(std.crypto.blake2b(std.bytes.of_str(memory), 8) ?? [])}.sock" }
+}
+
+/// Macs give a socket room for no more than 8 KB, and even a small picture is more than that.
+const SOCKET_ROOM: i32 = 1 << 20
+
+/// Whether the same person is at the other end. Also makes sure that nobody has to wait for it.
+pub fn Line.is_mine(l: Line) -> bool needs { std.os.Libc, std.sys.Net } {
+    let f = std.os.from_raw(l.fd)
+    let ok = try {
+        std.sys.Net.set_nonblocking(f, true)?
+        // For what comes in the number is one higher, on every system.
+        for what in [std.os.SO_SNDBUF, std.os.SO_SNDBUF + 1] { let _ = std.os.Libc.setsockopt(l.fd, std.os.SOL_SOCKET, what, std.os.SockOpt { value: SOCKET_ROOM }, 4)? }
+        std.os.current_euid() is .Some(me) && std.os.unix_peer(f)?.uid() == me
+    } catch { _ => false }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+/// Connects to it, if it is there. Only one's own is good enough: names in /tmp are free for anyone to take.
+pub fn dial(memory: str) -> Option<Line> needs { std.os.Libc, std.sys.Net } {
+    try {
+        let f = std.os.unix_connect(socket_of(memory))?
+        let raw = std.os.into_raw(move f)
+        let l = Line { fd: raw }
+        if !l.is_mine() {
+            l.close()
+            return .None
+        }
+        .Some(move l)
+    } catch { _ => .None }
+}

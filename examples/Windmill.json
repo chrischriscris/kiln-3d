@@ -1,0 +1,260 @@
+{
+  "render": {"width": 1920, "height": 1200, "samples": 200, "fps": 24},
+  "environment": {"sky": {"sun_height": 28, "sun_turn": -125, "sun_size": 1.5}},
+  "materials": {
+    "ground": {"like": "plaster", "tint": [0.66, 0.74, 0.44]},
+    "dough": {"color": "#2f7f86", "roughness": 0.55},
+    "dark": {"color": "#1c1a1a", "roughness": 0.2},
+    "felt": {"color": "#b3322c", "roughness": 0.9},
+    "stone": {"color": "#d8d2c4", "roughness": 0.8},
+    "cloth": {"color": "#e9e2d2", "roughness": 0.9},
+    "wood": {"color": "#8a5a34", "roughness": 0.7},
+    "sun": {"color": "#e0a32e", "roughness": 0.55}
+  },
+  "meshes": {
+    "hero": {
+      "bones": {
+        "spine": {"at": [0, 0, 0.5], "to": [0, 0, 0.8]},
+        "head": {"parent": "spine", "to": [0, 0, 1.1]},
+        "hat": {"parent": "head", "at": [0, 0, 1.12]},
+        "left_arm": {"parent": "spine", "at": [0.13, 0, 0.76], "to": [0.27, 0, 0.6], "mirror": "x"},
+        "left_forearm": {"parent": "left_arm", "to": [0.36, 0, 0.44], "mirror": "x"},
+        "left_leg": {"at": [0.08, 0, 0.48], "to": [0.08, 0, 0.27], "mirror": "x"},
+        "left_shin": {"parent": "left_leg", "to": [0.08, 0, 0.06], "mirror": "x"},
+        "left_foot": {"parent": "left_shin", "to": [0.08, -0.12, 0.04], "mirror": "x"}
+      },
+      "parts": [
+        {"name": "body", "shape": "tube", "points": [[0, 0, 0.52], [0, 0, 0.76]], "radius": [0.13, 0.1]},
+        {"name": "head", "shape": "sphere", "size": [0.3, 0.28, 0.28], "position": [0, 0, 0.99], "blend": 0.05},
+        {
+          "name": "arms",
+          "shape": "tube",
+          "points": [[0.1, 0, 0.77], [0.27, 0, 0.6], [0.36, 0, 0.44]],
+          "radius": [0.045, 0.038, 0.045],
+          "mirror": "x",
+          "blend": 0.04
+        },
+        {
+          "name": "legs",
+          "shape": "tube",
+          "points": [[0.08, 0, 0.5], [0.08, 0, 0.27], [0.08, 0, 0.06]],
+          "radius": [0.07, 0.055, 0.05],
+          "mirror": "x",
+          "blend": 0.03
+        },
+        {
+          "name": "feet",
+          "shape": "sphere",
+          "size": [0.11, 0.2, 0.09],
+          "position": [0.08, -0.04, 0.045],
+          "mirror": "x",
+          "blend": 0.03
+        },
+        {
+          "name": "eyes",
+          "shape": "sphere",
+          "size": 0.036,
+          "position": [0.055, -0.128, 1.01],
+          "mirror": "x",
+          "material": "dark"
+        },
+        {"name": "nose", "shape": "sphere", "size": 0.05, "position": [0, -0.14, 0.965], "blend": 0.01},
+        {
+          "name": "brim",
+          "shape": "cylinder",
+          "size": [0.26, 0.26, 0.02],
+          "round": 0.008,
+          "position": [0, 0, 1.11],
+          "bone": "hat",
+          "material": "felt"
+        },
+        {
+          "name": "cone",
+          "shape": "cone",
+          "size": [0.18, 0.18, 0.22],
+          "round": 0.01,
+          "position": [0, 0, 1.22],
+          "blend": 0.02,
+          "bone": "hat",
+          "material": "felt"
+        }
+      ],
+      "clips": {
+        "walk": {
+          "hero": {
+            "position": {
+              "0s": [0, 0, -0.035],
+              "0.25s": [0, 0, -0.012],
+              "0.5s": [0, 0, -0.035],
+              "0.75s": [0, 0, -0.012],
+              "1s": [0, 0, -0.035]
+            }
+          },
+          "spine": {"rotation": {"0s": [4, 0, 7], "0.5s": [4, 0, -7], "1s": [4, 0, 7]}},
+          "hat": {
+            "rotation": {"0s": [-4, 0, 0], "0.25s": [5, 0, 0], "0.5s": [-4, 0, 0], "0.75s": [5, 0, 0], "1s": [-4, 0, 0]}
+          },
+          "left_foot": {
+            "reach": {
+              "0s": [0.08, -0.13, 0.06],
+              "0.4s": {"value": [0.08, 0.078, 0.06], "ease": "linear"},
+              "0.5s": {"value": [0.08, 0.112, 0.09], "ease": "linear"},
+              "0.7s": [0.08, 0.02, 0.15],
+              "0.9s": [0.08, -0.14, 0.08],
+              "1s": [0.08, -0.13, 0.06]
+            },
+            "rotation": {
+              "0s": [0, 0, 0],
+              "0.4s": [0, 0, 0],
+              "0.5s": [28, 0, 0],
+              "0.7s": [20, 0, 0],
+              "0.9s": [-10, 0, 0],
+              "1s": [0, 0, 0]
+            }
+          },
+          "right_foot": {
+            "reach": {
+              "0s": [-0.08, 0.112, 0.09],
+              "0.2s": [-0.08, 0.02, 0.15],
+              "0.4s": [-0.08, -0.14, 0.08],
+              "0.5s": [-0.08, -0.13, 0.06],
+              "0.9s": {"value": [-0.08, 0.078, 0.06], "ease": "linear"},
+              "1s": {"value": [-0.08, 0.112, 0.09], "ease": "linear"}
+            },
+            "rotation": {
+              "0s": [28, 0, 0],
+              "0.2s": [20, 0, 0],
+              "0.4s": [-10, 0, 0],
+              "0.5s": [0, 0, 0],
+              "0.9s": [0, 0, 0],
+              "1s": [28, 0, 0]
+            }
+          },
+          "left_arm": {"rotation": {"0s": [30, 0, 0], "0.5s": [-30, 0, 0], "1s": [30, 0, 0]}},
+          "right_arm": {"rotation": {"0s": [-35, 0, 0], "0.5s": [-25, 0, 0], "1s": [-35, 0, 0]}},
+          "left_forearm": {"rotation": {"0s": [-30, 0, 0]}},
+          "right_forearm": {"rotation": {"0s": [-75, 0, 0]}}
+        },
+        "nod": {"head": {"rotation": {"0s": [10, 0, 0], "1s": [-8, 0, 0], "2s": [10, 0, 0]}}}
+      }
+    },
+    "flag": {
+      "parts": [
+        {"name": "pole", "shape": "tube", "points": [[0, 0, -0.2], [0, 0, 1]], "radius": 0.012, "material": "wood"},
+        {
+          "name": "cloth",
+          "shape": "box",
+          "size": [0.012, 0.3, 0.2],
+          "round": 0.005,
+          "position": [0, 0.155, 0.88],
+          "material": "cloth"
+        }
+      ]
+    },
+    "mill": {
+      "bones": {"rotor": {"at": [0, -0.27, 1.35]}},
+      "parts": [
+        {
+          "name": "tower",
+          "shape": "cylinder",
+          "size": [0.8, 0.8, 1.4],
+          "top": 0.6,
+          "position": [0, 0, 0.7],
+          "material": "stone"
+        },
+        {
+          "name": "door",
+          "shape": "box",
+          "op": "cut",
+          "size": [0.22, 0.3, 0.4],
+          "round": 0.05,
+          "position": [0, -0.4, 0.17],
+          "material": "dark"
+        },
+        {"name": "roof", "shape": "cone", "size": [0.6, 0.6, 0.35], "position": [0, 0, 1.57], "material": "felt"},
+        {
+          "name": "axle",
+          "shape": "cylinder",
+          "size": [0.08, 0.08, 0.25],
+          "rotation": [90, 0, 0],
+          "position": [0, -0.27, 1.35],
+          "bone": "rotor",
+          "material": "wood"
+        },
+        {
+          "name": "blades",
+          "shape": "box",
+          "size": [0.16, 0.02, 0.62],
+          "rotation": [0, 0, 12],
+          "position": [0, -0.36, 1.69],
+          "around": {"count": 4, "axis": "y", "center": [0, 0, 1.35]},
+          "bone": "rotor",
+          "material": "wood"
+        }
+      ],
+      "clips": {"turn": {"rotor": {"rotation": {"0s": [0, 0, 0], "4s": [0, 360, 0]}}}}
+    }
+  },
+  "objects": [
+    {"name": "ground", "shape": "plane", "material": "ground", "scale": 30},
+    {
+      "name": "hero",
+      "shape": "hero",
+      "material": "dough",
+      "anchor": "bottom",
+      "position": [-1, -0.5, 0],
+      "rotation": [0, 0, 90],
+      "clip": "walk"
+    },
+    {
+      "name": "friend",
+      "shape": "hero",
+      "material": "sun",
+      "anchor": "bottom",
+      "position": [-0.3, 0.6, 0],
+      "rotation": [0, 0, 15],
+      "clip": "nod",
+      "bones": {"left_forearm": {"reach": "ball", "grip": [0.6, 0, 0]}, "right_forearm": {"reach": [-0.354, 0.337, 0.62]}}
+    },
+    {
+      "name": "ball",
+      "shape": "sphere",
+      "material": "felt",
+      "scale": 0.2,
+      "position": [-0.238, 0.368, 0.62],
+      "rotation": [0, 0, 15],
+      "on": "friend.right_forearm",
+      "on_from": 1,
+      "on_until": 3
+    },
+    {
+      "name": "mill",
+      "shape": "mill",
+      "material": "stone",
+      "anchor": "bottom",
+      "position": [1.3, 1, 0],
+      "clip": "turn"
+    },
+    {
+      "name": "stump",
+      "shape": "cylinder",
+      "material": "wood",
+      "anchor": "bottom",
+      "position": [-0.238, 0.368, 0],
+      "scale": [0.22, 0.22, 0.52]
+    },
+    {"name": "flag", "shape": "flag", "on": "hero.right_forearm", "rotation": [105, 0, 0]}
+  ],
+  "animate": {
+    "objects.hero.position": {"0s": [-1, -0.5, 0], "4s": {"value": [1.08, -0.5, 0], "ease": "linear"}},
+    "objects.friend.bones.right_forearm.reach": {
+      "0s": [-0.648, 0.507, 0.44],
+      "1s": [-0.354, 0.337, 0.62],
+      "2s": [-0.338, 0.31, 0.9],
+      "3s": [-0.354, 0.337, 0.62],
+      "4s": [-0.648, 0.507, 0.44]
+    },
+    "objects.friend.bones.left_forearm.reach_amount": {"0s": 0, "1s": 1, "3s": 1, "4s": 0}
+  },
+  "camera": {"position": [0.3, -4.6, 1.5], "look_at": [0.28, 0, 0.62], "fov": 30}
+}

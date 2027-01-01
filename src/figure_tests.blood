@@ -1,0 +1,225 @@
+namespace kiln
+
+/// Builds a small .glb: a pole of two bones, one metre each, with a flag that hangs stiffly from the top one.
+priv fn pole(extra: str, joint: str) -> Vec<u8> {
+    let bin = std.bytes.Bytes.new()
+    let put: Vec<f32> = [
+        // Positions: a thin strip from the ground to 2 m, y up. Offset 0, 72 bytes.
+        0.0, 0.0, 0.0, 0.1, 0.0, 0.0, 0.0, 1.0, 0.0, 0.1, 1.0, 0.0, 0.0, 2.0, 0.0, 0.1, 2.0, 0.0,
+        // Weights: the lower three rows of the strip follow the first bone, the top the second. Offset 72, 96 bytes.
+        1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+        // Inverse binds: nothing, then one metre down. Offset 168, 128 bytes.
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 1.0,
+        // Key times 0, 1, 2. Offset 296, 12 bytes.
+        0.0, 1.0, 2.0,
+        // Turns of the top bone around z: none, a quarter, none. Offset 308, 48 bytes.
+        0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.70710678, 0.70710678, 0.0, 0.0, 0.0, 1.0,
+    ]
+    for x in put { bin.push_u32_le(std.f32.to_bits(x)) }
+    // Which bones: offset 356, 24 bytes. Faces: offset 380, 24 bytes.
+    for _ in 0u64..6 { bin.push_u32_le(0x0000_0100) }
+    for i in [0u16, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4] { bin.push_u16_le(i) }
+    let json = std.bytes.of_str(r##"{"asset": {"version": "2.0"}, "scenes": [{"nodes": [0, 3]}], "scene": 0@extra,
+      "nodes": [{"name": "rig:Root", "children": [1]}, {"name": "@joint", "translation": [0, 1, 0], "children": [2]}, {"name": "Flag", "mesh": 1, "translation": [0, 1, 0]}, {"name": "Body", "mesh": 0, "skin": 0}],
+      "skins": [{"joints": [0, 1], "inverseBindMatrices": 2}],
+      "materials": [{"name": "paint", "pbrMetallicRoughness": {"baseColorFactor": [1, 0, 0, 1], "metallicFactor": 0}}],
+      "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "WEIGHTS_0": 1, "JOINTS_0": 5}, "indices": 6, "material": 0}]}, {"primitives": [{"attributes": {"POSITION": 0}, "indices": 6}]}],
+      "animations": [{"name": "Rig|Bend_Over", "channels": [{"sampler": 0, "target": {"node": 1, "path": "rotation"}}], "samplers": [{"input": 3, "output": 4}]}],
+      "buffers": [{"byteLength": 404}],
+      "bufferViews": [{"buffer": 0, "byteLength": 404}],
+      "accessors": [{"bufferView": 0, "componentType": 5126, "type": "VEC3", "count": 6}, {"bufferView": 0, "byteOffset": 72, "componentType": 5126, "type": "VEC4", "count": 6},
+        {"bufferView": 0, "byteOffset": 168, "componentType": 5126, "type": "MAT4", "count": 2}, {"bufferView": 0, "byteOffset": 296, "componentType": 5126, "type": "SCALAR", "count": 3},
+        {"bufferView": 0, "byteOffset": 308, "componentType": 5126, "type": "VEC4", "count": 3}, {"bufferView": 0, "byteOffset": 356, "componentType": 5121, "type": "VEC4", "count": 6},
+        {"bufferView": 0, "byteOffset": 380, "componentType": 5123, "type": "SCALAR", "count": 12}]}"##.replace("@extra", extra).replace("@joint", joint))
+    let padded = (json.len() + 3) / 4 * 4
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(0x4654_6c67)
+    out.push_u32_le(2)
+    out.push_u32_le((28 + padded + bin.len()).to_u32())
+    out.push_u32_le(padded.to_u32())
+    out.push_u32_le(0x4e4f_534a)
+    out.push_bytes(json)
+    for _ in json.len()..padded { out.push_str(" ") }
+    out.push_u32_le(bin.len().to_u32())
+    out.push_u32_le(0x004e_4942)
+    out.push_bytes(bin.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn close_to(a: math.Vec3, b: math.Vec3) -> bool { a.sub(b).length() < 1.0e-4 }
+
+/// The bounds of a pole, with these fields, at a moment.
+priv fn posed(fields: str, time: f64) -> Box3 needs { std.sys.Fs, std.tasks.Tasks } fails { Issue, Invalid, BadMesh, std.sys.IoError } {
+    std.sys.Fs.write("pole.glb", pole("", "rig:LeftArm"))?
+    let st = Stage {}
+    let script = open_script(parse("{\"meshes\": {\"p\": {\"file\": \"pole.glb\"}}, \"objects\": [{\"name\": \"a\", \"shape\": \"p\"$fields}]}")?, ".", mut st.library)?
+    // Going somewhere else first must not leave anything behind.
+    let _ = st.pose(script.at(1.3))?
+    st.pose(script.at(time))?.things[0].bounds
+}
+
+priv fn wrong(fields: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        let _ = posed(fields, 0.0)?
+        "fine"
+    } catch {
+        Invalid { issues } => issues[0].text()
+        _ => "something else"
+    }
+}
+
+priv fn names(list: [str]) -> str {
+    let bones: Vec<Bone> = [Bone { label: l.clone(), name: "", parent: NOTHING, at: math.Vec3.ZERO, turn: math.Quat.IDENTITY, size: math.Vec3.ONE, joint: true } for l in list]
+    name_bones(mut bones)
+    std.text.join([b.name.clone() for b in bones], " ")
+}
+
+priv fn alone(fields: str) -> str { "{\"meshes\": {\"p\": {\"file\": \"pole.glb\"}}, \"objects\": [{\"name\": \"a\", \"shape\": \"p\"$fields}]" }
+
+test "bone names lose what the exporter added" {
+    assert names(["mixamorig:Hips", "mixamorig:LeftArm", "mixamorig:RightHandThumb1"]) == "hips left_arm right_hand_thumb1"
+    assert names(["UpperArm.L", "UpperArm.R", "Head"]) == "left_upper_arm right_upper_arm head"
+    assert names(["_rootJoint", "b_Root_00", "b_Hip_01", "b_Spine_02", "b_LeftArm_03", "b_RightArm_04", "b_Tail_05"]) == "root_joint root hip spine left_arm right_arm tail"
+    assert names(["Bone", "Bone.001", "Bone.002"]) == "bone bone_001 bone_002"
+    assert names(["arm", "Arm", "ARM"]) == "arm arm_2 arm_3"
+}
+
+test "a model stands up, and its clip bends it" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let still = posed("", 0.0)?
+        assert close_to(still.min, math.Vec3.ZERO) && close_to(still.max, v3(0.1, 0.0, 3.0 + 1.0))
+        // The top metre has turned a quarter around y as seen here, so it lies along -x.
+        let bent = posed(", \"clip\": \"bend_over\"", 1.0)?
+        assert close_to(bent.min, v3(-3.0, 0.0, 0.0)) && close_to(bent.max, v3(0.1, 0.0, 1.1))
+        // It loops, waits for its start, and can run faster or only once.
+        assert close_to(posed(", \"clip\": \"Bend_Over\"", 3.0)?.min, bent.min)
+        assert close_to(posed(", \"clip\": \"Bend_Over\", \"clip_start\": 5", 4.0)?.max, still.max)
+        assert close_to(posed(", \"clip\": \"Bend_Over\", \"clip_start\": -1", 0.0)?.min, bent.min)
+        assert close_to(posed(", \"clip\": \"Bend_Over\", \"clip_speed\": 2", 0.5)?.min, bent.min)
+        assert close_to(posed(", \"clip\": \"Bend_Over\", \"clip_loop\": false", 3.0)?.max, still.max)
+        // Blending all the way is the same as playing it.
+        assert close_to(posed(", \"blend\": {\"Bend_Over\": 1}", 1.0)?.min, bent.min)
+        let half = posed(", \"blend\": {\"Bend_Over\": 0.5}", 1.0)?
+        assert half.min.x < -1.9 && half.min.x > -2.3
+    }
+}
+
+test "bones turn in the model's own directions" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // Tipping to its left, which is +x.
+        let b = posed(", \"bones\": {\"left_arm\": {\"rotation\": [0, 90, 0]}}", 0.0)?
+        assert close_to(b.max, v3(3.0, 0.0, 1.0))
+        // Bending forward, which is -y.
+        assert close_to(posed(", \"bones\": {\"LeftArm\": {\"rotation\": [90, 0, 0]}}", 0.0)?.min, v3(0.0, -3.0, 0.0))
+        assert close_to(posed(", \"bones\": {\"left_arm\": {\"position\": [0, 0, 0.5]}}", 0.0)?.max, v3(0.1, 0.0, 4.5))
+        assert close_to(posed(", \"bones\": {\"left_arm\": {\"scale\": 2}}", 0.0)?.max, v3(0.2, 0.0, 7.0))
+        // On top of a clip that bends it the other way.
+        let both = posed(", \"clip\": \"bend_over\", \"bones\": {\"left_arm\": {\"rotation\": [0, 90, 0]}}", 1.0)?
+        assert close_to(both.max, v3(0.1, 0.0, 4.0))
+        // Standing on the ground is judged at rest, so a pose doesn't push anything up or down.
+        assert close_to(posed(", \"anchor\": \"bottom\", \"bones\": {\"left_arm\": {\"rotation\": [0, 180, 0]}}", 0.0)?.min, v3(-0.15, 0.0, -2.0))
+    }
+}
+
+test "a tree that was bent finds the same surfaces as a new one" {
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        open_gpu()?
+        std.sys.Fs.write("pole.glb", pole("", "rig:LeftArm"))?
+        let text = r##"{"render": {"width": 64, "height": 64}, "meshes": {"p": {"file": "pole.glb"}}, "camera": {"position": [0, -12, 2], "look_at": [0, 0, 2]}, "objects": [{"name": "a", "shape": "p", "clip": "bend_over"}]}"##
+        let seen: Vec<Vec<First>> = []
+        for before in [0.0f64, 1.0, 1.7] {
+            let st = Stage {}
+            let script = open_script(parse(text)?, ".", mut st.library)?
+            let j = Job { script: move script, framing: .None, width: 64, height: 64, quality: .Solid }
+            // The first pose decides the shape of the tree.
+            let _ = st.take(j, before)?
+            seen.push([f for f in st.take(j, 0.8)?.first])
+        }
+        let hits: u64 = 0
+        for i in 0..seen[0].len() {
+            if seen[0][i].object == 0 { hits += 1 }
+            assert seen[0][i].object == seen[1][i].object && seen[0][i].object == seen[2][i].object
+        }
+        assert hits > 20
+    }
+}
+
+test "a script with a clip lasts as long as the clip" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("pole.glb", pole("", "rig:LeftArm"))?
+        let l = Library {}
+        let s = open_script(parse("${alone(", \"clip\": \"bend_over\", \"clip_speed\": 0.5")}}")?, ".", mut l)?
+        assert s.moves && s.duration == 4.0
+        let t = open_script(parse("${alone("")}, \"animate\": {\"objects.a.bones.left_arm.rotation\": {\"0s\": [0, 0, 0], \"3s\": [0, 90, 0]}}}")?, ".", mut l)?
+        assert t.duration == 3.0
+        assert l.models.len() == 1
+        let st = Stage { library: move l }
+        assert close_to(st.pose(t.at(3.0))?.things[0].bounds.max, v3(3.0, 0.0, 1.0))
+    }
+}
+
+test "wrong bones and clips are named" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        assert wrong(", \"bones\": {\"left_arn\": {}}").contains("did you mean \"left_arm\"?")
+        assert wrong(", \"clip\": \"walk\"").contains("it has \"Rig|Bend_Over\"")
+        assert wrong(", \"bones\": {\"left_arm\": {\"rotate\": [0, 0, 0]}}").contains("did you mean \"rotation\"?")
+        assert wrong(", \"material\": \"x\"").contains("no material called")
+    }
+}
+
+test "damaged files are refused, never trusted" (seed: u64) {
+    let good = pole("", "rig:LeftArm")
+    let bad = good.clone()
+    let s = seed * 7919 + 1
+    for _ in 0u64..1 + seed % 6 {
+        s = (s * 48271) % 2147483647
+        let at = s % bad.len()
+        s = (s * 48271) % 2147483647
+        bad[at] = (s % 256).to_u8()
+    }
+    if seed % 3 == 0 { bad.truncate(s % bad.len()) }
+    // Anything goes, except stopping the program.
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    let _ = try {
+        let m = read_glb(bad, "x.glb")?
+        m.bounds().size().x
+    } catch { BadMesh { .. } => 0.0 }
+    let why = try {
+        let _ = read_glb(pole(", \"extensionsRequired\": [\"KHR_draco_mesh_compression\"]", "a"), "x.glb")?
+        ""
+    } catch { BadMesh { message, .. } => message }
+    assert why.contains("save it again without compression")
+    }
+}
+
+test "interleaved vertices and indices stay inside their views" {
+    let doc = parse(r#"{"bufferViews":[{"byteLength":48,"byteStride":16},{"byteOffset":48,"byteLength":12,"byteStride":4}],
+        "accessors":[{"bufferView":0,"byteOffset":4,"componentType":5126,"type":"VEC3","count":3},
+                     {"bufferView":1,"byteOffset":2,"componentType":5123,"type":"SCALAR","count":3}]}"#)?
+    let p = parse(r#"{"indices":1}"#)?
+    let bin: Vec<u8> = []
+    for x in [math.Vec3.X, math.Vec3.Y, math.Vec3.Z] {
+        bin.push_u32_le(0xffff_ffff)
+        for f in [x.x, x.y, x.z] { bin.push_u32_le(f.to_bits()) }
+    }
+    for i in [2u16, 0, 1] {
+        bin.push_u16_le(0xffff)
+        bin.push_u16_le(i)
+    }
+    assert vectors(doc, bin, 0)? == [math.Vec3.X, math.Vec3.Y, math.Vec3.Z]
+    assert triangles_of(doc, bin, p, 4, 3)? == [Corners { a: 2, b: 0, c: 1 }]
+    bin[58] = 3
+    let bad_index = try {
+        let _ = triangles_of(doc, bin, p, 4, 3)?
+        false
+    } catch { BadMesh { message, .. } => message.contains("vertex") }
+    assert bad_index
+    bin[47] = 127
+    bin[46] = 128
+    let bad_float = try {
+        let _ = vectors(doc, bin, 0)?
+        false
+    } catch { BadMesh { message, .. } => message.contains("finite") }
+    assert bad_float
+}

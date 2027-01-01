@@ -1,0 +1,268 @@
+/// What hands can do to a thing, as changes to the scene's text: moving, turning, sizing, painting, copying, deleting.
+/// Nothing here knows about a window or a picture.
+namespace kiln
+
+/// A name as people write it: "left_shoe" is "Left shoe".
+pub fn said(name: str) -> str {
+    let s = name.replace("_", " ").replace("-", " ")
+    if s.is_empty() || s.byte(0) < 'a' || s.byte(0) > 'z' { return s }
+    "${std.text.from_scalar(s.byte(0).to_u32() - 32)}${s[1..]}"
+}
+
+pub fn object_index(doc: std.json.Value, name: str) -> Option<u64> {
+    let all = child(doc, "objects")
+    for i in 0..all.len() { if all.at_view(i) is .Some(o) && text(o, .Null, "name") == name { return .Some(i) } }
+    .None
+}
+
+pub fn object_of(doc: std.json.Value, name: str) -> std.json.Value {
+    let all = child(doc, "objects")
+    for i in 0..all.len() { if all.at_view(i) is .Some(o) && text(o, .Null, "name") == name { return o.to_owned() } }
+    .Null
+}
+
+/// The key in `animate` that moves this field of a thing. It may call the thing by its name or its number.
+pub fn track_of(doc: std.json.Value, name: str, what: str) -> Option<str> {
+    let i = object_index(doc, name) ?? 0
+    for k in keys_of(child(doc, "animate")) { if k == "objects.$name.$what" || k == "objects.$i.$what" { return .Some(k.clone()) } }
+    .None
+}
+
+/// Rounds to so many places behind the point.
+pub fn tidy(x: f64, places: u32) -> f64 {
+    let k = std.f64.pow(10.0, places.to_f64())
+    let r = std.f64.round(x * k) / k
+    // There is no need for a -0.
+    if r == 0.0 { 0.0 } else { r }
+}
+
+priv fn as_list(v: std.json.Value, usual: f64) -> Vec<f64> {
+    if v.as_f64() is .Some(x) { return [x] }
+    let out: Vec<f64> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(x.as_f64() ?? 0.0) } }
+    if out.len() == 0 { [usual, usual, usual] } else { out }
+}
+
+pub fn listed_text(v: [f64]) -> str { if v.len() == 1 { number(v[0]) } else { "[${std.text.join([number(x) for x in v], ", ")}]" } }
+
+pub fn change(path: [str], text: str) -> Change { Change { path: [k.clone() for k in path], text: .Some(text.clone()) } }
+
+/// Changes a field of a thing, and all of its keys if it moves over time. `make` gives a new value for an old one.
+priv fn altered(doc: std.json.Value, name: str, what: str, usual: f64, make: |[f64]| -> Vec<f64>) -> Vec<Change> {
+    let out: Vec<Change> = []
+    let o = object_of(doc, name)
+    if track_of(doc, name, what) is .Some(t) {
+        let keys = child(child(doc, "animate"), t)
+        for k in keys_of(keys) {
+            let v = child(keys, k)
+            if v.is_object() { out.push(change(["animate", t.clone(), k.clone(), "value"], listed_text(make(as_list(child(v, "value"), usual))))) } else { out.push(change(["animate", t.clone(), k.clone()], listed_text(make(as_list(v, usual))))) }
+        }
+        return out
+    }
+    let was = as_list(child(o, what), usual)
+    let now = make(was)
+    if now != was { out.push(change(["objects", name.clone(), what.clone()], listed_text(now))) }
+    out
+}
+
+/// Moves a thing, or all of its path. `places` is how exact that should be.
+pub fn moved_by(doc: std.json.Value, name: str, by: math.Vec3, places: u32) -> Vec<Change> {
+    let d = [by.x.to_f64(), by.y.to_f64(), by.z.to_f64()]
+    // What doesn't move keeps its number as it was written.
+    altered(doc, name, "position", 0.0) { v => [if d[i].abs() < 0.5 * std.f64.pow(10.0, -places.to_f64()) { v[i] } else { tidy(v[i] + d[i], places) } for i in 0u64..3] }
+}
+
+/// Turns a thing around the vertical. With `step` it stops at whole steps, in degrees.
+pub fn spun_by(doc: std.json.Value, name: str, degrees: f64, step: f64) -> Vec<Change> {
+    let moving = track_of(doc, name, "rotation") is .Some(_)
+    altered(doc, name, "rotation", 0.0) { v =>
+        let z = v[2] + degrees
+        if step > 0.0 { z = std.f64.round(z / step) * step }
+        // Keys may go around more than once, and a jump by 360 would be a turn.
+        if !moving { z = z - 360.0 * std.f64.floor((z + 180.0) / 360.0) }
+        [v[0], v[1], tidy(z, 1)]
+    }
+}
+
+/// Makes a thing so many times as large.
+pub fn sized_by(doc: std.json.Value, name: str, times: f64) -> Vec<Change> {
+    altered(doc, name, "scale", 1.0) { v =>
+        // Someone who wrote 1 for all three gets one number back.
+        let same = child(object_of(doc, name), "scale").is_null() && v.len() == 3
+        if same { [precise(times)] } else { [precise(x * times) for x in v] }
+    }
+}
+
+/// Sets one number of a list, or all three of a size that was one number.
+pub fn number_set(doc: std.json.Value, name: str, what: str, which: u64, value: f64) -> Vec<Change> {
+    let usual: f64 = if what == "scale" { 1.0 } else { 0.0 }
+    let was = as_list(child(object_of(doc, name), what), usual)
+    if was.len() == 1 { was = [was[0], was[0], was[0]] }
+    was[which] = value
+    if what == "scale" && was[0] == was[1] && was[1] == was[2] { was = [was[0]] }
+    [change(["objects", name.clone(), what.clone()], listed_text(was))]
+}
+
+/// How many other things use this material, whole or in part, now or later.
+pub fn others_with(doc: std.json.Value, material: str, name: str) -> u64 {
+    let n: u64 = 0
+    let all = child(doc, "objects")
+    for i in 0..all.len() { if all.at_view(i) is .Some(o) && text(o, .Null, "material") == material && text(o, .Null, "name") != name { n += 1 } }
+    let meshes = child(doc, "meshes")
+    for m in keys_of(meshes) {
+        for k in ["parts", "drawing"] {
+            let parts = child(child(meshes, m), k)
+            for i in 0..parts.len() { if parts.at_view(i) is .Some(p) && text(p, .Null, "material") == material { n += 1 } }
+        }
+    }
+    let tracks = child(doc, "animate")
+    for t in keys_of(tracks) { if t.ends_with(".material") { for k in keys_of(child(tracks, t)) { if child(tracks, t).get_view(k) is .Some(v) && v.encode().contains(quote(material)) { n += 1 } } } }
+    n
+}
+
+/// A name that isn't taken yet: this one, or with a number behind it.
+pub fn free_name(taken: [str], wanted: str) -> str {
+    if position_of(taken, wanted) is .None { return wanted.clone() }
+    let at = wanted.len()
+    while at > 0 && wanted.byte(at - 1) >= '0' && wanted.byte(at - 1) <= '9' { at -= 1 }
+    let digits: str = wanted[at..].clone()
+    let stem: str = if at == wanted.len() || at == 0 { "${wanted}${if wanted.contains("_") { "_" } else if wanted.contains("-") { "-" } else { " " }}" } else { wanted[..at].clone() }
+    let n = if at == 0 { 1u64 } else { std.num.parse_u64(digits) ?? 1u64 }
+    while true {
+        n += 1
+        let name = "$stem$n"
+        if position_of(taken, name) is .None { return name }
+    }
+    wanted.clone()
+}
+
+/// Changes fields of the material a thing wears. If others wear it too, this one gets its own.
+pub fn painted(scene: str, doc: std.json.Value, name: str, fields: [(str, str)]) -> Vec<Change> fails { Issue } {
+    let m = text(object_of(doc, name), .Null, "material")
+    if m.is_empty() { return [] }
+    if others_with(doc, m, name) == 0 { return [change(["materials", m.clone(), f.0.clone()], f.1) for f in fields] }
+    let touches: Vec<Change> = [change([f.0.clone()], f.1) for f in fields]
+    let (new, own) = copy_of_material(scene, doc, name, m, touches)?
+    // It goes last, so that no other material gets another number while hands are at work.
+    [change(["materials", new.clone()], own), change(["objects", name.clone(), "material"], quote(new))]
+}
+
+/// A material for `name` alone that is like `m` but for `touches`: what to call it, and its text.
+priv fn copy_of_material(scene: str, doc: std.json.Value, name: str, m: str, touches: [Change]) -> (str, str) fails { Issue } {
+    let all = keys_of(child(doc, "materials"))
+    let new = free_name(all, "$name ${if m.starts_with("$name ") { m[name.len() + 1..].clone() } else { m.clone() }}")
+    (new, edited(written_at(scene, ["materials", m.clone()]) ?? child(child(doc, "materials"), m).encode(), touches)?.0)
+}
+
+/// Gives a thing another material: one of the scene's, or a ready-made one, which then becomes one of the scene's.
+pub fn dressed_in(doc: std.json.Value, name: str, material: str) -> Vec<Change> {
+    let out: Vec<Change> = []
+    if child(doc, "materials").get_view(material) is .None { out.push(change(["materials", material.clone()], "{\"like\": ${quote(material)}}")) }
+    out.push(change(["objects", name.clone(), "material"], quote(material)))
+    out
+}
+
+/// A second one of a thing, `by` that far from it, with all that moves it. Gives its name as well.
+pub fn copied(scene: str, doc: std.json.Value, name: str, by: math.Vec3, places: u32) -> (str, Vec<Change>) fails { Issue } {
+    let all = child(doc, "objects")
+    let names: Vec<str> = [if all.at_view(i) is .Some(o) { text(o, .Null, "name") } else { "" } for i in 0..all.len()]
+    let new = free_name(names, name)
+    let i = position_of(names, name) ?? 0
+    // Moved first, then renamed, so that names stay names.
+    let there = edited(scene, moved_by(doc, name, by, places))?.0
+    let anew: Vec<Change> = [change(["name"], quote(new))]
+    // Each link of a chain holds on to the one before it, and not to the chain it was copied from.
+    for j in joints_to(doc, name) { if j.0 == name { anew.push(change(["physics", "joints", "${j.1}", "to"], quote(new))) } }
+    let own = edited(written_at(there, ["objects", name.clone()]) ?? "{}", anew)?.0
+    let out: Vec<Change> = [Change { path: ["objects", new.clone()], text: .Some(own), at: if numbered_tracks(doc, i).len() > 0 { .None } else { .Some(i + 1) } }]
+    for k in keys_of(child(doc, "animate")) {
+        for start in ["objects.$name.", "objects.$i."] { if k.starts_with(start) { out.push(change(["animate", "objects.$new.${k[start.len()..]}"], written_at(there, ["animate", k.clone()]) ?? "{}")) } }
+    }
+    (new, out)
+}
+
+/// The keys in `animate` that call a thing after `i` by its number, and what they are by name.
+priv fn numbered_tracks(doc: std.json.Value, i: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let all = child(doc, "objects")
+    for k in keys_of(child(doc, "animate")) {
+        let p = split_path(k)
+        if p.len() < 3 || p[0] != "objects" || object_index(doc, p[1]) is .Some(_) { continue }
+        let n = std.num.parse_u64(p[1]) ?? 0
+        if n > i && all.at_view(n) is .Some(o) { out.push((k.clone(), "objects.${text(o, .Null, "name")}.${k[p[0].len() + p[1].len() + 2..]}")) }
+    }
+    out
+}
+
+/// Takes a thing away, with all that moves it, the joints that others have to it, and the camera's mention of it.
+pub fn removed_from(scene: str, doc: std.json.Value, name: str) -> Vec<Change> {
+    let out: Vec<Change> = []
+    let i = object_index(doc, name) ?? 0
+    // Those after it get other numbers.
+    for t in numbered_tracks(doc, i) {
+        out.push(Change { path: ["animate", t.0.clone()], text: .None })
+        out.push(change(["animate", t.1.clone()], written_at(scene, ["animate", t.0.clone()]) ?? "{}"))
+    }
+    for k in keys_of(child(doc, "animate")) { if k.starts_with("objects.$name.") || k.starts_with("objects.$i.") { out.push(Change { path: ["animate", k.clone()], text: .None }) } }
+    let camera = child(doc, "camera")
+    let frame = child(camera, "frame")
+    if frame.is_array() {
+        let left: Vec<str> = []
+        for q in 0..frame.len() { if frame.at_view(q) is .Some(f) && f.as_str() is .Some(n) && n != name { left.push(quote(n)) } }
+        if left.len() == 0 { out.push(Change { path: ["camera", "frame"], text: .None }) } else if left.len() < frame.len() { out.push(change(["camera", "frame"], "[${std.text.join(left, ", ")}]")) }
+    }
+    if text(camera, .Null, "look_at") == name { out.push(Change { path: ["camera", "look_at"], text: .None }) }
+    // The last first, as those after one that goes get other numbers.
+    let held = joints_to(doc, name)
+    for k in 0..held.len() {
+        let j = held[held.len() - 1 - k]
+        if j.0 != name { out.push(Change { path: ["objects", j.0.clone(), "physics", "joints", "${j.1}"], text: .None }) }
+    }
+    // What it sounds like goes with it, and what else came from there stays.
+    for x in sound_list(doc) {
+        let n = text(x, .Null, "name")
+        if text(x, .Null, "hits") == name { out.push(Change { path: ["sounds", n.clone()], text: .None }) } else if text(x, .Null, "on") == name { out.push(Change { path: ["sounds", n, "on"], text: .None }) }
+    }
+    out.push(Change { path: ["objects", name.clone()], text: .None })
+    out
+}
+
+/// "#rrggbb" for linear light.
+pub fn hex_of(c: math.Vec3) -> str {
+    let digits = "0123456789abcdef"
+    let out: str = "#"
+    for x in [c.x, c.y, c.z] {
+        let v = std.f32.clamp(x, 0.0, 1.0)
+        let s = if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f32.pow(v, 1.0 / 2.4) - 0.055 }
+        let b = std.f32.round(s * 255.0).to_u64()
+        out.push(digits[b / 16..b / 16 + 1])
+        out.push(digits[b % 16..b % 16 + 1])
+    }
+    out
+}
+
+/// What the card says about a material, and which of its fields that is.
+pub struct Paintwork {
+    color: math.Vec3, color_field: str
+    /// 0 is a mirror. `per` is what the field is multiplied by.
+    roughness: f32, roughness_field: str, per: f32
+    /// Above 0 for lamps.
+    glow: f32
+}
+
+pub fn paintwork(doc: std.json.Value, name: str) -> Option<Paintwork> { material_paint(doc, text(object_of(doc, name), .Null, "material")) }
+pub fn material_paint(doc: std.json.Value, m: str) -> Option<Paintwork> {
+    let own = child(child(doc, "materials"), m)
+    if m.is_empty() || !own.is_object() { return .None }
+    let whole = child(child(dress_up(doc) catch { Issue { .. } => doc.clone() }, "materials"), m)
+    let s = part(try { parse(SCHEMA)? } catch { Issue { .. } => .Null }, "materials")
+    let layered = child(whole, "layers").len() > 0
+    let rough = num(whole, s, "roughness")
+    let glow = num(whole, s, "emission_strength")
+    let field = if glow > 0.0 { "emission" } else if layered { "tint" } else { "color" }
+    .Some(Paintwork {
+        color: color(whole, s, field), color_field: field
+        roughness: std.f32.min(rough * num(whole, s, "roughness_scale"), 1.0), roughness_field: if layered { "roughness_scale" } else { "roughness" }, per: if layered { std.f32.max(rough, 0.01) } else { num(whole, s, "roughness_scale") }
+        glow
+    })
+}

@@ -1,0 +1,376 @@
+/// Before and after: the picture as it was at the left of a line, as it is at the right, and what makes the difference,
+/// one thing at a time. What was before is a whole scene of its own, which is drawn from the same place.
+namespace kiln
+
+/// By `held` of a `COMPARE`: open or close it, compare with another moment, put back one of the changes, all of them, or
+/// touch what one is about.
+const BESIDE_IT: u32 = 0
+const ANOTHER_TIME: u32 = 1
+const PUT_BACK: u32 = 2
+const ALL_BACK: u32 = 3
+const TOUCH_IT: u32 = 4
+
+/// Samples of the first picture of what was before.
+const GLIMPSE: u32 = 8
+const MOST_MOMENTS: u64 = 8
+
+/// One thing that is different, and what makes it as it was.
+pub struct Difference { key: Vec<str>, name: str, about: str, make: Vec<Change> }
+
+pub struct Compare {
+    /// The moments to compare with, the last one first: what to call each, and the scene's text then.
+    moments: Vec<(str, str)>
+    which: u64 = 0
+    doc: std.json.Value = .Null
+    script: Option<Script> = .None
+    scene: Option<Scene> = .None
+    world: Option<World> = .None
+    /// The moment of the film that it stands at, and how many boxes the meshes had then.
+    time: f64 = 0.0
+    nodes: u64 = 0
+    stops: Option<f32> = .None
+    /// From where its picture is seen, and how large the window was.
+    view: Option<View> = .None
+    width: u32 = 0
+    height: u32 = 0
+    /// 0 needs a first good picture, 1 a finished one, and 2 nothing more.
+    round: u64 = 0
+    still: Option<Still> = .None
+    /// The text that the differences are from.
+    seen: str = ""
+    told: bool = false
+    all: Vec<Difference> = []
+}
+
+// ---- What is different.
+
+/// The things that wear a material or have a shape, by name.
+priv fn users_of(doc: std.json.Value, kind: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let all = child(doc, "objects")
+    let word = if kind == "materials" { "material" } else { "shape" }
+    for i in 0..all.len() {
+        let .Some(v) = all.at_view(i) else { continue }
+        let o = v.to_owned()
+        let shape = child(child(doc, "meshes"), text(o, .Null, "shape"))
+        if text(o, .Null, word) == name || !shape.is_null() && shape.encode().contains("\"$word\":${quote(name)}") { out.push(text(o, .Null, "name")) }
+    }
+    out
+}
+
+/// What a place is about, for the list: which row it goes to, what that is called, and what about it is different.
+priv fn row_for(path: [str], now: std.json.Value, old: std.json.Value) -> (Vec<str>, str, str) {
+    if path.is_empty() { return ([], "The Scene", "all") }
+    let top = path[0].clone()
+    if path.len() > 1 {
+        if top == "objects" { return (["objects", path[1].clone()], said(path[1]), if path.len() == 2 { "" } else if path[2] == "position" { "place" } else if path[2] == "rotation" { "turn" } else if path[2] == "scale" { "size" } else if path[2] == "shape" { "shape" } else { std.text.ascii_lower_str(spoken(path[2])) }) }
+        if top == "materials" || top == "meshes" {
+            let users = users_of(now, top, path[1])
+            for u in users_of(old, top, path[1]) { put_once(mut users, u) }
+            let what = if top == "materials" { "material" } else { "shape" }
+            if users.len() == 1 { return (["objects", users[0].clone()], said(users[0]), what) }
+            return ([top, path[1].clone()], said(path[1]), what)
+        }
+        if top == "animate" {
+            let p = split_path(path[1])
+            if p.len() > 1 && p[0] == "objects" {
+                for n in names_of(now) { if path[1].starts_with("objects.$n.") { return (["objects", n.clone()], said(n), "movement") } }
+                for n in names_of(old) { if path[1].starts_with("objects.$n.") { return (["objects", n.clone()], said(n), "movement") } }
+            }
+            return (["animate"], "Movement", "")
+        }
+        if top == "sounds" { return (["sounds", path[1].clone()], if is_count(path[1]) { "Sound" } else { said(path[1]) }, if path.len() > 2 { std.text.ascii_lower_str(spoken(path[2])) } else { "" }) }
+        if top == "lights" { return (["lights", path[1].clone()], if is_count(path[1]) { "Light" } else { said(path[1]) }, if path.len() > 2 { std.text.ascii_lower_str(spoken(path[2])) } else { "" }) }
+    }
+    let name = if top == "environment" { "Sky" } else if top == "render" { "Picture" } else { said(top) }
+    ([top], name, if path.len() > 1 { std.text.ascii_lower_str(spoken(path[1])) } else { "" })
+}
+
+/// What is different between two texts of a scene, in the order of the scene.
+pub fn differences(now: str, old: str) -> Vec<Difference> {
+    let out: Vec<Difference> = []
+    let a = parse(now) catch { Issue { .. } => return [] }
+    let b = parse(old) catch { Issue { .. } => return [] }
+    let words: Vec<Vec<str>> = []
+    for c in way_back(now, old) {
+        let (key, name, about) = row_for(c.path, a, b)
+        let k = std.u64.MAX
+        for i in 0..out.len() { if out[i].key == key { k = i } }
+        if k == std.u64.MAX {
+            k = out.len()
+            out.push(Difference { key, name, about: "", make: [] })
+            words.push([])
+        }
+        // A thing that came or went is just that, whatever it brought along.
+        if c.path.len() == 2 && c.path[0] == "objects" { out[k].about = if c.text is .None { "New" } else { "Deleted" } }
+        if !about.is_empty() { put_once(mut words[k], about) }
+        out[k].make.push(Change { path: c.path.clone(), text: c.text.clone(), at: c.at })
+    }
+    for k in 0..out.len() { if out[k].about.is_empty() { out[k].about = said(std.text.join(words[k], ", ")) } }
+    out
+}
+
+/// What puts one of them back, together with what it can't be without: a thing's material may be another row.
+pub fn way_back_of(all: [Difference], k: u64) -> Vec<Change> {
+    let out: Vec<Change> = []
+    let text: str = std.text.join([c.text.clone() ?? "" for c in all[k].make], "\n")
+    for i in 0..all.len() {
+        if i == k { continue }
+        for c in all[i].make { if c.path.len() == 2 && (c.path[0] == "materials" || c.path[0] == "meshes") && c.text is .Some(_) && text.contains(quote(c.path[1])) { out.push(Change { path: c.path.clone(), text: c.text.clone(), at: c.at }) } }
+    }
+    // First what comes, then what goes, or something would miss what it needs.
+    for c in all[k].make { if c.text is .Some(_) { out.push(Change { path: c.path.clone(), text: c.text.clone(), at: c.at }) } }
+    for c in all[k].make { if c.text is .None { out.push(Change { path: c.path.clone(), text: .None, at: c.at }) } }
+    out
+}
+
+// ---- Opening it.
+
+priv fn add_moment(mut all: Vec<(str, str)>, name: str, text: str) {
+    if all.len() >= MOST_MOMENTS || text.is_empty() { return }
+    for m in all { if m.1 == text { return } }
+    all.push((name.clone(), text.clone()))
+}
+
+/// Every moment that one can compare with.
+priv fn Showing.moments(s: Showing) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if s.asked_before is .Some(b) { add_moment(mut out, "Before ${b.0}", b.1) }
+    let n = s.steps.len()
+    if n > 0 && s.steps[n - 1].turn == 0 {
+        let was = try { edited(s.written, s.steps[n - 1].make)?.0 } catch { Issue { .. } => "" }
+        add_moment(mut out, "Before ${s.steps[n - 1].name}", was)
+    }
+    // A turn of the agent that hands did something in goes back to where it began.
+    for i in 0..n {
+        let t = s.steps[n - 1 - i].turn
+        if t == 0 { continue }
+        let first = n - 1 - i
+        for k in 0..first { if s.steps[first - 1 - k].turn == t { first = first - 1 - k } }
+        add_moment(mut out, "Before ${s.steps[first].name}", s.steps[first].base)
+    }
+    add_moment(mut out, "When Opened", s.first_text)
+    let now = parse(s.written) catch { Issue { .. } => .Null }
+    [(m.0.clone(), m.1.clone()) for m in out if !same_value(parse(m.1) catch { Issue { .. } => .Null }, now)]
+}
+
+pub fn Showing.stop_comparing(mut s: Showing) needs { Window } {
+    if s.compare is .None { return }
+    s.compare = .None
+    Window.compare([])
+    s.disturb()
+}
+
+priv fn Showing.compare_with(mut s: Showing, move moments: Vec<(str, str)>, which: u64, a: Args, now: u64) {
+    let doc = try {
+        let d = doc_of(moments[which].1, a)?
+        for x in first_sets(a) { d = assign(d, x)? }
+        d
+    } catch { Issue { .. } => .Null }
+    s.compare = .Some(Compare { moments: move moments, which, doc })
+    s.moved = now
+    s.disturb()
+}
+
+/// Does what someone wants with it.
+pub fn Showing.attend_compare(mut s: Showing, e: Deed, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    s.settle_trial(a, now, true)
+    if e.held == BESIDE_IT {
+        if s.compare is .Some(_) {
+            s.stop_comparing()
+            return
+        }
+        s.leave_six()
+        let all = s.moments()
+        if all.is_empty() {
+            Window.note(std.bytes.of_str("Nothing is different since it was opened"))
+            return
+        }
+        s.compare_with(move all, 0, a, now)
+        return
+    }
+    let .Some(c) = s.compare.take() else { return }
+    let c = move c
+    let k = e.x.to_u64()
+    if e.held == ANOTHER_TIME && k < c.moments.len() {
+        s.compare_with([(m.0.clone(), m.1.clone()) for m in c.moments], k, a, now)
+        return
+    }
+    let make: Vec<Change> = []
+    let (name, object): (str, str) = ("", "")
+    if e.held == ALL_BACK && c.which < c.moments.len() {
+        make = way_back(s.written, c.moments[c.which].1)
+        name = "Put All Back"
+    } else if (e.held == PUT_BACK || e.held == TOUCH_IT) && k < c.all.len() {
+        object = if c.all[k].key.len() == 2 && c.all[k].key[0] == "objects" { c.all[k].key[1].clone() } else { "" }
+        if e.held == PUT_BACK {
+            make = way_back_of(c.all, k)
+            name = "Put Back ${c.all[k].name}"
+        }
+    }
+    s.compare = .Some(move c)
+    if e.held == TOUCH_IT { if object_index(s.plain, object) is .Some(_) { s.take(object) } } else if make.len() > 0 { let _ = s.make(name, object, make, a, now) }
+}
+
+/// Tells the window what there is to compare, and what is different.
+pub fn Showing.tell_compare(mut s: Showing) needs { Window } {
+    let .Some(c) = s.compare.take() else { return }
+    let c = move c
+    if !c.told || c.seen != s.written {
+        c.told = true
+        c.seen = s.written.clone()
+        c.all = differences(s.written, c.moments[c.which].1)
+        let moments: Vec<str> = [quote(m.0) for m in c.moments]
+        let rows: Vec<str> = ["{\"name\": ${quote(d.name)}, \"about\": ${quote(d.about)}, \"thing\": ${d.key.len() == 2 && d.key[0] == "objects" && object_index(s.plain, d.key[1]) is .Some(_)}}" for d in c.all]
+        Window.compare(std.bytes.of_str("{\"moments\": [${std.text.join(moments, ", ")}], \"which\": ${c.which}, \"changes\": [${std.text.join(rows, ", ")}]}"))
+    }
+    s.compare = .Some(move c)
+}
+
+// ---- Its picture.
+
+/// The models of the scene may be others now, or on another place of the graphics card.
+pub fn Showing.forget_before(mut s: Showing) {
+    if s.compare.take() is .Some(c) {
+        let c = move c
+        c.world = .None
+        c.still = .None
+        s.compare = .Some(move c)
+    }
+}
+
+/// Stops the picture in the making, because the graphics card has something else now.
+pub fn Showing.interrupt_before(mut s: Showing) {
+    if s.compare.take() is .Some(c) {
+        let c = move c
+        c.still = .None
+        s.compare = .Some(move c)
+    }
+}
+
+/// Stands up what was before, and sends it to the graphics card. Gives whether that worked.
+priv fn Showing.raise_before(mut s: Showing, mut c: Compare) -> bool needs { Gpu, std.sys.Fs, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    if c.script is .None {
+        c.script = try { Option.Some(open_script(c.doc, s.dir, mut s.stage.library)?) } catch { Invalid { .. } => .None }
+    }
+    let nodes = s.stage.geometry.nodes.len()
+    if c.world is .None || c.time != s.time || c.nodes != nodes {
+        let .Some(j) = c.script else { return false }
+        let scene = j.at(if j.moves { std.f64.min(s.time, j.duration) } else { 0.0 })
+        c.world = .Some(s.stage.pose(scene)?)
+        c.scene = .Some(move scene)
+        c.time = s.time
+        // A new shape moves whatever comes after the meshes on the graphics card.
+        if s.stage.geometry.nodes.len() != nodes { s.world = s.stage.pose(s.scene)? }
+        c.nodes = s.stage.geometry.nodes.len()
+    }
+    let .Some(w) = c.world else { return false }
+    s.stage.send(w)?
+    s.unsent = true
+    true
+}
+
+/// Shows what is on the film as the picture of before.
+priv fn Showing.show_before(mut s: Showing, mut c: Compare, p: Params, gently: bool) needs { Gpu, Window, std.sys.Clock, std.tasks.Tasks } fails { GpuError } {
+    let .Some(scene) = c.scene.take() else { return }
+    let scene = move scene
+    if s.is_plain(gently) {
+        if Window.before(plain_pixels(p)?, p.width, p.height, if gently { 1 } else { 0 }) != 0 { fail GpuError { message: "out of memory for the window's picture" } }
+        c.scene = .Some(move scene)
+        return
+    }
+    let stops: f32 = 0.0
+    if scene.look.is_drawn() { if Gpu.begin(p.width, p.height) != 0 { fail GpuError { message: "a ${p.width}x${p.height} picture doesn't fit in GPU memory" } } } else {
+        let err: [u8; 512] = [0; 512]
+        let q = if gently { p } else { light_for(p, s.size(s.rough), [], [], 0, 0)? }
+        if !gently { sharpened(p)? }
+        if gently && (scene.render.denoise || c.round == 0) { if Gpu.denoise(if c.round == 0 { OWN_WAY } else { QUICK_LOOK }, mut err) < 0 { fail GpuError { message: message(err) } } }
+        stops = s.job.stops ?? scene.render.exposure
+        if s.job.stops is .None && scene.render.auto_exposure {
+            let film: Vec<f32> = Vec.filled(q.width.to_u64() * q.height.to_u64() * 4, 0.0)
+            Gpu.film(mut film)
+            stops = auto_exposure(film)
+            if !gently && c.stops is .Some(was) { stops = was + (stops - was) * 0.2 }
+        }
+        c.stops = .Some(stops)
+    }
+    let square = (8.0 * s.density * p.width.to_f32() / std.num.max(s.width, 1).to_f32()).to_u32()
+    let none: Option<Vec<math.Vec3>> = .None
+    let out = pixels_of(scene, s.time, p, stops, !gently, square, mut none)?
+    if Window.before(out, p.width, p.height, (if gently { 1 } else { 0 }) | (if scene.look.pixel > 1 { 2 } else { 0 })) != 0 { fail GpuError { message: "out of memory for the window's picture" } }
+    c.scene = .Some(move scene)
+}
+
+/// Gets the film ready for its picture, `rough` as `size` has it.
+priv fn Showing.frame_before(mut s: Showing, c: Compare, rough: f32, now: u64) -> Option<Params> needs { Gpu } fails { GpuError } {
+    let .Some(w) = c.world else { return .None }
+    let .Some(scene) = c.scene else { return .None }
+    let (rw, rh) = s.size(if scene.look.pixel > 1 && s.light != VIEW_PLAIN { 0.0 } else { rough })
+    let (wide, tall) = if s.is_plain(rough == 0.0) { (rw, rh) } else { s.made_size(scene.look, rw, rh) }
+    let p = w.params(scene, s.view(now).in_shape(s.job.width.to_f32() / s.job.height.to_f32(), wide.to_f32() / tall.to_f32()), wide, tall)
+    p.guides = 1
+    s.still = .None
+    .Some(p)
+}
+
+/// The rough one, as long as things move. Nothing happens if it looks the same as last time.
+pub fn Showing.sketch_before(mut s: Showing, now: u64) needs { Gpu, Window, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    let .Some(c) = s.compare.take() else { return }
+    let c = move c
+    let v = s.view(now)
+    let same = c.width == s.width && c.height == s.height && c.time == s.time && (if c.view is .Some(w) { w.told() == v.told() } else { false })
+    if !same && s.raise_before(mut c)? {
+        c.view = .Some(v)
+        c.width = s.width
+        c.height = s.height
+        c.round = 0
+        c.still = .None
+        if s.frame_before(c, if s.is_plain(false) || (if c.scene is .Some(x) { x.look.is_drawn() } else { false }) { s.rough } else { s.rough * 0.5 }, now)? is .Some(p) { s.show_before(mut c, p, false)? }
+    }
+    s.compare = .Some(move c)
+}
+
+/// Whether its picture can get better now.
+pub fn Showing.before_waits(s: Showing) -> bool { if s.compare is .Some(c) { c.view is .Some(_) && (c.round == 0 || c.round == 1 && s.finished) } else { false } }
+
+/// Goes on with its picture, a bite at a time.
+pub fn Showing.refine_before(mut s: Showing, now: u64) needs { Gpu, Window, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    let .Some(c) = s.compare.take() else { return }
+    let c = move c
+    if c.still is .None {
+        if !s.raise_before(mut c)? {
+            c.round = 2
+            s.compare = .Some(move c)
+            return
+        }
+        if s.frame_before(c, 0.0, now)? is .Some(p) {
+            let e = effort(p.width, p.height)
+            let (drawn, most): (bool, u32) = if c.scene is .Some(x) { (x.look.is_drawn() || s.is_plain(true), x.render.samples) } else { (true, 1) }
+            if drawn {
+                s.show_before(mut c, p, true)?
+                c.round = 2
+                s.compare = .Some(move c)
+                let _ = Gpu.begin(8, 8)
+                return
+            }
+            if Gpu.begin(p.width, p.height) != 0 { fail GpuError { message: "a ${p.width}x${p.height} picture doesn't fit in GPU memory" } }
+            e.even(if c.round == 0 { std.num.min(GLIMPSE, most) } else { most })
+            c.still = .Some(Still { p, units: e.units(0, 1), effort: move e })
+        }
+    }
+    if c.still.take() is .Some(k) {
+        let k = move k
+        let stop = std.num.min(k.at + k.batch, k.units.len())
+        let took = trace(k.p, k.units[k.at..stop], mut k.effort)?
+        k.batch = std.num.clamp((stop - k.at) * BITE_NANOS / took, 32, k.batch * 4)
+        k.at = stop
+        if stop < k.units.len() { c.still = .Some(move k) } else {
+            k.effort.settle()
+            if Gpu.count(k.effort.done) != 0 { fail GpuError { message: "out of GPU memory" } }
+            s.show_before(mut c, k.p, true)?
+            c.round += 1
+            if c.round == 2 { let _ = Gpu.begin(8, 8) }
+        }
+    }
+    s.compare = .Some(move c)
+}

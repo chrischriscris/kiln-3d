@@ -1,0 +1,184 @@
+/// Drawings: what may be in one, where its shapes are, how they change, and what of it leaves as a .glb.
+namespace kiln
+
+const BADGE: str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 10'><style>.a{fill:#00f}</style><g id='wing'><rect class='a' width='10' height='10'/></g><g id='tail' transform='translate(10 0)'><path fill='red' d='M0 0h10v10H0z'/></g></svg>"
+
+/// One drawing two metres tall, seen from the front in a picture of 64 by 64.
+priv fn on_paper(shapes: str, more: str) -> str { "{\"look\": {\"style\": \"flat\"}, \"render\": {\"width\": 64, \"height\": 64}, \"environment\": {\"color\": \"#ffffff\"}, \"camera\": {\"flat\": true, \"tall\": 2, \"from\": \"front\", \"look_at\": [0, 0, 0]}, \"meshes\": {\"d\": {\"drawing\": [$shapes]$more}}, \"objects\": [{\"name\": \"d\", \"shape\": \"d\"}]}" }
+
+priv fn paper_of(text: str, sets: [str], time: f64) -> Picture needs { Gpu, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, GpuError, std.sys.IoError } {
+    let doc = parse(text)?
+    for s in sets { doc = assign(doc, s)? }
+    let st = Stage {}
+    let j = st.plan(doc, ".", [], Args {}, 1)?
+    open_gpu()?
+    st.take(j, time)?
+}
+
+/// Whether that colour is at a place, across and up from the middle in metres.
+priv fn seems(p: Picture, x: f64, y: f64, color: str) -> bool {
+    let i = (((1.0 - y) * 32.0).to_u64() * 64 + ((x + 1.0) * 32.0).to_u64()) * 4
+    for k in 0u64..3 { if (p.pixels[i + k].to_i64() - (std.num.parse_u64_radix(color[1 + k * 2..3 + k * 2], 16) ?? 0).to_i64()).abs() > 5 { return false } }
+    true
+}
+
+/// The box around all of a drawing.
+priv fn drawn_box(text: str, time: f64) -> Box3 needs { std.sys.Fs, std.tasks.Tasks } fails { Issue, Invalid, BadMesh, std.sys.IoError } {
+    let st = Stage {}
+    let script = open_script(parse(text)?, ".", mut st.library)?
+    st.pose(script.at(time))?.things[0].bounds
+}
+priv fn spans(b: Box3, x0: f32, z0: f32, x1: f32, z1: f32, by: f32) -> bool { (b.min.x - x0).abs() < by && (b.min.z - z0).abs() < by && (b.max.x - x1).abs() < by && (b.max.z - z1).abs() < by }
+
+test "drawing: later shapes are in front, and one can be cut to fit another" {
+    provide { std.sys.Host, Gpu, std.tasks.PoolTasks } {
+        let p = paper_of(on_paper("{\"name\": \"a\", \"shape\": \"rect\", \"size\": 1, \"fill\": \"#ff0000\"}, {\"name\": \"b\", \"shape\": \"ellipse\", \"size\": 1, \"position\": [0.5, 0], \"fill\": \"#0000ff\", \"inside\": \"a\"}, {\"name\": \"c\", \"shape\": \"polygon\", \"points\": [[-0.5, 0.5], [0, 0.5], [-0.5, 0]], \"fill\": \"#00ff0080\"}", ""), [], 0.0)?
+        assert seems(p, 0.4, 0.0, "#0000ff") && seems(p, 0.7, 0.0, "#ffffff") && seems(p, -0.3, -0.3, "#ff0000")
+        // Half of green over red, mixed as other programs mix colours.
+        assert seems(p, -0.4, 0.4, "#7f8000")
+    }
+}
+
+test "drawing: colours run into each other, and lines are as wide as they say" {
+    provide { std.sys.Host, Gpu, std.tasks.PoolTasks } {
+        let p = paper_of(on_paper("{\"name\": \"a\", \"shape\": \"rect\", \"size\": 2, \"fill\": {\"colors\": [\"#000000\", \"#ffffff\"]}}, {\"name\": \"l\", \"shape\": \"line\", \"points\": [[-1, 0], [1, 0]], \"stroke\": \"#ff0000\", \"width\": 0.25, \"trim\": [0, 0.5]}", ""), [], 0.0)?
+        assert seems(p, 0.0, 0.6, "#808080") && seems(p, 0.5, 0.6, "#c0c0c0")
+        assert seems(p, -0.5, 0.1, "#ff0000") && !seems(p, -0.5, 0.16, "#ff0000") && !seems(p, 0.5, 0.0, "#ff0000")
+    }
+}
+
+test "drawing: an svg keeps its places and colours, and its groups go with bones of their name" {
+    provide { std.sys.Host, Gpu, std.tasks.PoolTasks } {
+        let bones = ", \"bones\": {\"tail\": {\"at\": [0.5, 0, 0]}}"
+        let text = on_paper("{\"name\": \"s\", \"shape\": \"svg\", \"file\": ${quote(BADGE)}, \"size\": 1, \"position\": [0, -0.5]}", bones)
+        let p = paper_of(text, [], 0.0)?
+        assert seems(p, -0.5, 0.0, "#0000ff") && seems(p, 0.5, 0.0, "#ff0000") && seems(p, 0.0, 0.6, "#ffffff")
+        let q = paper_of(text, ["objects.d.bones={\"tail\": {\"position\": [0, 0, 0.5]}}"], 0.0)?
+        assert seems(q, -0.5, -0.4, "#0000ff") && seems(q, 0.5, -0.4, "#ffffff") && seems(q, 0.5, 0.8, "#ff0000")
+        let r = paper_of(text, ["meshes.d.drawing.s.only=[\"wing\"]"], 0.0)?
+        assert seems(r, -0.5, 0.0, "#0000ff") && seems(r, 0.5, 0.0, "#ffffff")
+    }
+}
+
+test "drawing: words have their size, arrive one after the other, and count" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let words = "{\"name\": \"w\", \"shape\": \"text\", \"text\": \"HHHH\", \"size\": 1, \"align\": \"left\"}"
+        let all = drawn_box(on_paper(words, ""), 0.0)?
+        assert all.min.x > 0.0 && all.min.z.abs() < 0.01 && all.max.z > 0.6 && all.max.z < 0.8
+        let half = on_paper(words, "").replace("\"objects\"", "\"animate\": {\"meshes.d.drawing.w.shown\": {\"0s\": 0, \"1s\": {\"value\": 1, \"ease\": \"linear\"}}}, \"objects\"")
+        assert empty_box(drawn_box(half, 0.0)?)
+        let b = drawn_box(half, 0.5)?
+        assert b.max.x > all.max.x * 0.3 && b.max.x < all.max.x * 0.8
+        assert near_to(drawn_box(half, 1.0)?.max, all.max, 1.0e-3)
+        assert spelled(1234567.891, 1, ",") == "1,234,567.9" && spelled(-0.4, 0, ",") == "0" && spelled(999.0, 0, ",") == "999"
+    }
+}
+
+test "drawing: any value can change over time, and one shape turns into another" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let text = on_paper("{\"name\": \"a\", \"shape\": \"path\", \"path\": \"M 0 0 H 1 V 1 H 0 Z\", \"fill\": \"#000\"}", "").replace("\"objects\"", "\"animate\": {\"meshes.d.drawing.a.path\": {\"0s\": \"M 0 0 H 1 V 1 H 0 Z\", \"1s\": {\"value\": \"M 0 0 L 2 0 L 2 2 L 1 2 L 0 2 Z\", \"ease\": \"linear\"}}, \"meshes.d.drawing.a.position\": {\"0s\": [0, 0], \"1s\": {\"value\": [1, 0], \"ease\": \"linear\"}}}, \"objects\"").replace("#000\"", "#000000\"")
+        assert spans(drawn_box(text, 0.0)?, 0.0, 0.0, 1.0, 1.0, 1.0e-3)
+        assert spans(drawn_box(text, 0.5)?, 0.5, 0.0, 2.0, 1.5, 0.02)
+        assert spans(drawn_box(text, 1.0)?, 1.0, 0.0, 3.0, 2.0, 1.0e-3)
+        // What decides which files and pieces there are has to stay.
+        assert complaints(text.replace("drawing.a.position", "drawing.a.shape").replace("[0, 0]", "\"rect\"").replace("[1, 0]", "\"path\"")) != "none"
+    }
+}
+
+test "drawing: mistakes are named" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        assert complaints(on_paper("{\"name\": \"a\", \"shape\": \"rect\", \"text\": \"x\"}", "")).contains("meshes.d.drawing[0].text")
+        assert complaints(on_paper("{\"name\": \"a\", \"shape\": \"text\", \"text\": \"x\", \"font\": \"bolt\"}", "")).contains("\"bold\"")
+        assert complaints(on_paper("{\"name\": \"a\", \"shape\": \"rect\", \"inside\": \"b\"}", "")).contains("meshes.d.drawing[0].inside")
+        assert complaints(on_paper("{\"name\": \"a\", \"shape\": \"rect\", \"bone\": \"arm\"}", "")).contains("meshes.d.drawing[0].bone")
+        assert complaints(on_paper("{\"name\": \"a\", \"shape\": \"rect\", \"fill\": \"redd\"}", "")).contains("meshes.d.drawing[0].fill")
+        assert complaints(on_paper("{\"name\": \"a\", \"shape\": \"path\", \"path\": \"M 0 0 Q 1\"}", "")).contains("meshes.d.drawing[0].path")
+        assert complaints(on_paper("{\"name\": \"a\", \"shape\": \"svg\", \"file\": \"none.svg\"}", "")).contains("none.svg")
+        assert complaints(on_paper("{\"name\": \"a\", \"shape\": \"rect\"}, {\"name\": \"a\", \"shape\": \"rect\"}", "")) != "none"
+    }
+}
+
+test "drawing: thick letters are solid, and flat ones have nothing behind them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let flat = drawn_box(on_paper("{\"name\": \"a\", \"shape\": \"text\", \"text\": \"Oi\", \"fill\": \"#ff0000\"}", ""), 0.0)?
+        let thick = drawn_box(on_paper("{\"name\": \"a\", \"shape\": \"text\", \"text\": \"Oi\", \"fill\": \"#ff0000\", \"depth\": 0.3}", ""), 0.0)?
+        assert flat.size().y < 0.02 && (thick.size().y - 0.3).abs() < 0.02 && (thick.size().x - flat.size().x).abs() < 1.0e-3
+    }
+}
+
+test "drawing: a cut-out character walks, also in a file for other programs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let doc = parse(CUTOUT)?
+        let path = "/tmp/kiln-cutout-${std.sys.Clock.now()}.glb"
+        defer std.sys.Fs.remove_tree(path)?
+        let _ = exported(doc, .None, path)?
+        assert strays(doc, path, [0.0, 0.5, 1.25], 0.02)? == ""
+    }
+}
+
+test "drawing: laid down as triangles, it looks as it does to rays" {
+    provide { std.sys.Host, Gpu, std.tasks.PoolTasks } {
+        let shapes = "{\"name\": \"a\", \"shape\": \"rect\", \"size\": 1.1, \"rotation\": 20, \"fill\": \"#ff0000\"}, {\"name\": \"b\", \"shape\": \"ellipse\", \"size\": 1.2, \"position\": [0.3, 0.1], \"fill\": \"#0000ff80\"}, {\"name\": \"c\", \"shape\": \"ellipse\", \"size\": 0.9, \"position\": [0.1, -0.3], \"fill\": {\"colors\": [\"#00ff0040\", \"#ffff00c0\"]}}"
+        // Something of glass sends all of it to the rays, even where nobody sees it.
+        let glass = "{\"name\": \"g\", \"shape\": \"box\", \"position\": [0, 0, 90], \"material\": \"g\"}"
+        for how in ["render.noise_target=0", "render.transparent=true", "camera={\"position\": [1.5, -4, 1], \"look_at\": [0, 0, 0]}"] {
+            let sets: Vec<str> = ["render.samples=64", how.clone()]
+            let laid = paper_of(on_paper(shapes, ""), sets, 0.0)?
+            let with_glass = sets.clone()
+            with_glass.push("materials={\"g\": {\"transmission\": 1}}")
+            with_glass.push("objects=[{\"name\": \"d\", \"shape\": \"d\"}, $glass]")
+            let traced = paper_of(on_paper(shapes, ""), with_glass, 0.0)?
+            let far: u64 = 0
+            let sum: u64 = 0
+            for i in 0..laid.pixels.len() {
+                let d = (laid.pixels[i].to_i64() - traced.pixels[i].to_i64()).abs().to_u64()
+                sum += d
+                if d > 40 { far += 1 }
+            }
+            assert sum < laid.pixels.len() && far < 40
+        }
+    }
+}
+
+test "drawing: made ahead of its time, it is the same" {
+    provide { std.sys.Host, Gpu, std.tasks.PoolTasks } {
+        open_gpu()?
+        let text = on_paper("{\"name\": \"a\", \"shape\": \"rect\", \"size\": 1, \"fill\": \"#ff0000\"}, {\"name\": \"b\", \"shape\": \"ellipse\", \"size\": 0.5, \"fill\": \"#0000ff80\"}", "").replace("\"objects\"", "\"animate\": {\"meshes.d.drawing.a.rotation\": {\"0s\": 0, \"1s\": 80}}, \"objects\"")
+        let st = Stage {}
+        let j = st.plan(parse(text)?, ".", [], Args {}, 1)?
+        let times: Vec<f64> = [0.0, 0.25, 0.5, 0.75]
+        assert j.read_ahead(times) && !j.read_ahead(times)
+        st.draw_ahead(j.read)
+        // Not the first, which is there already or was asked for just now.
+        assert st.drafts.len() >= 3
+        let seen: Vec<Vec<u8>> = []
+        for t in times {
+            seen.push(st.take(j, t)?.pixels.clone())
+            assert seen[seen.len() - 1] == paper_of(text, [], t)?.pixels
+        }
+        assert seen[0] != seen[1] && seen[2] != seen[3]
+        for d in st.drafts { assert d.trees.is_empty() }
+    }
+}
+
+priv fn filled_area(f: Filled) -> f64 {
+    let sum: f64 = 0.0
+    for t in f.tris {
+        let (a, b, c) = (f.verts[t.a.to_u64()], f.verts[t.b.to_u64()], f.verts[t.c.to_u64()])
+        sum += (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    }
+    sum * 0.5
+}
+
+test "shapes without dents take the fewest triangles, and others still have the right area" {
+    let ring: Vec<Pt> = [pt(std.f64.cos(i.to_f64() * 0.1 * std.f64.PI), std.f64.sin(i.to_f64() * 0.1 * std.f64.PI)) for i in 0u64..20]
+    let back: Vec<Pt> = [ring[19 - i] for i in 0u64..20]
+    let first = filled_area(filled(Region { lines: [ring.clone()] }, [], [], .None, false))
+    for line in [ring, back] {
+        let f = filled(Region { lines: [line.clone()] }, [], [], .None, false)
+        assert f.tris.len() == 18 && (filled_area(f).abs() - 3.0902).abs() < 0.001 && filled_area(f) * first > 0.0
+    }
+    // With a dent.
+    let f = filled(Region { lines: [[pt(0.0, 0.0), pt(2.0, 0.0), pt(2.0, 2.0), pt(1.0, 0.5), pt(0.0, 2.0)]] }, [], [], .None, false)
+    assert (filled_area(f).abs() - 2.5).abs() < 0.001
+}

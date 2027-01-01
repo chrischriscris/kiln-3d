@@ -1,0 +1,57 @@
+/// What to make of the light on the film: noise, exposure and file formats.
+/// A film has four numbers per pixel: averaged light, and the brightness of every other sample alone.
+namespace kiln
+
+/// Pixels one thread takes at a time.
+const RUN: u64 = 32_768
+
+/// Average relative error, estimated by comparing half the samples with all of them. `dark` is the
+/// brightness below which errors stop looking bigger.
+pub fn noise_of(film: [f32], dark: f32) -> f32 needs { std.tasks.Tasks } {
+    average(std.tasks.par_map_dynamic(runs(film), 1) { r =>
+        let sum: f64 = 0.0
+        for i in r.0..r.1 {
+            let all = luminance(v3(film[i * 4], film[i * 4 + 1], film[i * 4 + 2]))
+            sum += ((film[i * 4 + 3] - all).abs() / (all + dark)).to_f64()
+        }
+        sum
+    }, film)
+}
+
+/// Stops that bring the average brightness (by log, so highlights don't dominate) to middle grey.
+pub fn auto_exposure(film: [f32]) -> f32 needs { std.tasks.Tasks } {
+    let mean = average(std.tasks.par_map_dynamic(runs(film), 1) { r =>
+        let sum: f64 = 0.0
+        for i in r.0..r.1 {
+            let l = luminance(v3(film[i * 4], film[i * 4 + 1], film[i * 4 + 2]))
+            sum += std.f32.log2(std.f32.max(l, 1.0e-4)).to_f64()
+        }
+        sum
+    }, film)
+    std.f32.clamp(-2.474 - mean, -16.0, 16.0)
+}
+
+/// Stretches of pixels, the same ones on every machine so that sums come out the same.
+priv fn runs(film: [f32]) -> Vec<(u64, u64)> {
+    let n = film.len() / 4
+    [(i * RUN, std.num.min((i + 1) * RUN, n)) for i in 0..(n + RUN - 1) / RUN]
+}
+
+priv fn average(sums: [f64], film: [f32]) -> f32 {
+    let sum: f64 = 0.0
+    for s in sums { sum += s }
+    (sum / (film.len() / 4).to_f64()).to_f32()
+}
+
+/// Linear light as a PFM: bottom row first, little-endian floats.
+pub fn to_pfm(film: [f32], width: u32, height: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(film.len() * 3 + 32)
+    out.push_str("PF\n$width $height\n-1.0\n")
+    let w = width.to_u64()
+    let y = height.to_u64()
+    while y > 0 {
+        y -= 1
+        for x in 0..w { for c in 0u64..3 { out.push_u32_le(film[(y * w + x) * 4 + c].to_bits()) } }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

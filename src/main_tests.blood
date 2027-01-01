@@ -1,0 +1,117 @@
+namespace kiln
+
+test "a bare file name is in the current folder" {
+    assert folder_of("render.png") == "."
+    assert folder_of("a/b.png") == "a"
+    assert folder_of("/b.png") == "/"
+}
+
+test "shots read names with spaces, camera fields and full paths" {
+    let s = read_shot("over there look_at=big ball zoom=3 time=1.5s objects.a.scale=2", 0)?
+    assert s.name == "over there"
+    assert s.time == 1.5
+    assert s.sets == ["camera.look_at=big ball", "camera.zoom=3", "objects.a.scale=2"]
+    assert read_shot("zoom=2", 4)?.name == "shot5"
+}
+
+test "frame numbers fill their places" {
+    assert numbered("a/f-####.png", 7) == "a/f-0007.png"
+    assert numbered("##.png", 1234) == "1234.png"
+}
+
+test "one object can be shown by itself" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let doc = parse(BUILDING)?
+        doc = assign(doc, "animate={\"objects.gear.rotation\": {\"0s\": [0, 0, 0], \"1s\": [0, 0, 90]}, \"objects.mug.rotation\": {\"0s\": [0, 0, 0], \"2s\": [0, 0, 90]}}")?
+        let l = Library {}
+        let script = open_script(only_object(doc, "mug")?, ".", mut l)?
+        let s = script.at(0.0)
+        assert s.objects.len() == 2 && s.objects[0].name == "table" && s.objects[1].name == "mug"
+        assert script.duration == 2.0
+        // The gear is not in sight, so nobody waits for it.
+        assert l.models.len() == 1
+        let why = try {
+            let _ = only_object(doc, "mog")?
+            ""
+        } catch { Issue { suggestion, .. } => suggestion }
+        assert why == "\"mug\""
+    }
+}
+
+test "all examples are valid" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let l = Library {}
+        let _ = open_script(parse(EXAMPLE)?, ".", mut l)?
+        let _ = open_script(parse(BUILDING)?, ".", mut l)?
+        assert open_script(parse(FACE)?, ".", mut l)?.duration == 4.5
+        assert open_script(parse(ANIMATION)?, ".", mut l)?.duration == 3.0
+        assert open_script(parse(CUTOUT)?, ".", mut l)?.duration == 4.8
+        assert open_script(parse(TITLE)?, ".", mut l)?.duration == 5.0
+        // Whether the ball gets into the bowl takes too long to find out here.
+        l.in_haste = true
+        assert open_script(parse(PHYSICS)?, ".", mut l)?.fall is .Some(_)
+        assert open_script(parse(SOUNDING)?, ".", mut l)?.duration == 6.0
+        // The film is cut from two of them.
+        std.sys.Fs.write("/title.json", std.bytes.of_str(TITLE))?
+        std.sys.Fs.write("/sound.json", std.bytes.of_str(SOUNDING))?
+        let st = Stage { library: move l }
+        let r = st.reel(parse(CUTTING)?, "/", [], Args {}, 1)?
+        assert (r.duration - 8.7).abs() < 1.0e-9 && r.cuts[2].flows && r.titles.len() == 1
+        let w: Vec<str> = []
+        st.cut_warnings(r, mut w)?
+        assert w.is_empty()
+    }
+}
+
+test "moments are seconds or words of the voice, and several make a sheet" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        voice_files()?
+        let doc = parse(r##"{"voice": {"words": "words.json", "from": 2}}"##)?
+        let all = moments_heard(Args { moments: ["1.5s", "@moto", "@moto.end+0.1"] }, doc, "/s")?
+        assert all.times.len() == 3 && same_time(all.times[0], 1.5) && same_time(all.times[1], 0.4) && same_time(all.times[2], 0.1) && all.time is .None
+        assert same_time(moments_heard(Args { moments: ["@moto"] }, doc, "/s")?.time ?? -1.0, 0.4)
+        let why = try {
+            let _ = moments_heard(Args { moments: ["@motto"] }, doc, "/s")?
+            "none"
+        } catch { Usage { message } => message.clone(), _ => "other" }
+        assert why.contains("the voice never says \"motto\" (did you mean \"@moto\"?)")
+    }
+}
+
+test "what looks at one moment takes only one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let doc = parse("{}")?
+        let two = try {
+            let _ = of_one(Args { moments: ["1", "2"] }, mut doc, "/s")?
+            false
+        } catch { Usage { .. } => true, _ => false }
+        assert two
+    }
+}
+
+test "--time rest is when all that falls lies still, even after the film is over" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let doc = parse(r##"{"render": {"duration": 0.2}, "materials": {"m": {}}, "objects": [
+            {"name": "floor", "shape": "plane", "material": "m", "scale": 20},
+            {"name": "brick", "shape": "box", "material": "m", "scale": [0.4, 0.2, 0.2], "position": [0, 0, 1], "physics": {}}]}"##)?
+        let plain = doc.clone()
+        let a = settled(Args { moments: ["0", "rest"] }, mut doc, ".")?
+        assert a.time is .None && a.moments[0] == "0" && a.unrest.is_empty()
+        let t = std.num.parse_f64(a.moments[1])?
+        assert t > 0.4 && t < 4.0 && child(child(doc, "render"), "duration").is_null()
+        let l = Library {}
+        let s = open_script(doc, ".", mut l)?.at(t)
+        assert (s.objects[1].strewn[0].at.z - 0.1).abs() < 0.01
+        // Nothing changes for those who don't ask.
+        let b = settled(Args { moments: ["1"] }, mut plain, ".")?
+        assert b.moments == ["1"] && child(child(plain, "render"), "duration").as_f64() == .Some(0.2)
+        plain = assign(plain, "objects.brick.physics.joints=[{\"type\": \"ball\", \"at\": [1, 0, 0]}]")?
+        assert settled(Args { moments: ["rest"] }, mut plain, ".")?.unrest.contains("\"brick\" still moves")
+        let still = parse(r##"{"materials": {"m": {}}, "objects": [{"name": "a", "shape": "box", "material": "m"}]}"##)?
+        let why = try {
+            let _ = settled(Args { moments: ["rest"] }, mut still, ".")?
+            "none"
+        } catch { Usage { message } => message.clone(), _ => "other" }
+        assert why.contains("nothing falls here")
+    }
+}

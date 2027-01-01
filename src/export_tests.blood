@@ -1,0 +1,126 @@
+namespace kiln
+
+/// Writes a scene as a file of its own, eight times a second or at one moment, and says what couldn't go in.
+priv fn exported(doc: std.json.Value, time: Option<f64>, out: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Issue, Invalid, BadMesh, std.sys.IoError } {
+    let st = Stage {}
+    let script = open_script(doc, ".", mut st.library)?
+    let framing = st.framing(script, 1.5)?
+    let j = Job { script: move script, framing, width: 300, height: 200, quality: .Final }
+    let times: Vec<f64> = if time is .Some(t) { [t] } else { [i.to_f64() / 8.0 for i in 0..(j.script.duration * 8.0).to_u64() + 1] }
+    let notes: Vec<str> = []
+    std.sys.Fs.write(out, st.write_scene(j, keys_of(child(doc, "materials")), [], times, mut notes)?)?
+    std.text.join(notes, "\n")
+}
+
+/// The bounds of everything in a file under a node of each of these names, up to the next such node.
+priv fn found(path: str, list: Vec<str>, time: f64) -> Vec<Box3> needs { std.sys.Fs } fails { BadMesh, std.sys.IoError } {
+    let m = read_glb(std.sys.Fs.read(path)?, path)?
+    let o = Object {
+        name: "a", shape: .File(0), material: 0, position: math.Vec3.ZERO, bottom: false, rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, shading: .Auto, count: [1, 1, 1], spacing: math.Vec3.ZERO
+        clip: "scene", clip_start: 0.0, clip_speed: 1.0, clip_loop: false, blend: [], bones: []
+    }
+    let pose = m.pose(o, time, [])
+    let slots = m.slots(m.face(o, time))
+    let shape: Vec<math.Vec3> = []
+    let none: Vec<math.Vec3> = []
+    let out: Vec<Box3> = Vec.filled(list.len(), Box3 {})
+    let verts: Vec<math.Vec3> = []
+    let packed: Vec<u32> = []
+    for p in m.parts {
+        let at = p.bone
+        while position_of(list, m.bones[at].label) is .None && m.bones[at].parent != NOTHING { at = m.bones[at].parent.to_u64() }
+        let .Some(i) = position_of(list, m.bones[at].label) else { continue }
+        m.pieces[p.piece].morphed(slots, p.face, [], mut shape, mut none)
+        if p.skin is .Some(s) {
+            m.pieces[p.piece].bent(shape, m.pull(s, pose), [], mut verts, mut packed)
+            for v in verts { out[i] = out[i].add(v) }
+        } else { for v in shape { out[i] = out[i].add(pose[p.bone].transform_point3(v)) } }
+    }
+    move out
+}
+
+/// Which objects in the file are further than `room` metres from where the scene has them.
+priv fn strays(doc: std.json.Value, path: str, times: [f64], room: f32) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Issue, Invalid, BadMesh, std.sys.IoError } {
+    let st = Stage {}
+    let script = open_script(doc, ".", mut st.library)?
+    let list: Vec<str> = [o.name.clone() for o in script.at(0.0).objects]
+    let out: Vec<str> = []
+    for t in times {
+        let w = st.pose(script.at(t))?
+        let there = found(path, list, t)?
+        for i in 0..list.len() {
+            let d = most(w.things[i].bounds.min.sub(there[i].min).length(), w.things[i].bounds.max.sub(there[i].max).length())
+            if !(d <= room) { out.push("${list[i]} is off by $d at $t") }
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+/// What a node hangs from.
+priv fn above(path: str, name: str) -> str needs { std.sys.Fs } fails { BadMesh, std.sys.IoError } {
+    let m = read_glb(std.sys.Fs.read(path)?, path)?
+    for b in m.bones { if b.label == name { return if b.parent == NOTHING { "nothing" } else { m.bones[b.parent.to_u64()].label.clone() } } }
+    "missing"
+}
+
+test "export: a whole scene moves the same in its file" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let doc = parse(FIGURE)?
+        assert exported(doc, .None, "all.glb")?.contains("environment")
+        assert strays(doc, "all.glb", [0.0, 0.5, 1.25, 2.0, 3.5], 0.0005)? == ""
+        // What is held all the time hangs from the hand. What is picked up can't.
+        assert above("all.glb", "flag")? == "right_forearm"
+        assert above("all.glb", "ball")? == "nothing"
+    }
+}
+
+/// A pole that holds a tray with a cup on it, all turned and sized unevenly.
+const STACK: str = "{\"materials\": {\"red\": {}, \"blue\": {}}, \"meshes\": {\"pole\": {\"file\": \"pole.glb\"}}, \"objects\": [{\"name\": \"cup\", \"shape\": \"cone\", \"material\": \"red\", \"on\": \"tray\", \"position\": [0.1, 0, 0.3], \"rotation\": [0, 30, 20], \"scale\": [0.1, 0.1, 0.4]}, {\"name\": \"tray\", \"shape\": \"box\", \"material\": \"blue\", \"on\": \"p.left_arm\", \"rotation\": [0, 10, 40], \"scale\": [1, 0.5, 0.05]}, {\"name\": \"p\", \"shape\": \"pole\", \"position\": [1, 2, 0], \"rotation\": [0, 0, 50], \"scale\": 2, \"clip\": \"bend_over\"}, {\"name\": \"tiles\", \"shape\": \"box\", \"material\": \"red\", \"rotation\": [0, 0, 45], \"repeat\": {\"count\": [3, 1, 2], \"spacing\": [2, 0, 2]}}], \"animate\": {\"objects.tray.scale\": {\"0s\": [1, 0.5, 0.05], \"2s\": [2, 0.5, 0.05]}, \"objects.tiles.position\": {\"0s\": [0, 0, 0], \"2s\": [5, 0, 1]}, \"materials.red.color\": {\"0s\": \"#ff0000\", \"1s\": \"#00ff00\"}}}"
+
+test "export: files, copies and things on things" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("pole.glb", pole("", "rig:LeftArm"))?
+        let doc = parse(STACK)?
+        let notes = exported(doc, .None, "all.glb")?
+        assert notes.contains("animate.materials.red.color") && !notes.contains("lights:")
+        assert strays(doc, "all.glb", [0.0, 0.25, 1.0, 1.75], 0.001)? == ""
+        // The cup hangs from a node without the size of the tray.
+        assert above("all.glb", "cup")? == "tray" && above("all.glb", "tray_body")? == "tray"
+        assert above("all.glb", "tray")? == "rig:LeftArm"
+        assert above("all.glb", "tiles_6")? == "tiles"
+        // Between a size and a skeleton comes a node that keeps Blender from misplacing what bones hold.
+        assert above("all.glb", "rig:Root")? == "p_rig" && above("all.glb", "p_rig")? == "p"
+        // One moment has nothing that moves.
+        let _ = exported(doc, .Some(1.0), "one.glb")?
+        assert read_glb(std.sys.Fs.read("one.glb")?, "one.glb")?.clips.len() == 0
+        assert found("one.glb", ["p"], 0.0)?[0].max.sub(found("all.glb", ["p"], 1.0)?[0].max).length() < 1.0e-4
+    }
+}
+
+test "export: materials take their textures along" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("a b.png", std.bytes.of_str("picture"))?
+        let k = Pack {}
+        let doc = parse("{\"materials\": [{}, {\"name\": \"m\", \"normalTexture\": {\"index\": 1, \"scale\": 0.5}, \"extensions\": {\"KHR_new\": {\"glowTexture\": {\"index\": 1}, \"index\": 7}}}], \"textures\": [{}, {\"source\": 2, \"sampler\": 1}], \"samplers\": [{}, {\"wrapS\": 33071}], \"images\": [{}, {}, {\"uri\": \"a%20b.png\"}]}")?
+        let g = Source { doc: move doc, data: [], start: 0, end: 0, dir: "." }
+        assert g.look(mut k, 1)? == 0 && g.look(mut k, 1)? == 0
+        assert k.looks[0].contains("\"glowTexture\": {\"index\": 0}, \"index\": 7") && k.looks[0].contains("\"scale\": 0.5")
+        assert k.textures.len() == 1 && k.textures[0] == "{\"source\": 0, \"sampler\": 0}"
+        assert k.samplers.len() == 1 && k.samplers[0].contains("33071")
+        assert k.images.len() == 1 && k.images[0] == "{\"bufferView\": 0, \"mimeType\": \"image/png\"}"
+        assert k.bin.len() == 8 && k.views[0].contains("\"byteLength\": 7")
+    }
+}
+
+test "export: lights and cameras point where they did" {
+    // They look along -z in the file, which has y up.
+    for d in [v3(0.3, -0.5, -0.8), v3(0.0, 0.0, -1.0), v3(0.0, 1.0, 0.0)] {
+        let n = d.normalize_or_zero()
+        let q = facing(n, math.Vec3.Z)
+        assert q.mul_vec3(math.Vec3.NEG_Z).sub(y_up(n)).length() < 1.0e-5
+    }
+    let area = light_text(.Area { position: math.Vec3.Z, look_at: math.Vec3.ZERO, width: 1.0, height: 1.0, power: v3(std.f32.PI, 0.0, 0.0) }, "a")
+    assert area.contains("\"spot\"") && area.contains("\"intensity\": 683") && area.contains("[1.0, 0.0, 0.0]")
+    // Without a power it is out.
+    assert light_text(.Sphere { position: math.Vec3.Z, radius: 1.0, power: math.Vec3.ZERO }, "a") == ""
+}

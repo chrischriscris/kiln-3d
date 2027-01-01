@@ -1,0 +1,33 @@
+/// What `compare` finds, without a GPU.
+namespace kiln
+
+priv fn grey_field(w: u64, h: u64, grey: u8) -> Vec<u8> { [if i % 4 == 3 { 255u8 } else { grey } for i in 0..w * h * 4] }
+priv fn with_square(mut px: Vec<u8>, w: u64, x: u64, y: u64, size: u64, grey: u8) { for v in y..y + size { for u in x..x + size { for k in 0u64..3 { px[(v * w + u) * 4 + k] = grey } } } }
+priv fn compared(a: Vec<u8>, b: Vec<u8>, w: u64, h: u64) -> DiffersReport {
+    let d = differing(a, b, w, h)
+    d.told(Sided { px: a.clone(), w: w.to_u32(), h: h.to_u32() }, Sided { px: b.clone(), w: w.to_u32(), h: h.to_u32() })
+}
+
+test "differs: the same is the same, and noise is nothing" {
+    let a = grey_field(64, 48, 120)
+    let r = compared(a, a, 64, 48)
+    assert r.same && r.changed == 0.0 && r.places.is_empty()
+    // Up in one pixel and down in the next.
+    let b: Vec<u8> = [if i % 4 == 3 { 255u8 } else if (i / 4 + i / 4 / 64) % 2 == 0 { 112u8 } else { 128u8 } for i in 0u64..64 * 48 * 4]
+    assert compared(a, b, 64, 48).same
+}
+
+test "differs: every place is found, the most different first" {
+    let a = grey_field(80, 60, 120)
+    let b = a.clone()
+    with_square(mut b, 80, 8, 8, 8, 160)
+    with_square(mut b, 80, 48, 40, 16, 20)
+    let r = compared(a, b, 80, 60)
+    assert !r.same && r.places.len() == 2
+    assert r.places[0].screen == [48u32, 40, 63, 55] && r.places[0].brighter < -20.0
+    assert r.places[1].screen == [8u32, 8, 15, 15] && r.places[1].brighter > 5.0
+    assert (r.changed - 20.0 / 300.0).abs() < 0.001
+    // Three pictures side by side.
+    let d = differing(a, b, 80, 60)
+    assert d.shown(Sided { px: a.clone(), w: 80, h: 60 }, Sided { px: b.clone(), w: 80, h: 60 }).len() == 80 * 3 * 60 * 4
+}

@@ -1,0 +1,310 @@
+/// What the background Kiln knows: its jobs, and what changed when. Everything that changes gets the next number, so
+/// whoever knows the state as it was at number 41 is told what changed since, and nothing twice. It doesn't matter
+/// whether they were away for a millisecond or a week.
+namespace kiln
+
+/// What anyone may know about a job.
+@derive(std.Json)
+pub struct Card {
+    id: str
+    /// "film", "picture", "sprites" or "agent".
+    kind: str
+    name: str
+    /// The scene's file.
+    scene: str = ""
+    /// The file it makes.
+    out: str = ""
+    /// The computer that does it, if it is another one, or `ALL`.
+    @std.Json(omit_empty: true)
+    on: str = ""
+    /// Other computers that take a part in it right now, and what keeps one from that.
+    @std.Json(omit_empty: true)
+    with: Vec<str> = []
+    @std.Json(omit_empty: true)
+    trouble: str = ""
+    /// "waiting", "working", "done", "stopped" or "failed".
+    state: str = "waiting"
+    /// How many of its frames are there.
+    done: u64 = 0
+    of: u64 = 0
+    /// Seconds until it is done, as far as one can tell.
+    @std.Json(omit_empty: true)
+    left: Option<u64> = .None
+    /// Whether it gives way to someone who needs the graphics card more.
+    held: bool = false
+    /// What it is about right now, when it isn't getting on with its frames.
+    @std.Json(omit_empty: true)
+    note: str = ""
+    /// What went wrong.
+    @std.Json(omit_empty: true)
+    why: str = ""
+    /// How long it worked, in seconds.
+    seconds: f64 = 0.0
+    /// When it was asked for, in seconds since 1970.
+    asked: i64 = 0
+    /// What the render said about it.
+    @std.Json(omit_empty: true)
+    report: str = ""
+    /// The file as it was left, to see whether it is still that.
+    size: u64 = 0
+    modified: i64 = 0
+}
+
+/// A film that this computer makes together with others. This one starts at the first frame, the others at the last, and
+/// so they meet wherever their speeds let them. Nobody ever waits for a frame that was given out: whoever gets there
+/// first makes it.
+pub struct Together {
+    places: Vec<str> = []
+    /// Up to here it is a film already, and this many frames later others have come in.
+    front: u64 = 0
+    there: Vec<u64> = []
+    /// Who is making which.
+    given: Vec<(u64, str)> = []
+    /// How many frames each has made.
+    lent: Vec<(str, u64)> = []
+    /// Those that won't be asked again.
+    gave_up: Vec<str> = []
+    /// When this run of it began, and how many frames there were.
+    since: u64 = 0
+    had: u64 = 0
+}
+
+pub struct Order {
+    card: Card
+    /// Everything it takes to do the job, as JSON.
+    recipe: str = ""
+    /// Number of its last change, and of its last picture.
+    changed: u64 = 0
+    pictured: u64 = 0
+    picture: Vec<u8> = []
+    /// What an agent's program has said, line by line.
+    lines: Vec<str> = []
+    /// How often it was started without getting anywhere.
+    tries: u64 = 0
+    /// Files that it needs and that aren't here yet.
+    lacks: Vec<str> = []
+    /// Who asked, as long as they still have files to send.
+    asker: str = ""
+    share: Together = Together {}
+    /// Which frames to make next, if another computer says that.
+    due: Vec<u64> = []
+}
+
+/// Frames that are done, wherever they were made.
+pub fn Together.done(s: Together) -> u64 {
+    let n = s.front
+    for i in s.there { if i >= s.front { n += 1 } }
+    n
+}
+
+/// Gives out so many of the `of` frames, the last ones first.
+pub fn Together.give(mut s: Together, to: str, of: u64, most: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = of
+    // The one at the front is in the making.
+    while i > s.front + 1 && out.len() < most {
+        i -= 1
+        let taken = position_in(s.there, i)
+        for g in s.given { if g.0 == i { taken = true } }
+        if taken { continue }
+        s.given.push((i, to.clone()))
+        out.push(i)
+    }
+    out
+}
+
+priv fn position_in(all: [u64], x: u64) -> bool {
+    for a in all { if a == x { return true } }
+    false
+}
+
+/// A frame has come in.
+pub fn Together.comes(mut s: Together, i: u64, from_: str) {
+    s.given = [g.clone() for g in s.given if g.0 != i]
+    if position_in(s.there, i) { return }
+    s.there.push(i)
+    for k in 0..s.lent.len() { if s.lent[k].0 == from_ {
+        s.lent[k].1 += 1
+        return
+    } }
+    s.lent.push((from_.clone(), 1))
+}
+
+/// What one was asked to make is free for others again.
+pub fn Together.take_back(mut s: Together, from_: str) { s.given = [g.clone() for g in s.given if g.1 != from_] }
+
+/// Seconds until all of it is done, going by how fast it went so far. Not sure enough in the first two seconds.
+pub fn Together.left(s: Together, of: u64, now: u64) -> Option<u64> {
+    let done = s.done()
+    if s.since == 0 || now < s.since + 2_000_000_000 || done <= s.had { return .None }
+    .Some((of - std.num.min(done, of)) * (now - s.since) / (done - s.had) / 1_000_000_000)
+}
+
+pub struct Board {
+    /// Numbers count from one start of the background Kiln to its end. This tells one from another.
+    era: str = ""
+    now: u64 = 0
+    orders: Vec<Order> = []
+    gone: Vec<(u64, str)> = []
+}
+
+pub fn Card.is_active(c: Card) -> bool { c.state == "waiting" || c.state == "working" }
+/// Whether it needs the graphics card of this computer.
+pub fn Card.draws(c: Card) -> bool { c.kind != "agent" && !c.is_away() }
+/// Whether another computer does all of it.
+pub fn Card.is_away(c: Card) -> bool { !c.on.is_empty() && c.on != ALL }
+pub fn Card.is_shared(c: Card) -> bool { c.on == ALL && c.kind == "film" }
+
+pub fn Board.find(b: Board, id: str) -> Option<u64> {
+    for i in 0..b.orders.len() { if b.orders[i].card.id == id { return .Some(i) } }
+    .None
+}
+
+/// Says that this one changed.
+pub fn Board.touch(mut b: Board, i: u64) {
+    b.now += 1
+    b.orders[i].changed = b.now
+}
+
+pub fn Board.set_state(mut b: Board, i: u64, state: str, why: str) {
+    b.orders[i].card.state = state.clone()
+    b.orders[i].card.why = why.clone()
+    b.orders[i].card.held = false
+    b.orders[i].card.note = ""
+    if state != "working" { b.orders[i].card.with = [] }
+    if state == "waiting" { b.orders[i].card.trouble = "" }
+    if state != "working" { b.orders[i].card.left = .None }
+    b.touch(i)
+}
+
+pub fn Board.forget(mut b: Board, i: u64) {
+    b.now += 1
+    b.gone.push((b.now, b.orders[i].card.id.clone()))
+    let _ = b.orders.remove(i) catch { std.NotFound { .. } => return }
+}
+
+/// Which job comes next, given the ones that are at work: pictures before films, as they are quick, and else the first
+/// asked for. There is one graphics card, but agents spend their time thinking, and other computers have their own.
+pub fn Board.next(b: Board) -> Option<u64> {
+    let drawing = false
+    let thinking: u64 = 0
+    let away: u64 = 0
+    for o in b.orders { if o.card.state == "working" { if o.card.draws() { drawing = true } else if o.card.kind == "agent" { thinking += 1 } else { away += 1 } } }
+    let best: Option<u64> = .None
+    for i in 0..b.orders.len() {
+        let o = b.orders[i]
+        if o.card.state != "waiting" || o.lacks.len() > 0 { continue }
+        if o.card.draws() { if drawing { continue } } else if (if o.card.kind == "agent" { thinking } else { away }) >= 6 { continue } else { return .Some(i) }
+        if best is .Some(j) && (b.orders[j].card.kind != "film" || o.card.kind == "film") { continue }
+        best = .Some(i)
+    }
+    best
+}
+
+pub fn Board.is_idle(b: Board) -> bool {
+    for o in b.orders { if o.card.is_active() { return false } }
+    true
+}
+
+/// What to tell someone who knew everything up to number `since` of this `era`, and `heard` so many lines of some jobs.
+/// Says "whole" if they should forget what they knew.
+pub fn Board.news(b: Board, era: str, since: u64, heard: [(str, u64)]) -> str {
+    let whole = era != b.era || since > b.now
+    let from_ = if whole { 0 } else { since }
+    let cards: Vec<str> = []
+    let lines: Vec<str> = []
+    for o in b.orders {
+        if !whole && o.changed <= from_ { continue }
+        cards.push(std.json.encode(o.card))
+        for h in heard { if h.0 == o.card.id && h.1 < o.lines.len() {
+            lines.push("${quote(h.0)}: {\"from\": ${h.1}, \"text\": [${std.text.join([quote(l) for l in o.lines[h.1..]], ", ")}]}")
+        } }
+    }
+    let gone: Vec<str> = if whole { [] } else { [quote(g.1) for g in b.gone if g.0 > from_] }
+    let more = if lines.is_empty() { "" } else { ", \"lines\": {${std.text.join(lines, ", ")}}" }
+    "{\"era\": ${quote(b.era)}, \"now\": ${b.now}, \"whole\": $whole, \"jobs\": [${std.text.join(cards, ", ")}], \"gone\": [${std.text.join(gone, ", ")}]$more}"
+}
+
+/// What someone knows who was told all of that.
+pub struct Known {
+    era: str = ""
+    now: u64 = 0
+    cards: Vec<Card> = []
+    /// Lines of jobs that they want to hear, with how many they have.
+    heard: Vec<(str, u64)> = []
+}
+
+/// Takes in what is new. Gives the lines that came along, with the job that said them. `None` if it isn't news.
+pub fn Known.learn(mut k: Known, v: std.json.Value) -> Option<Vec<(str, str)>> {
+    let .Some(era) = child(v, "era").as_str() else { return .None }
+    if child(v, "whole").as_bool() == .Some(true) { k.cards.clear() }
+    k.era = era
+    k.now = whole_number(child(v, "now"))
+    let jobs = child(v, "jobs")
+    for i in 0..jobs.len() {
+        let .Some(j) = jobs.at_view(i) else { continue }
+        let c: Card = std.json.decode(j.encode()) catch { _ => continue }
+        let at: Option<u64> = .None
+        for n in 0..k.cards.len() { if k.cards[n].id == c.id { at = .Some(n) } }
+        if at is .Some(n) { k.cards[n] = move c } else { k.cards.push(move c) }
+    }
+    let gone = child(v, "gone")
+    for i in 0..gone.len() { if gone.at_view(i) is .Some(g) {
+        let id = g.as_str() ?? ""
+        k.cards = [c.clone() for c in k.cards if c.id != id]
+    } }
+    let out: Vec<(str, str)> = []
+    for n in 0..k.heard.len() {
+        let l = child(child(v, "lines"), k.heard[n].0)
+        let text = child(l, "text")
+        // Some may have come twice, if the connection was lost in between.
+        let from_ = whole_number(child(l, "from"))
+        for i in 0..text.len() { if from_ + i >= k.heard[n].1 { if text.at_view(i) is .Some(t) { out.push((k.heard[n].0.clone(), t.as_str() ?? "")) } } }
+        k.heard[n].1 = std.num.max(k.heard[n].1, from_ + text.len())
+    }
+    .Some(out)
+}
+
+/// What to ask to hear the rest, from now on.
+pub fn Known.watch(k: Known, pictures: bool) -> str {
+    let heard: Vec<str> = ["${quote(h.0)}: ${h.1}" for h in k.heard]
+    "{\"watch\": ${k.now}, \"era\": ${quote(k.era)}, \"heard\": {${std.text.join(heard, ", ")}}, \"pictures\": $pictures}"
+}
+
+pub fn Known.card(k: Known, id: str) -> Option<Card> {
+    for c in k.cards { if c.id == id { return .Some(c.clone()) } }
+    .None
+}
+
+pub fn whole_number(v: std.json.Value) -> u64 { std.f64.max(v.as_f64() ?? 0.0, 0.0).to_u64() }
+
+/// The name of a job or of a file: the same for the same content, whoever asks and whenever.
+pub fn digest_of(content: [u8], long: u64) -> str { std.enc.hex_str(std.crypto.blake2b(content, long) ?? []) }
+
+/// How a file is called among those that jobs need. The ending says what it is.
+pub fn stored_name(path: str, content: [u8]) -> str {
+    let leaf = std.path.file_name(path) ?? path.clone()
+    let dot = std.bytes.rfind_byte(std.bytes.of_str(leaf), '.')
+    "${digest_of(content, 20)}${if dot is .Some(d) { leaf[d..].clone() } else { "" }}"
+}
+
+/// Whether that can be the name of such a file, and not a way to any other.
+pub fn is_stored_name(n: str) -> bool {
+    if n.len() < 40 || n.len() > 60 { return false }
+    for i in 0..n.len() {
+        let c = n.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '.' && i == 40) { return false }
+    }
+    true
+}
+
+/// A document in which every one of these texts is replaced by another.
+pub fn renamed(v: std.json.Value, names: [(str, str)]) -> str {
+    if v.as_str() is .Some(s) {
+        for n in names { if n.0 == s { return quote(n.1) } }
+        return quote(s)
+    }
+    if v.is_array() { return "[${std.text.join([if v.at_view(i) is .Some(x) { renamed(x, names) } else { "null" } for i in 0..v.len()], ", ")}]" }
+    if v.is_object() { return "{${std.text.join(["${quote(k)}: ${renamed(child(v, k), names)}" for k in keys_of(v)], ", ")}}" }
+    v.encode()
+}

@@ -1,0 +1,713 @@
+/// Reads fonts: which shape each letter has, how wide it is, and which pairs go closer together. Opens .ttf, .otf and .ttc.
+namespace kiln
+
+pub struct Font {
+    path: str
+    data: Vec<u8>
+    /// Tables by name: where they start and how long they are.
+    tables: Vec<(str, u64, u64)>
+    /// How many of its units make up the size of the letters.
+    units: f64
+    /// How far letters go up and down from the line, and the gap to the next one.
+    rise: f64
+    sink: f64
+    gap: f64
+    glyphs: u64
+    wides: u64
+    long_places: bool
+    /// Where the table is that leads from letters to shapes, and how it is written.
+    letters: u64
+    how: u32
+    /// The tables of pairs, and whether they are the old kind.
+    pairs: Vec<u64> = []
+    old_pairs: Option<u64> = .None
+    /// For .otf: the lists in its CFF table.
+    cff: Option<Cff> = .None
+}
+
+/// Where a list is: how many things it has, how wide its numbers are, where those start and where the things do.
+@derive(Copy)
+priv struct List { count: u64 = 0, wide: u64 = 1, places: u64 = 0, first: u64 = 0, end: u64 = 0 }
+
+pub struct Cff { start: u64, shapes: List, shared: List, own: Vec<List>, pick: Option<u64> }
+
+pub struct BadFont { message: str }
+
+/// One of Kiln's own fonts, ready to use.
+pub fn open_own(which: u64) -> Option<Font> {
+    let word = packed_font(which)
+    let packed: Vec<u8> = Vec.filled(word.len() / 4 * 3, 0)
+    let n = std.enc.base64_decode_into(std.bytes.of_str(word), .Standard, mut packed) catch { std.Malformed { .. } => return .None }
+    packed.truncate(n)
+    let data = std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: 1 << 24 }) catch { _ => return .None }
+    .Some(read_font(move data, FONTS[which]) catch { BadFont { .. } => return .None })
+}
+
+@inline(always)
+priv fn u8_at(d: [u8], at: u64) -> u64 { if at < d.len() { d[at].to_u64() } else { 0 } }
+@inline(always)
+priv fn u16_at(d: [u8], at: u64) -> u64 { u8_at(d, at) << 8 | u8_at(d, at + 1) }
+@inline(always)
+priv fn i16_at(d: [u8], at: u64) -> i64 {
+    let v = u16_at(d, at).to_i64()
+    if v >= 32768 { v - 65536 } else { v }
+}
+@inline(always)
+priv fn u32_at(d: [u8], at: u64) -> u64 { u16_at(d, at) << 16 | u16_at(d, at + 2) }
+
+priv fn tag_at(d: [u8], at: u64) -> str { if at + 4 <= d.len() { std.text.from_utf8_lossy(d[at..at + 4]) } else { "" } }
+
+priv fn Font.table(f: Font, name: str) -> Option<u64> {
+    for t in f.tables { if t.0 == name && t.2 > 0 { return .Some(t.1) } }
+    .None
+}
+
+pub fn read_font(move data: Vec<u8>, path: str) -> Font fails { BadFont } {
+    let base: u64 = 0
+    let kind = tag_at(data, 0)
+    if kind == "ttcf" { base = u32_at(data, 12) } else if kind == "wOFF" || kind == "wOF2" { fail BadFont { message: "is a font packed for websites; use a .ttf or .otf" } } else if u32_at(data, 0) != 0x0001_0000 && kind != "OTTO" && kind != "true" { fail BadFont { message: "isn't a font; use a .ttf or .otf" } }
+    let tables: Vec<(str, u64, u64)> = [(tag_at(data, base + 12 + i * 16), u32_at(data, base + 12 + i * 16 + 8), u32_at(data, base + 12 + i * 16 + 12)) for i in 0..std.num.min(u16_at(data, base + 4), 200)]
+    let f = Font { path: path.clone(), data: move data, tables: move tables, units: 0.0, rise: 0.0, sink: 0.0, gap: 0.0, glyphs: 0, wides: 0, long_places: false, letters: 0, how: 0 }
+    let .Some(head) = f.table("head") else { fail BadFont { message: "has no head table, so it can't be read" } }
+    let .Some(cmap) = f.table("cmap") else { fail BadFont { message: "doesn't say which letters it has" } }
+    let .Some(hhea) = f.table("hhea") else { fail BadFont { message: "doesn't say how wide its letters are" } }
+    f.units = u16_at(f.data, head + 18).to_f64()
+    if f.units < 16.0 { fail BadFont { message: "is damaged" } }
+    f.long_places = u16_at(f.data, head + 50) != 0
+    f.rise = i16_at(f.data, hhea + 4).to_f64() / f.units
+    f.sink = i16_at(f.data, hhea + 6).to_f64() / f.units
+    f.gap = i16_at(f.data, hhea + 8).to_f64() / f.units
+    f.wides = std.num.max(u16_at(f.data, hhea + 34), 1)
+    f.glyphs = if f.table("maxp") is .Some(m) { u16_at(f.data, m + 4) } else { 0 }
+    // The table with the most letters that can be read.
+    let best: u32 = 0
+    for i in 0..std.num.min(u16_at(f.data, cmap + 2), 100) {
+        let at = cmap + u32_at(f.data, cmap + 4 + i * 8 + 4)
+        let k = u16_at(f.data, at).to_u32()
+        let worth: u32 = if k == 12 { 4 } else if k == 4 { 3 } else if k == 6 { 2 } else if k == 0 { 1 } else { 0 }
+        if worth > best {
+            best = worth
+            f.letters = at
+            f.how = k
+        }
+    }
+    if best == 0 { fail BadFont { message: "lists its letters in a way that Kiln can't read" } }
+    if f.table("glyf") is .None || f.table("loca") is .None {
+        let .Some(c) = f.table("CFF ") else { fail BadFont { message: if f.table("CFF2") is .Some(_) { "has shapes that can vary (CFF2), which Kiln can't read; use one with a fixed weight" } else { "has no outlines, only pictures or nothing at all" } } }
+        f.cff = .Some(read_cff(f.data, c)?)
+    }
+    f.pairs = pair_tables(f)
+    if f.pairs.len() == 0 && f.table("kern") is .Some(k) && u16_at(f.data, k) == 0 && u16_at(f.data, k + 2) > 0 && u16_at(f.data, k + 8) >> 8 == 0 { f.old_pairs = .Some(k + 4) }
+    move f
+}
+
+/// The shape of a letter, or 0 for one that the font doesn't have.
+pub fn Font.glyph(f: Font, c: u32) -> u64 {
+    let d = f.data[..]
+    let t = f.letters
+    let x = c.to_u64()
+    if f.how == 12 {
+        let n = u32_at(d, t + 12)
+        let lo: u64 = 0
+        let hi = n
+        while lo < hi {
+            let m = (lo + hi) / 2
+            let g = t + 16 + m * 12
+            if x < u32_at(d, g) { hi = m } else if x > u32_at(d, g + 4) { lo = m + 1 } else { return u32_at(d, g + 8) + x - u32_at(d, g) }
+        }
+        return 0
+    }
+    if f.how == 4 {
+        if x > 0xffff { return 0 }
+        let twice = u16_at(d, t + 6)
+        let i: u64 = 0
+        while i < twice {
+            if u16_at(d, t + 14 + i) >= x {
+                let start = u16_at(d, t + 16 + twice + i)
+                if start > x { return 0 }
+                let by = u16_at(d, t + 16 + twice * 2 + i)
+                let at = t + 16 + twice * 3 + i
+                let place = u16_at(d, at)
+                if place == 0 { return (x + by) & 0xffff }
+                let g = u16_at(d, at + place + (x - start) * 2)
+                return if g == 0 { 0 } else { (g + by) & 0xffff }
+            }
+            i += 2
+        }
+        return 0
+    }
+    if f.how == 6 {
+        let first = u16_at(d, t + 6)
+        return if x >= first && x < first + u16_at(d, t + 8) { u16_at(d, t + 10 + (x - first) * 2) } else { 0 }
+    }
+    if x < 256 { u8_at(d, t + 6 + x) } else { 0 }
+}
+
+/// How far it is to the next letter, in sizes.
+pub fn Font.wide(f: Font, g: u64) -> f64 {
+    let .Some(h) = f.table("hmtx") else { return 0.5 }
+    u16_at(f.data, h + std.num.min(g, f.wides - 1) * 4).to_f64() / f.units
+}
+
+// ---- Pairs
+
+/// The tables that say how pairs of letters go closer together.
+priv fn pair_tables(f: Font) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(t) = f.table("GPOS") else { return move out }
+    let d = f.data[..]
+    let features = t + u16_at(d, t + 6)
+    let lookups = t + u16_at(d, t + 8)
+    let used: Vec<u64> = []
+    for i in 0..u16_at(d, features) {
+        if tag_at(d, features + 2 + i * 6) != "kern" { continue }
+        let at = features + u16_at(d, features + 2 + i * 6 + 4)
+        for k in 0..u16_at(d, at + 2) {
+            let l = u16_at(d, at + 4 + k * 2)
+            if !used.contains(l) { used.push(l) }
+        }
+    }
+    for l in used {
+        let at = lookups + u16_at(d, lookups + 2 + l * 2)
+        let kind = u16_at(d, at)
+        for k in 0..u16_at(d, at + 4) {
+            let s = at + u16_at(d, at + 6 + k * 2)
+            if kind == 2 { out.push(s) } else if kind == 9 && u16_at(d, s + 2) == 2 { out.push(s + u32_at(d, s + 4)) }
+        }
+    }
+    move out
+}
+
+/// Which place a shape has in a list of some of them.
+priv fn rank_in(d: [u8], t: u64, g: u64) -> Option<u64> {
+    let n = u16_at(d, t + 2)
+    let ranges = u16_at(d, t) == 2
+    let wide: u64 = if ranges { 6 } else { 2 }
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let m = (lo + hi) / 2
+        let at = t + 4 + m * wide
+        let first = u16_at(d, at)
+        let last = if ranges { u16_at(d, at + 2) } else { first }
+        if g < first { hi = m } else if g > last { lo = m + 1 } else { return .Some(if ranges { u16_at(d, at + 4) + g - first } else { m }) }
+    }
+    .None
+}
+
+priv fn class_of(d: [u8], t: u64, g: u64) -> u64 {
+    if u16_at(d, t) == 1 {
+        let first = u16_at(d, t + 2)
+        return if g >= first && g < first + u16_at(d, t + 4) { u16_at(d, t + 6 + (g - first) * 2) } else { 0 }
+    }
+    let lo: u64 = 0
+    let hi = u16_at(d, t + 2)
+    while lo < hi {
+        let m = (lo + hi) / 2
+        let at = t + 4 + m * 6
+        if g < u16_at(d, at) { hi = m } else if g > u16_at(d, at + 2) { lo = m + 1 } else { return u16_at(d, at + 4) }
+    }
+    0
+}
+
+/// How many bytes a value takes, and where in it the step to the next letter is.
+priv fn value_of(how: u64) -> (u64, Option<u64>) {
+    let n: u64 = 0
+    let at: Option<u64> = .None
+    for b in 0u64..8 {
+        if how >> b & 1 == 0 { continue }
+        if b == 2 { at = .Some(n) }
+        n += 2
+    }
+    (n, at)
+}
+
+/// How much further apart two letters next to each other go, in sizes. Mostly below 0.
+pub fn Font.between(f: Font, a: u64, b: u64) -> f64 {
+    let d = f.data[..]
+    for t in f.pairs {
+        let .Some(i) = rank_in(d, t + u16_at(d, t + 2), a) else { continue }
+        let (n1, at) = value_of(u16_at(d, t + 4))
+        let (n2, _) = value_of(u16_at(d, t + 6))
+        if u16_at(d, t) == 1 {
+            let set = t + u16_at(d, t + 10 + i * 2)
+            let wide = 2 + n1 + n2
+            let lo: u64 = 0
+            let hi = u16_at(d, set)
+            while lo < hi {
+                let m = (lo + hi) / 2
+                let p = set + 2 + m * wide
+                let g = u16_at(d, p)
+                if b < g { hi = m } else if b > g { lo = m + 1 } else { return if at is .Some(k) { i16_at(d, p + 2 + k).to_f64() / f.units } else { 0.0 } }
+            }
+        } else if u16_at(d, t) == 2 {
+            let c1 = class_of(d, t + u16_at(d, t + 8), a)
+            let c2 = class_of(d, t + u16_at(d, t + 10), b)
+            let v = if at is .Some(k) { i16_at(d, t + 16 + (c1 * u16_at(d, t + 14) + c2) * (n1 + n2) + k) } else { 0 }
+            // The first table with the letter in it decides.
+            return v.to_f64() / f.units
+        }
+    }
+    if f.old_pairs is .Some(t) {
+        let key = a << 16 | b
+        let lo: u64 = 0
+        let hi = u16_at(d, t + 6)
+        while lo < hi {
+            let m = (lo + hi) / 2
+            let at = t + 14 + m * 6
+            let k = u32_at(d, at)
+            if key < k { hi = m } else if key > k { lo = m + 1 } else { return i16_at(d, at + 4).to_f64() / f.units }
+        }
+    }
+    0.0
+}
+
+// ---- Outlines
+
+/// The outline of a letter, with the line it stands on at 0 and its size as 1.
+pub fn Font.outline(f: Font, g: u64) -> Vec<Trace> {
+    let out: Vec<Trace> = []
+    if f.cff is .Some(c) { c.outline(f.data, g, 1.0 / f.units, mut out) } else { f.simple(g, scaled_by(1.0 / f.units, 1.0 / f.units), 0, mut out) }
+    move out
+}
+
+priv fn Font.simple(f: Font, g: u64, m: Flat, depth: u64, mut out: Vec<Trace>) {
+    let (Option.Some(loca), Option.Some(glyf)) = (f.table("loca"), f.table("glyf")) else { return }
+    if g >= f.glyphs || depth > 6 { return }
+    let d = f.data[..]
+    let from_ = if f.long_places { u32_at(d, loca + g * 4) } else { u16_at(d, loca + g * 2) * 2 }
+    let to = if f.long_places { u32_at(d, loca + g * 4 + 4) } else { u16_at(d, loca + g * 2 + 2) * 2 }
+    if to <= from_ || glyf + to > d.len() { return }
+    let t = glyf + from_
+    let lines = i16_at(d, t)
+    let at = t + 10
+    if lines < 0 {
+        // Made of other shapes.
+        while true {
+            let flags = u16_at(d, at)
+            let other = u16_at(d, at + 2)
+            at += 4
+            let x: i64 = 0
+            let y: i64 = 0
+            if flags & 1 != 0 {
+                x = i16_at(d, at)
+                y = i16_at(d, at + 2)
+                at += 4
+            } else {
+                x = i16_at(d, at) >> 8
+                y = i16_at(d, at + 1) >> 8
+                at += 2
+            }
+            let n = Flat {}
+            if flags & 2 != 0 {
+                n.e = x.to_f64()
+                n.f = y.to_f64()
+            }
+            let k: f64 = 1.0 / 16384.0
+            if flags & 8 != 0 {
+                n.a = i16_at(d, at).to_f64() * k
+                n.d = n.a
+                at += 2
+            } else if flags & 0x40 != 0 {
+                n.a = i16_at(d, at).to_f64() * k
+                n.d = i16_at(d, at + 2).to_f64() * k
+                at += 4
+            } else if flags & 0x80 != 0 {
+                n.a = i16_at(d, at).to_f64() * k
+                n.b = i16_at(d, at + 2).to_f64() * k
+                n.c = i16_at(d, at + 4).to_f64() * k
+                n.d = i16_at(d, at + 6).to_f64() * k
+                at += 8
+            }
+            f.simple(other, m.after(n), depth + 1, mut out)
+            if flags & 0x20 == 0 || at >= d.len() { return }
+        }
+    }
+    let ends: Vec<u64> = [u16_at(d, at + i * 2) for i in 0..lines.to_u64()]
+    if ends.len() == 0 { return }
+    let count = ends[ends.len() - 1] + 1
+    at += lines.to_u64() * 2
+    at += 2 + u16_at(d, at)
+    let flags: Vec<u8> = []
+    while flags.len() < count && at < d.len() {
+        let v = d[at]
+        at += 1
+        flags.push(v)
+        if v & 8 != 0 {
+            for _ in 0..u8_at(d, at) { flags.push(v) }
+            at += 1
+        }
+    }
+    if flags.len() < count { return }
+    let xs: Vec<i64> = []
+    let ys: Vec<i64> = []
+    for axis in 0u64..2 {
+        let short: u8 = if axis == 0 { 2 } else { 4 }
+        let same: u8 = if axis == 0 { 16 } else { 32 }
+        let v: i64 = 0
+        for i in 0..count {
+            if flags[i] & short != 0 {
+                let by = u8_at(d, at).to_i64()
+                v += if flags[i] & same != 0 { by } else { -by }
+                at += 1
+            } else if flags[i] & same == 0 {
+                v += i16_at(d, at)
+                at += 2
+            }
+            if axis == 0 { xs.push(v) } else { ys.push(v) }
+        }
+    }
+    let first: u64 = 0
+    for e in ends {
+        if e + 1 < first + 2 || e >= count {
+            first = e + 1
+            continue
+        }
+        let n = e + 1 - first
+        // Between two handles there is a point that isn't written down.
+        let p: Vec<(Pt, bool)> = []
+        for i in 0..n {
+            let on = flags[first + i] & 1 != 0
+            let q = m.at(pt(xs[first + i].to_f64(), ys[first + i].to_f64()))
+            if p.len() > 0 && !on && !p[p.len() - 1].1 { p.push((p[p.len() - 1].0.toward(q, 0.5), true)) }
+            p.push((q, on))
+        }
+        if !p[0].1 && !p[p.len() - 1].1 { p.push((p[p.len() - 1].0.toward(p[0].0, 0.5), true)) }
+        let s: u64 = 0
+        while !p[s].1 { s += 1 }
+        let t = Trace { start: p[s].0, closed: true }
+        let i: u64 = 1
+        while i <= p.len() {
+            let q = p[(s + i) % p.len()]
+            if q.1 { t.line_to(q.0) } else {
+                i += 1
+                t.bend_to(q.0, p[(s + i) % p.len()].0)
+            }
+            i += 1
+        }
+        out.push(move t)
+        first = e + 1
+    }
+}
+
+priv fn read_list(d: [u8], at: u64) -> List {
+    let n = u16_at(d, at)
+    if n == 0 { return List { end: at + 2 } }
+    let l = List { count: n, wide: std.num.clamp(u8_at(d, at + 2), 1, 4), places: at + 3 }
+    l.first = at + 3 + (n + 1) * l.wide - 1
+    l.end = l.first + l.place(d, n)
+    l
+}
+priv fn List.place(l: List, d: [u8], i: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..l.wide { v = v << 8 | u8_at(d, l.places + i * l.wide + k) }
+    v
+}
+priv fn List.item(l: List, d: [u8], i: u64) -> (u64, u64) {
+    if i >= l.count { return (0, 0) }
+    let a = l.first + l.place(d, i)
+    let b = l.first + l.place(d, i + 1)
+    if b <= a || b > d.len() { (0, 0) } else { (a, b) }
+}
+
+/// The numbers that a list of settings has for `key`. Those with two bytes have 1200 added to the second.
+priv fn setting(d: [u8], from_: u64, to: u64, key: u64) -> Vec<f64> {
+    let held: Vec<f64> = []
+    let at = from_
+    while at < to {
+        let b = u8_at(d, at)
+        at += 1
+        if b <= 21 {
+            let k = b
+            if b == 12 {
+                k = 1200 + u8_at(d, at)
+                at += 1
+            }
+            if k == key { return move held }
+            held.clear()
+        } else if b == 28 {
+            held.push(i16_at(d, at).to_f64())
+            at += 2
+        } else if b == 29 {
+            let v = u32_at(d, at).to_i64()
+            held.push((if v >= 1 << 31 { v - (1 << 32) } else { v }).to_f64())
+            at += 4
+        } else if b == 30 {
+            // A number in decimal, which none of the settings used here has.
+            while at < to {
+                let v = u8_at(d, at)
+                at += 1
+                if v & 15 == 15 || v >> 4 == 15 { break }
+            }
+            held.push(0.0)
+        } else if b >= 32 && b <= 246 { held.push(b.to_f64() - 139.0) } else if b >= 247 && b <= 250 {
+            held.push(((b - 247) * 256 + u8_at(d, at) + 108).to_f64())
+            at += 1
+        } else if b >= 251 && b <= 254 {
+            held.push(-(((b - 251) * 256 + u8_at(d, at) + 108).to_f64()))
+            at += 1
+        }
+    }
+    []
+}
+
+priv fn read_cff(d: [u8], start: u64) -> Cff fails { BadFont } {
+    let names = read_list(d, start + u8_at(d, start + 2))
+    let tops = read_list(d, names.end)
+    let words = read_list(d, tops.end)
+    let shared = read_list(d, words.end)
+    let (a, b) = tops.item(d, 0)
+    let shapes = setting(d, a, b, 17)
+    if shapes.len() != 1 { fail BadFont { message: "has no outlines that Kiln can read" } }
+    let c = Cff { start, shapes: read_list(d, start + shapes[0].to_u64()), shared, own: [], pick: .None }
+    let many = setting(d, a, b, 1236)
+    if many.len() == 1 {
+        // Large fonts have several sets of settings, and say which one each letter uses.
+        let sets = read_list(d, start + many[0].to_u64())
+        for i in 0..sets.count {
+            let (p, q) = sets.item(d, i)
+            c.own.push(own_list(d, start, setting(d, p, q, 18)))
+        }
+        let pick = setting(d, a, b, 1237)
+        if pick.len() == 1 { c.pick = .Some(start + pick[0].to_u64()) }
+    } else { c.own.push(own_list(d, start, setting(d, a, b, 18))) }
+    move c
+}
+
+priv fn own_list(d: [u8], start: u64, place: [f64]) -> List {
+    if place.len() != 2 || place[0] < 0.0 || place[1] < 0.0 { return List {} }
+    let from_ = start + place[1].to_u64()
+    let s = setting(d, from_, from_ + place[0].to_u64(), 19)
+    if s.len() != 1 || s[0] < 0.0 { List {} } else { read_list(d, from_ + s[0].to_u64()) }
+}
+
+/// Which set of settings a letter uses.
+priv fn Cff.set_of(c: Cff, d: [u8], g: u64) -> u64 {
+    let .Some(t) = c.pick else { return 0 }
+    if u8_at(d, t) == 0 { return u8_at(d, t + 1 + g) }
+    for i in 0..u16_at(d, t + 1) { if g >= u16_at(d, t + 3 + i * 3) && g < u16_at(d, t + 6 + i * 3) { return u8_at(d, t + 5 + i * 3) } }
+    0
+}
+
+/// A pen that follows the drawing steps of an .otf.
+priv struct Drawer { held: Vec<f64> = [], at: Pt = Pt { x: 0.0, y: 0.0 }, line: Trace = Trace { start: Pt { x: 0.0, y: 0.0 } }, out: Vec<Trace> = [], hints: u64 = 0, done: bool = false, steps: u64 = 0 }
+
+priv fn Drawer.lift(mut w: Drawer) {
+    let t = std.mem.replace(mut w.line, Trace { start: w.at, closed: true })
+    if t.curves.len() == 0 { return }
+    let start = t.start
+    if t.end() != start { t.line_to(start) }
+    w.out.push(move t)
+}
+priv fn Drawer.go(mut w: Drawer, x: f64, y: f64) {
+    w.lift()
+    w.at = w.at.plus(pt(x, y))
+    w.line.start = w.at
+}
+priv fn Drawer.straight(mut w: Drawer, x: f64, y: f64) {
+    w.at = w.at.plus(pt(x, y))
+    let to = w.at
+    w.line.line_to(to)
+}
+priv fn Drawer.curve(mut w: Drawer, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) {
+    let a = w.at.plus(pt(x1, y1))
+    let b = a.plus(pt(x2, y2))
+    w.at = b.plus(pt(x3, y3))
+    let to = w.at
+    w.line.curve_to(a, b, to)
+}
+
+priv fn Cff.outline(c: Cff, d: [u8], g: u64, size: f64, mut out: Vec<Trace>) {
+    let (a, b) = c.shapes.item(d, g)
+    let own = if c.own.len() == 0 { List {} } else { c.own[std.num.min(c.set_of(d, g), c.own.len() - 1)] }
+    let w = Drawer {}
+    c.follow(d, a, b, own, 0, mut w)
+    w.lift()
+    let m = scaled_by(size, size)
+    for t in w.out { out.push(t.through(m)) }
+}
+
+priv fn part_at(l: List, d: [u8], v: f64) -> (u64, u64) {
+    let off: f64 = if l.count < 1240 { 107.0 } else if l.count < 33900 { 1131.0 } else { 32768.0 }
+    if v + off < 0.0 { (0, 0) } else { l.item(d, (v + off).to_u64()) }
+}
+
+priv fn Cff.follow(c: Cff, d: [u8], from_: u64, to: u64, own: List, depth: u64, mut w: Drawer) {
+    let at = from_
+    while at < to && !w.done {
+        w.steps += 1
+        if w.steps > 200_000 { return }
+        let b = u8_at(d, at)
+        at += 1
+        if b >= 32 || b == 28 {
+            if b == 28 {
+                w.held.push(i16_at(d, at).to_f64())
+                at += 2
+            } else if b <= 246 { w.held.push(b.to_f64() - 139.0) } else if b <= 250 {
+                w.held.push(((b - 247) * 256 + u8_at(d, at) + 108).to_f64())
+                at += 1
+            } else if b <= 254 {
+                w.held.push(-(((b - 251) * 256 + u8_at(d, at) + 108).to_f64()))
+                at += 1
+            } else {
+                w.held.push(i16_at(d, at).to_f64() + u16_at(d, at + 2).to_f64() / 65536.0)
+                at += 4
+            }
+            continue
+        }
+        let n = w.held.len()
+        if b == 10 || b == 29 {
+            if n == 0 || depth > 9 { return }
+            let v = w.held[n - 1]
+            w.held.truncate(n - 1)
+            let (p, q) = part_at(if b == 10 { own } else { c.shared }, d, v)
+            c.follow(d, p, q, own, depth + 1, mut w)
+            continue
+        }
+        if b == 11 { return }
+        let h = w.held.clone()
+        w.held.clear()
+        if b == 1 || b == 3 || b == 18 || b == 23 || b == 19 || b == 20 {
+            w.hints += n / 2
+            if b == 19 || b == 20 { at += (w.hints + 7) / 8 }
+        } else if b == 14 {
+            w.done = true
+            return
+        } else if b == 21 {
+            if n >= 2 { w.go(h[n - 2], h[n - 1]) }
+        } else if b == 22 {
+            if n >= 1 { w.go(h[n - 1], 0.0) }
+        } else if b == 4 {
+            if n >= 1 { w.go(0.0, h[n - 1]) }
+        } else if b == 5 {
+            for i in 0..n / 2 { w.straight(h[i * 2], h[i * 2 + 1]) }
+        } else if b == 6 || b == 7 {
+            for i in 0..n { if (i % 2 == 0) == (b == 6) { w.straight(h[i], 0.0) } else { w.straight(0.0, h[i]) } }
+        } else if b == 8 || b == 24 {
+            for i in 0..n / 6 { w.curve(h[i * 6], h[i * 6 + 1], h[i * 6 + 2], h[i * 6 + 3], h[i * 6 + 4], h[i * 6 + 5]) }
+            if b == 24 && n % 6 == 2 { w.straight(h[n - 2], h[n - 1]) }
+        } else if b == 25 {
+            if n >= 6 {
+                for i in 0..(n - 6) / 2 { w.straight(h[i * 2], h[i * 2 + 1]) }
+                w.curve(h[n - 6], h[n - 5], h[n - 4], h[n - 3], h[n - 2], h[n - 1])
+            }
+        } else if b == 26 || b == 27 {
+            let i = n % 4
+            let side: f64 = if i == 1 { h[0] } else { 0.0 }
+            if i > 1 { continue }
+            while i + 4 <= n {
+                if b == 26 { w.curve(side, h[i], h[i + 1], h[i + 2], 0.0, h[i + 3]) } else { w.curve(h[i], side, h[i + 1], h[i + 2], h[i + 3], 0.0) }
+                side = 0.0
+                i += 4
+            }
+        } else if b == 30 || b == 31 {
+            let level = b == 31
+            let i: u64 = 0
+            while i + 4 <= n {
+                let last = if n - i == 5 { h[i + 4] } else { 0.0 }
+                if level { w.curve(h[i], 0.0, h[i + 1], h[i + 2], last, h[i + 3]) } else { w.curve(0.0, h[i], h[i + 1], h[i + 2], h[i + 3], last) }
+                level = !level
+                i += 4
+            }
+        } else if b == 12 {
+            let e = u8_at(d, at)
+            at += 1
+            if e == 35 && n >= 12 {
+                w.curve(h[0], h[1], h[2], h[3], h[4], h[5])
+                w.curve(h[6], h[7], h[8], h[9], h[10], h[11])
+            } else if e == 34 && n >= 7 {
+                w.curve(h[0], 0.0, h[1], h[2], h[3], 0.0)
+                w.curve(h[4], 0.0, h[5], -h[2], h[6], 0.0)
+            } else if e == 36 && n >= 9 {
+                w.curve(h[0], h[1], h[2], h[3], h[4], 0.0)
+                w.curve(h[5], 0.0, h[6], h[7], h[8], -(h[1] + h[3] + h[7]))
+            } else if e == 37 && n >= 11 {
+                let x = h[0] + h[2] + h[4] + h[6] + h[8]
+                let y = h[1] + h[3] + h[5] + h[7] + h[9]
+                w.curve(h[0], h[1], h[2], h[3], h[4], h[5])
+                if x.abs() > y.abs() { w.curve(h[6], h[7], h[8], h[9], h[10], -y) } else { w.curve(h[6], h[7], h[8], h[9], -x, h[10]) }
+            }
+        }
+    }
+}
+
+// ---- Lines words
+
+/// A letter in its place, in sizes of the letters. The first line stands on 0.
+@derive(Copy)
+pub struct Letter { glyph: u64, at: Pt, wide: f64, letter: u32, word: u32, line: u32, blank: bool }
+
+pub struct Lines { letters: Vec<Letter> = [], widths: Vec<f64> = [], words: u32 = 0, count: u32 = 0, missing: Vec<u32> = [] }
+
+@derive(Copy, Eq)
+pub enum Align { Left, Center, Right }
+
+/// Sets text in lines. `gap` goes between letters, `lead` is from line to line, and lines longer than `most` go on in the next one.
+pub fn Font.set(f: Font, text: str, gap: f64, lead: f64, align: Align, most: Option<f64>) -> Lines {
+    let out = Lines {}
+    let line: u32 = 0
+    let first: u64 = 0
+    let x: f64 = 0.0
+    let before: Option<u64> = .None
+    let in_word = false
+    // Where the last word starts, so that it can move to the next line.
+    let word_at: u64 = 0
+    for c in text.chars() {
+        if c == '\r' { continue }
+        if c == '\n' {
+            out.close_line(mut first, mut x, gap)
+            line += 1
+            before = .None
+            in_word = false
+            word_at = out.letters.len()
+            continue
+        }
+        let blank = c == ' ' || c == '\t' || c == 0xa0
+        let g = f.glyph(if c == '\t' { 32 } else { c })
+        if g == 0 && !blank { out.lacks(c) }
+        if !blank && !in_word {
+            in_word = true
+            out.words += 1
+            word_at = out.letters.len()
+        } else if blank { in_word = c == 0xa0 && in_word }
+        if before is .Some(b) { x += f.between(b, g) }
+        let wide = f.wide(g)
+        if most is .Some(m) && !blank && x + wide > m && word_at > first {
+            // The word goes down with all its letters.
+            let back = if word_at < out.letters.len() { out.letters[word_at].at.x } else { x }
+            let moved: Vec<Letter> = []
+            for i in word_at..out.letters.len() { moved.push(out.letters[i]) }
+            out.letters.truncate(word_at)
+            let so_far = x
+            out.close_line(mut first, mut x, gap)
+            line += 1
+            for m in moved { out.letters.push(Letter { at: pt(m.at.x - back, 0.0), line, ..m }) }
+            x = so_far - back
+        }
+        out.letters.push(Letter { glyph: g, at: pt(x, 0.0), wide, letter: out.count, word: std.num.max(out.words, 1) - 1, line, blank })
+        if !blank { out.count += 1 }
+        x += wide + gap
+        before = .Some(g)
+    }
+    out.close_line(mut first, mut x, gap)
+    for i in 0..out.letters.len() {
+        let l = out.letters[i]
+        let w = out.widths[l.line.to_u64()]
+        out.letters[i].at = pt(l.at.x - (match align { .Left => 0.0, .Center => w * 0.5, .Right => w }), -lead * l.line.to_f64())
+    }
+    move out
+}
+
+priv fn Lines.lacks(mut b: Lines, c: u32) {
+    for m in b.missing { if m == c { return } }
+    b.missing.push(c)
+}
+
+/// Blanks at the end of a line don't count.
+priv fn Lines.close_line(mut b: Lines, mut first: u64, mut x: f64, gap: f64) {
+    let wide: f64 = 0.0
+    for i in first..b.letters.len() { if !b.letters[i].blank { wide = b.letters[i].at.x + b.letters[i].wide } }
+    b.widths.push(wide)
+    first = b.letters.len()
+    x = 0.0
+}

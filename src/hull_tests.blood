@@ -1,0 +1,140 @@
+namespace kiln
+
+/// Numbers that look random and are the same every time, from 0 to 1.
+pub struct Luck { state: u64 }
+pub fn Luck.next(mut l: Luck) -> f32 {
+    l.state = (l.state * 1103515245 + 12345) & 0x7fff_ffff
+    (l.state >> 8).to_f32() / 0x7f_ffffu32.to_f32()
+}
+pub fn Luck.way(mut l: Luck) -> math.Vec3 {
+    loop {
+        let p = v3(l.next() * 2.0 - 1.0, l.next() * 2.0 - 1.0, l.next() * 2.0 - 1.0)
+        if p.length() > 0.1 && p.length() < 1.0 { return p.normalize_or_zero() }
+    }
+}
+pub fn Luck.turn(mut l: Luck) -> math.Quat { math.Quat.from_axis_angle(l.way(), l.next() * 6.28) }
+
+priv fn is_whole(h: Hull) -> bool {
+    // As many corners and facets as edges, but for two.
+    if h.points.len() + h.facets.len() != h.ridges.len() + 2 { return false }
+    for r in h.ridges { if r.left == r.right { return false } }
+    for f in h.facets { for p in h.points { if p.dot(f.n) > f.d + 1.0e-3 { return false } } }
+    true
+}
+
+test "hull: a box is six facets, whatever else is inside" {
+    let points = cuboid(v3(1.0, 2.0, 3.0)).points.clone()
+    let l = Luck { state: 7 }
+    for _ in 0u64..500 { points.push(v3((l.next() * 2.0 - 1.0) * 1.0, (l.next() * 2.0 - 1.0) * 2.0, (l.next() * 2.0 - 1.0) * 3.0)) }
+    let h = hull_of(points, 64) ?? fail Usage { message: "nothing" }
+    assert h.points.len() == 8 && h.facets.len() == 6 && h.ridges.len() == 12
+    let w = h.heft()
+    assert (w.volume - 48.0).abs() < 0.01 && w.middle.length() < 0.001
+    // m/3 (b² + c²)
+    assert (w.turn.x_axis.x - 48.0 / 3.0 * 13.0).abs() < 0.1 && (w.turn.z_axis.z - 48.0 / 3.0 * 5.0).abs() < 0.1
+}
+
+test "hull: balls, flat things and lines" {
+    let points = sphere(4).verts.clone()
+    let h = hull_of(points, 64) ?? fail Usage { message: "nothing" }
+    assert is_whole(h) && h.points.len() == 64
+    // Half a metre around, less a little for the corners that are left out.
+    assert h.heft().volume > 0.44 && h.heft().volume < 0.5236
+    let sheet = hull_of(plane().verts, 64) ?? fail Usage { message: "nothing" }
+    assert is_whole(sheet) && sheet.heft().volume > 0.004 && sheet.heft().volume < 0.006
+    let line: Vec<math.Vec3> = [math.Vec3.ZERO, math.Vec3.X, v3(0.4, 0.0, 0.0)]
+    assert whole_one(hull_of(line, 64))
+    assert whole_one(spindle(0.5, 0.5, 0.5)) && facets_in(spindle(0.5, 0.5, 0.5)) == 26
+    assert whole_one(spindle(0.5, 0.0, 0.5)) && facets_in(spindle(0.5, 0.0, 0.5)) == 25
+    let l = Luck { state: 3 }
+    for _ in 0u64..200 {
+        let many = 4 + (l.next() * 60.0).to_u64()
+        let some: Vec<math.Vec3> = []
+        for _ in 0..many { some.push(l.way().scale(l.next())) }
+        assert whole_one(hull_of(some, 64))
+    }
+}
+
+/// How far apart two solids are along the best of many directions. Slow, and always a little too little.
+priv fn slow_gap(a: Placed3, b: Placed3, from_: math.Vec3) -> (f32, math.Vec3) {
+    let l = Luck { state: 99 }
+    let best = from_
+    let much = std.f32.NEG_INFINITY
+    let wide: f32 = 1.0
+    for i in 0u64..6000 {
+        let n = if i < 3000 { l.way() } else { best.add(l.way().scale(wide)).normalize_or_zero() }
+        if i >= 3000 { wide *= 0.997 }
+        let high = std.f32.NEG_INFINITY
+        for p in a.points { high = std.f32.max(high, p.dot(n)) }
+        let low = std.f32.INFINITY
+        for p in b.points { low = std.f32.min(low, p.dot(n)) }
+        if low - high > much {
+            much = low - high
+            best = n
+        }
+    }
+    (much, best)
+}
+
+test "touching: as deep as the best of all directions" {
+    let l = Luck { state: 21 }
+    let hits: u64 = 0
+    for _ in 0u64..120 {
+        let some: Vec<math.Vec3> = [l.way().scale(0.5) for _ in 0u64..12]
+        let a = hull_of(some, 64) ?? fail Usage { message: "nothing" }
+        let b = cuboid(v3(0.2 + l.next() * 0.4, 0.2 + l.next() * 0.4, 0.2 + l.next() * 0.4))
+        let sa = Stand { turn: l.turn(), at: math.Vec3.ZERO }
+        let sb = Stand { turn: l.turn(), at: l.way().scale(0.55 + l.next() * 0.4) }
+        let m = meet(a, sa, b, sb, 0.02, math.Vec3.ZERO)
+        let (gap, _) = slow_gap(a.placed(sa), b.placed(sb), math.Vec3.X)
+        if m is .Some(x) {
+            hits += 1
+            let deepest = std.f32.INFINITY
+            for i in 0..x.many.to_u64() { deepest = std.f32.min(deepest, x.dabs[i].gap) }
+            assert (deepest - gap).abs() < 0.012
+            assert x.n.dot(sb.at) > -0.2
+        } else { assert gap > 0.015 }
+    }
+    assert hits > 40
+}
+
+test "touching: a box on a box has four points, and a ball one" {
+    let b = cuboid(v3(0.5, 0.5, 0.5))
+    let m = meet(b, Stand { turn: math.Quat.IDENTITY, at: math.Vec3.ZERO }, b, Stand { turn: math.Quat.from_rotation_z(0.4), at: v3(0.1, 0.2, 0.99) }, 0.02, math.Vec3.ZERO) ?? fail Usage { message: "nothing" }
+    assert m.many == 4 && m.n.z > 0.9999
+    for d in m.dabs { assert (d.gap + 0.01).abs() < 0.0001 && (d.at.z - 0.495).abs() < 0.001 }
+    let r = meet(ball(math.Vec3.ZERO, 0.5), Stand { turn: math.Quat.IDENTITY, at: v3(1.2, 0.0, 0.8) }, b, Stand { turn: math.Quat.IDENTITY, at: math.Vec3.ZERO }, 0.5, math.Vec3.ZERO) ?? fail Usage { message: "nothing" }
+    // From the corner of the box, 0.7 to the side and 0.3 up, less half a metre.
+    assert r.many == 1 && (r.dabs[0].gap - (std.f32.sqrt(0.49 + 0.09) - 0.5)).abs() < 0.001 && r.n.x < -0.9
+}
+
+test "touching: a barrel lies on one line, however it is turned" {
+    let c = spindle(0.5, 0.5, 0.5) ?? fail Usage { message: "nothing" }
+    let floor = cuboid(v3(5.0, 5.0, 0.5))
+    for i in 0u64..20 {
+        let lying = math.Quat.from_rotation_x(1.5707964).mul(math.Quat.from_rotation_z(i.to_f32() * 0.031))
+        let m = meet(floor, Stand { turn: math.Quat.IDENTITY, at: v3(0.0, 0.0, -0.5) }, c, Stand { turn: lying, at: v3(0.0, 0.0, 0.5) }, 0.02, math.Vec3.ZERO) ?? fail Usage { message: "nothing" }
+        assert m.many == 2 && m.n.z > 0.99999
+        for k in 0u64..2 { assert m.dabs[k].gap.abs() < 1.0e-4 && m.dabs[k].at.x.abs() < 1.0e-3 }
+    }
+}
+
+test "touching: nothing stumbles over an edge in the middle of a floor" {
+    let b = cuboid(v3(0.5, 0.5, 0.5))
+    let up = math.Vec3.Z
+    let t = Tile { points: [v3(0.0, -5.0, 0.0), v3(5.0, 0.0, 0.0), v3(0.0, 5.0, 0.0)], n: up, beside: [up, up, up] }
+    let l = Luck { state: 4 }
+    for _ in 0u64..100 {
+        let s = Stand { turn: math.Quat.from_rotation_y(l.next() * 0.3), at: v3(l.next() * 2.0 - 0.6, l.next(), 0.47) }
+        if tile_meet(t, b, b.placed(s), 0.02) is .Some(m) { assert m.n.z > 0.9999 }
+    }
+    // With nothing beside it, it has edges.
+    let edge = Tile { points: t.points, n: up, beside: [v3(0.7, -0.7, 0.0), v3(0.7, 0.7, 0.0), math.Vec3.NEG_X] }
+    let m = tile_meet(edge, ball(math.Vec3.ZERO, 0.5), ball(math.Vec3.ZERO, 0.5).placed(Stand { turn: math.Quat.IDENTITY, at: v3(-0.3, 0.0, 0.3) }), 0.1) ?? fail Usage { message: "nothing" }
+    assert m.n.x < -0.6 && m.n.z > 0.6
+    // And from behind it isn't there.
+    assert tile_meet(t, b, b.placed(Stand { turn: math.Quat.IDENTITY, at: v3(1.0, 0.0, -0.2) }), 0.02) is .None
+}
+
+priv fn whole_one(h: Option<Hull>) -> bool { if h is .Some(x) { is_whole(x) } else { false } }
+priv fn facets_in(h: Option<Hull>) -> u64 { if h is .Some(x) { x.facets.len() } else { 0 } }

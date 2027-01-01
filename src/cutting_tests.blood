@@ -1,0 +1,171 @@
+/// Films that are cut from scenes in the window, without a window: what hands do with the shots, and what the file says
+/// then.
+namespace kiln
+
+const REEL_DOC: str = r##"{
+  "render": {"width": 64, "height": 40, "samples": 1, "fps": 10},
+  "shots": [
+    {"name": "one", "scene": "roll.json", "length": 2},
+    {"scene": "roll.json", "from": 1, "length": 1.5},
+    {"name": "end", "length": 0.5}
+  ]
+}
+"##
+const ROLLING: str = r##"{
+  "materials": {"red": {"color": [0.8, 0.1, 0.1]}},
+  "objects": [{"name": "ball", "shape": "sphere", "material": "red"}],
+  "camera": {"position": [0, -6, 2], "look_at": [0, 0, 0]},
+  "animate": {"objects.ball.position": {"0s": [0, 0, 0], "4s": {"value": [4, 0, 0], "ease": "linear"}}},
+  "render": {"width": 64, "height": 40, "samples": 1, "duration": 4}
+}
+"##
+
+priv fn shot_deed(held: u32, x: f64, y: f64, dx: f32, dy: f32) -> Deed { Deed { kind: SHOT, held, x: x.to_f32(), y: y.to_f32(), dx, dy } }
+/// The names and lengths of the shots, one after another.
+priv fn cut_as(s: Showing) -> str { if s.film is .Some(r) { std.text.join(["${c.name} ${number(tidy(c.from_, 2))}+${number(tidy(c.length, 2))}" for c in r.cuts], ", ") } else { "no film" } }
+priv fn ball_at(s: Showing) -> f32 { s.scene.objects[0].position.x }
+
+test "cutting: a film shows the shot of each moment, and hands trim, move, split and take out its shots" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("kiln-cutting")?
+        defer t.close()?
+        write_down(std.path.join(t.path(), "roll.json"), ROLLING)?
+        let path = std.path.join(t.path(), "film.json")
+        write_down(path, REEL_DOC)?
+        let a = Args { words: ["window", path.clone()] }
+        let s = started(a)?
+        let _ = s.step(1)?
+        assert cut_as(s) == "one 0+2, roll 1+1.5, end 0+0.5" && s.job.script.duration == 4.0 && s.shot == 0
+
+        // In the second one it shows its own moment of the scene, and one's own view ends at a cut.
+        s.own = .Some(View { position: math.Vec3.new(1.0, 1.0, 1.0), look_at: math.Vec3.ZERO, up: math.Vec3.Z, fov: 40.0 })
+        s.go_to(2.5, 1)
+        let _ = s.step(1)?
+        assert s.shot == 1 && s.own is .None && s.scene.time == 1.5
+        s.go_to(3.75, 1)
+        let _ = s.step(1)?
+        assert s.shot == 2 && s.scene.objects.len() == 0
+
+        // While an edge is in hand nothing is written, but the film is that long already.
+        s.handle(shot_deed(TRIM_SHOT, 0.0, -0.5, 1.0, 0.0), a, 2 * SECOND)?
+        let _ = s.step(2 * SECOND)?
+        assert cut_as(s) == "one 0+1.5, roll 1+1.5, end 0+0.5" && std.sys.Fs.read_text(path)? == REEL_DOC && s.shot == 0
+        s.handle(shot_deed(TRIM_SHOT, 0.0, -0.75, 1.0, 1.0), a, 3 * SECOND)?
+        let _ = s.step(3 * SECOND)?
+        assert cut_as(s) == "one 0+1.25, roll 1+1.5, end 0+0.5" && s.steps.len() == 1 && std.sys.Fs.read_text(path)?.contains("\"length\": 1.25")
+
+        // The first edge takes from the front. It can't go before the scene, nor the last one past its end.
+        s.handle(shot_deed(TRIM_SHOT, 1.0, 0.5, 0.0, 1.0), a, 4 * SECOND)?
+        assert cut_as(s) == "one 0+1.25, roll 1.5+1, end 0+0.5"
+        s.handle(shot_deed(TRIM_SHOT, 1.0, -9.0, 0.0, 1.0), a, 4 * SECOND)?
+        assert cut_as(s) == "one 0+1.25, roll 0+2.5, end 0+0.5"
+        s.handle(shot_deed(TRIM_SHOT, 1.0, 9.0, 1.0, 1.0), a, 4 * SECOND)?
+        assert cut_as(s) == "one 0+1.25, roll 0+4, end 0+0.5"
+        s.handle(shot_deed(TRIM_SHOT, 2.0, -9.0, 1.0, 1.0), a, 4 * SECOND)?
+        assert cut_as(s) == "one 0+1.25, roll 0+4, end 0+0.1"
+
+        // A shot goes elsewhere, and stays in hand.
+        s.handle(shot_deed(PLACE_SHOT, 2.0, 0.0, 0.0, 1.0), a, 5 * SECOND)?
+        assert cut_as(s) == "end 0+0.1, one 0+1.25, roll 0+4" && s.cutter.picked == .Some(0)
+        let n = s.steps.len()
+        s.handle(shot_deed(PLACE_SHOT, 1.0, 2.0, 0.0, 1.0), a, 5 * SECOND)?
+        assert s.steps.len() == n
+
+        // Two of one are the same film.
+        s.go_to(0.6, 6 * SECOND)
+        s.handle(shot_deed(SPLIT_SHOT, 0.0, 0.0, 0.0, 1.0), a, 6 * SECOND)?
+        assert cut_as(s) == "end 0+0.1, one 0+0.5, one 2 0.5+0.75, roll 0+4" && s.cutter.picked == .Some(2)
+        let _ = s.step(6 * SECOND)?
+        assert ball_at(s) > 0.49 && ball_at(s) < 0.51
+        s.handle(Deed { kind: DELETE }, a, 7 * SECOND)?
+        assert cut_as(s) == "end 0+0.1, one 0+0.5, roll 0+4" && s.cutter.picked == .Some(1)
+        s.handle(Deed { kind: DUPLICATE }, a, 7 * SECOND)?
+        s.handle(shot_deed(SHOT_LENGTH, 0.0, 0.8, 0.0, 1.0), a, 7 * SECOND)?
+        s.handle(shot_deed(SHOT_SOUND, 0.0, 0.0, 0.0, 1.0), a, 7 * SECOND)?
+        assert cut_as(s) == "end 0+0.1, one 0+0.5, one 2 0+0.8, roll 0+4"
+        assert if s.film is .Some(r) { r.cuts[2].silent && !r.cuts[1].silent } else { false }
+        for _ in 0..4 { s.handle(Deed { kind: UNDO }, a, 8 * SECOND)? }
+        assert cut_as(s) == "end 0+0.1, one 0+0.5, one 2 0.5+0.75, roll 0+4"
+        // A tap on the picture lets go of it.
+        s.handle(shot_deed(PICK_SHOT, 0.0, 0.0, 0.0, 1.0), a, 8 * SECOND)?
+        s.handle(Deed { kind: TAP, x: 0.5, y: 0.5 }, a, 8 * SECOND)?
+        assert s.cutter.picked is .None
+    }
+}
+
+test "cutting: a shot gets its own view, its own details and other company" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("kiln-cutting")?
+        defer t.close()?
+        write_down(std.path.join(t.path(), "roll.json"), ROLLING)?
+        write_down(std.path.join(t.path(), "still.json"), QUIET_ROOM)?
+        let path = std.path.join(t.path(), "film.json")
+        write_down(path, REEL_DOC)?
+        let a = Args { words: ["window", path.clone()] }
+        let s = started(a)?
+        let _ = s.step(1)?
+        s.handle(shot_deed(PICK_SHOT, 1.0, 0.0, 0.0, 1.0), a, 1)?
+        let _ = s.step(1)?
+        assert s.time == 2.0 && s.shot == 1
+
+        // The one that moves gets no length, and the one that stands still does.
+        s.attend_shots(shot_deed(ADD_SHOT, 0.0, 0.0, 0.0, 1.0), std.path.join(t.path(), "still.json"), a, 2 * SECOND)
+        s.attend_shots(shot_deed(ADD_SHOT, 0.0, 0.0, 0.0, 1.0), std.path.join(t.path(), "roll.json"), a, 2 * SECOND)
+        assert cut_as(s) == "one 0+2, roll 1+1.5, still 0+3, roll 2 0+4, end 0+0.5"
+        assert std.sys.Fs.read_text(path)?.contains("{\"name\": \"still\", \"scene\": \"still.json\", \"length\": 3}")
+
+        // Only this shot is seen from there.
+        let _ = s.step(2 * SECOND)?
+        s.own = .Some(View { position: math.Vec3.new(1.0, -4.0, 1.0), look_at: math.Vec3.ZERO, up: math.Vec3.Z, fov: 40.0 })
+        s.handle(Deed { kind: SET_CAMERA }, a, 3 * SECOND)?
+        let eye = child(child_at(child(s.plain, "shots"), 3), "camera")
+        assert child(eye, "fov").as_f64() == .Some(40.0) && s.own is .None && child(child_at(child(s.plain, "shots"), 1), "camera").is_null()
+
+        // Its details are its own, and typing among them changes the film.
+        s.attend_panels(Deed { kind: SUBJECT }, "[\"shots\", \"still\"]", a, 4 * SECOND)?
+        assert s.cutter.picked == .Some(2)
+        let all = details_of(s.plain, film_format(), s.subject, Abilities {})
+        assert all[0].name == "Shot" && all[0].all[1].name == "Starts at"
+        s.attend_panels(Deed { kind: FIELD, held: TYPED, dy: 1.0 }, "[\"shots\", \"still\", \"length\"]\n1", a, 4 * SECOND)?
+        s.attend_panels(Deed { kind: FIELD, held: TYPED, dy: 1.0 }, "[\"shots\", \"still\", \"name\"]\ncup", a, 5 * SECOND)?
+        assert cut_as(s) == "one 0+2, roll 1+1.5, cup 0+1, roll 2 0+4, end 0+0.5"
+
+        // What belongs to a scene leaves the film alone.
+        let n = s.steps.len()
+        for k in [PENCIL, SUN, SIX, CIRCLE] { s.handle(Deed { kind: k }, a, 6 * SECOND)? }
+        assert s.steps.len() == n && !s.circling && s.dial is .None
+    }
+}
+
+test "cutting: one goes to the scene of a shot and back, and a scene's new name reaches the film" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("kiln-cutting")?
+        defer t.close()?
+        let d = Home { scenes: t.path().clone(), examples: "", memory: std.path.join(t.path(), "memory"), path: std.path.join(t.path(), "film.json") }
+        write_down(std.path.join(t.path(), "roll.json"), ROLLING)?
+        write_down(d.path, REEL_DOC)?
+        let (n, b) = d.load(d.path, "")?
+        let s = move n
+        let a = move b
+        open_gpu()?
+        s.act(Deed { kind: SIZE, x: 960.0, y: 640.0 }, 0)?
+        let _ = s.step(1)?
+        s.go_to(2.5, 1)
+        let _ = s.step(1)?
+        d.handle(mut s, mut a, shot_deed(OPEN_SHOT, 1.0, 0.0, 0.0, 1.0), 1)?
+        assert d.path.ends_with("roll.json") && s.film is .None && s.time == 1.5 && s.cutter.back == "film"
+        d.rename(mut s, mut a, "marble")
+        d.handle(mut s, mut a, shot_deed(TO_FILM, 0.0, 0.0, 0.0, 1.0), 2)?
+        assert d.path.ends_with("film.json") && s.time == 2.5 && s.cutter.picked == .Some(1) && s.cutter.back.is_empty()
+        assert s.written.contains("\"scene\": \"marble.json\"") && !s.written.contains("roll.json")
+
+        // A new film starts with the scene that is open, or else with nothing, until something is put in.
+        d.handle(mut s, mut a, Deed { kind: NEW, held: 2 }, 3)?
+        assert cut_as(s) == "black 0+1"
+        s.attend_shots(shot_deed(ADD_SHOT, 0.0, 0.0, 0.0, 1.0), std.path.join(t.path(), "marble.json"), a, 3)
+        assert cut_as(s) == "marble 0+4"
+        d.go_to(mut s, mut a, std.path.join(t.path(), "marble.json"), "", 4)
+        d.handle(mut s, mut a, Deed { kind: NEW, held: 2 }, 4)?
+        assert d.path.ends_with("marble film.json") && cut_as(s) == "marble 0+4"
+    }
+}

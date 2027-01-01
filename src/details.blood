@@ -1,0 +1,698 @@
+/// Every setting there is, made from `SCHEMA`: what it is called, what it is now, and what it can be. And the other way
+/// round: what someone typed, as changes to the text. So whatever the scene format gets shows up here by itself.
+/// Nothing here knows about a window.
+namespace kiln
+
+/// One thing that can be set.
+pub struct Setting {
+    /// Where it is in the scene.
+    path: Vec<str>
+    name: str
+    /// "number", "three" or "two" of them, "color", "switch", "choice" or "text". "part" is a switch for something with
+    /// settings of its own. "any" is all else, written as JSON or a little simpler.
+    kind: str
+    /// What it is now, as someone would type it. Several numbers have a tab between them.
+    value: str = ""
+    unit: str = ""
+    choices: Vec<str> = []
+    help: str = ""
+    /// Whether the scene says so, rather than the format or a ready-made material.
+    set: bool = false
+    /// Whether it has to be there.
+    needed: bool = false
+    round: bool = false
+    low: f64 = -1.0e12
+    high: f64 = 1.0e12
+    /// Whether it changes over time, so that one number says nothing.
+    moves: bool = false
+    /// Other names to find it by.
+    find: str = ""
+}
+
+/// Settings that belong together.
+pub struct Chapter {
+    name: str
+    /// What it is a part of, or who else has it.
+    about: str = ""
+    open: bool = true
+    /// Whether it belongs to something else, and is only there to be found.
+    elsewhere: bool = false
+    all: Vec<Setting> = []
+}
+
+/// What a model can do, by name.
+pub struct Abilities { clips: Vec<str> = [], morphs: Vec<str> = [], bones: Vec<str> = [] }
+
+/// Which settings go together, for each part of a scene. Those that aren't listed come last, under "More".
+const CHAPTERS: [(str, str, str); 22] = [
+    ("shots", "Shot", "name from length fade silent"),
+    ("titles", "Title", "text size color font place align shadow"), ("titles", "When", "at length fade from"), ("titles", "How it arrives", "way by arrive"),
+    ("objects", "Place", "position rotation scale anchor grip repeat"), ("objects", "Thing", "name shape material shading lines"), ("objects", "Physics", "physics"), ("objects", "Held by", "on on_from on_until"), ("objects", "Clip", "clip clip_start clip_speed clip_loop blend"),
+    ("camera", "Place", "position look_at frame from orbit zoom pan roll up"), ("camera", "Lens", "fov flat tall aperture focus_distance"),
+    ("render", "Picture", "width height transparent exposure tonemap contrast saturation vignette glow"), ("render", "Quality", "samples adaptive noise_target denoise max_bounces clamp_indirect filter seed"), ("render", "Film", "duration fps shutter"),
+    ("look", "Look", "style shading drawings"), ("look", "Shadows", "steps shadow_color shadow_pattern pattern_size shine paper_color"), ("look", "Lines and pixels", "line inner_line line_color wobble pixel colors dither"),
+    ("environment", "Light", "color top_color strength image rotation background"),
+    ("physics", "Gravity", "gravity"),
+    ("sounds", "Sound", "name file make hits as size pitch seed"), ("sounds", "When", "at length from loop"), ("sounds", "How it is heard", "volume pan on fade_in fade_out"),
+]
+
+/// Names that say more than the field does.
+const SPOKEN: [(str, str); 14] = [("drawings", "Drawings per second"), ("pixel", "Pixel size"), ("tall", "Height in view"), ("emission", "Glow color"), ("emission_strength", "Glow"), ("fov", "Field of view"), ("ior", "Refraction"), ("fps", "Frames per second"), ("up", "Up is"), ("on", "Goes along with"), ("on_from", "From"), ("on_until", "Until"), ("like", "Made from"), ("from", "Seen from")]
+
+/// What a part starts out as when someone switches it on.
+const STARTERS: [(str, str); 6] = [("sky", "{}"), ("fog", "{\"distance\": 30, \"color\": \"#b8c4d0\"}"), ("physics", "{}"), ("bumps", "{\"height\": 0.02}"), ("repeat", "{\"count\": [3, 1, 1], \"spacing\": [1.5, 1.5, 1.5]}"), ("around", "{\"count\": 6}")]
+
+/// More bones than this only show once they are posed.
+const MOST_BONES: u64 = 80
+
+pub fn spoken(field: str) -> str {
+    for s in SPOKEN { if s.0 == field { return s.1.clone() } }
+    said(field)
+}
+
+/// What to find a field by, besides its name: what it is called in the file, and in other programs.
+priv fn other_names(field: str) -> str {
+    let out: str = field.replace("_", " ")
+    for a in ALIASES { if a.1 == field { out = "$out ${a.0.replace("_", " ")}" } }
+    out
+}
+
+/// What the numbers of a list are, with a tab between them.
+priv fn tabbed(v: std.json.Value, n: u64) -> str {
+    let all = as_list(v, 0.0)
+    if all.len() == 1 { all = [all[0] for _ in 0..n] }
+    std.text.join([number(x) for x in all], "\t")
+}
+
+/// A value the way someone would type it.
+pub fn plainly(v: std.json.Value) -> str {
+    if v.is_null() { return "" }
+    if v.as_str() is .Some(s) { return s }
+    if v.is_array() && v.len() > 0 {
+        let flat = true
+        for i in 0..v.len() { if v.at_view(i) is .Some(x) && !x.is_number() { flat = false } }
+        if flat { return std.text.join([number(x) for x in as_list(v, 0.0)], ", ") }
+    }
+    v.encode()
+}
+
+priv struct Book { doc: std.json.Value, root: std.json.Value, can: Abilities }
+
+/// The names that a field can have, if those are known.
+priv fn Book.offers(b: Book, path: [str], k: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let meshes = keys_of(child(b.doc, "meshes"))
+    let in_part = path.len() > 2 && path[0] == "meshes" && path[2] == "parts"
+    let drawn = path.len() > 3 && path[0] == "meshes" && path[2] == "drawing"
+    if k == "material" {
+        if path[0] != "objects" || child(meshes_shape(b.doc, path), "parts").is_array() || child(meshes_shape(b.doc, path), "file").as_str() is .Some(_) || is_drawing(meshes_shape(b.doc, path)) { out.push("") }
+        for n in keys_of(child(b.doc, "materials")) { out.push(n.clone()) }
+        for n in keys_of(ready_made()) { put_once(mut out, n) }
+    } else if k == "shape" {
+        if in_part { for s in PART_SHAPES { out.push(s.clone()) } } else { for s in BUILT_IN { out.push(s.clone()) } }
+        for m in meshes { if !in_part || m != path[1] { out.push(m.clone()) } }
+    } else if k == "clip" && b.can.clips.len() > 0 {
+        out.push("")
+        for c in b.can.clips { out.push(c.clone()) }
+    } else if k == "on" {
+        out.push("")
+        for n in names_of(b.doc) { if n != path[1] || path[0] == "sounds" { out.push(n.clone()) } }
+    } else if path[0] == "sounds" && k == "hits" {
+        out.push("")
+        out.push("all")
+        for n in names_of(b.doc) { if !child(object_of(b.doc, n), "physics").is_null() { out.push(n.clone()) } }
+    } else if (drawn || path[0] == "titles") && k == "font" {
+        for f in FONTS { out.push(f.clone()) }
+    } else if drawn && (k == "inside" || k == "outside" || k == "follow") {
+        out.push("")
+        for n in listed_names(child(child(child(b.doc, "meshes"), path[1]), "drawing")) { if n != path[3] { out.push(n.clone()) } }
+    } else if (in_part || drawn) && k == "bone" || path.len() > 2 && path[0] == "meshes" && path[2] == "bones" && k == "parent" {
+        out.push("")
+        for n in keys_of(child(child(child(b.doc, "meshes"), path[1]), "bones")) { out.push(n.clone()) }
+    }
+    out
+}
+
+/// The mesh that a thing has the shape of, or nothing.
+priv fn meshes_shape(doc: std.json.Value, path: [str]) -> std.json.Value { if path.len() < 2 { .Null } else { child(child(doc, "meshes"), text(object_of(doc, path[1]), .Null, "shape")) } }
+
+/// One field, as it is. `own` is what the scene says there, and `usual` what counts without that.
+priv fn Book.setting(b: Book, path: [str], k: str, f: std.json.Value, own: Option<std.json.Value>, usual: std.json.Value, needed: bool, name: str) -> Setting {
+    let r = text(f, .Null, "$$ref").replace("#/$$defs/", "")
+    let ty = text(f, .Null, "type")
+    let v = own ?? (if usual.is_null() { child(f, "default") } else { usual })
+    let options = child(f, "enum")
+    let given: Vec<str> = if options.is_array() { [if options.at_view(i) is .Some(o) { o.as_str() ?? "" } else { "" } for i in 0..options.len()] } else if ty == "string" { b.offers(path, k) } else if r == "place" { [p.clone() for p in TITLE_PLACES] } else { [] }
+    // Without a value of its own, leaving it out is one of the choices.
+    let choices: Vec<str> = if options.is_array() && child(f, "default").is_null() && !needed { [""] } else { [] }
+    for c in given { choices.push(c.clone()) }
+    let hex = if v.as_str() is .Some(h) { h.len() == 7 && hex_color(h) is .Some(_) } else { false }
+    let kind = if r == "color" || r == "paint" && hex { "color" } else if r == "vec3" || r == "count" { "three" } else if r == "vec2" || r == "size" { "two" } else if r == "place" && v.is_array() { "two" } else if r == "place" { "choice" } else if !r.is_empty() { "any" } else if choices.len() > 0 { "choice" } else if ty == "boolean" { "switch" } else if ty == "number" || ty == "integer" { "number" } else if ty == "string" { "text" } else { "any" }
+    let value = if v.is_null() { "" } else if kind == "color" { hex_of(color(write_field(k, v), .Null, k)) } else if kind == "three" { tabbed(v, 3) } else if kind == "two" { tabbed(v, 2) } else { plainly(v) }
+    if kind == "choice" && position_of(choices, value) is .None { choices.push(value.clone()) }
+    Setting {
+        path: with_key(path, k), name: name.clone(), kind, value, unit: text(f, .Null, "unit"), choices: move choices, help: text(f, .Null, "description"), set: own is .Some(_), needed, round: ty == "integer"
+        low: limit(f, "minimum", limit(f, "exclusiveMinimum", -1.0e12)), high: limit(f, "maximum", 1.0e12), find: other_names(k)
+    }
+}
+
+/// An object with one field.
+priv fn write_field(k: str, v: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push(k, v.clone())
+    std.json.ObjectBuilder.finish(move o)
+}
+
+/// The settings `keys` of what is written at `path`. `below` has what counts where nothing is written.
+priv fn Book.collect(b: Book, path: [str], own: std.json.Value, below: std.json.Value, schema: std.json.Value, keys: [str], under: str, mut out: Vec<Setting>) {
+    let props = child(schema, "properties")
+    let must = child(schema, "required")
+    for k in keys {
+        let f = child(props, k)
+        if f.is_null() { continue }
+        let needed = false
+        for i in 0..must.len() { if must.at_view(i) is .Some(m) && m.as_str() == .Some(k.clone()) { needed = true } }
+        let name = if under.is_empty() { spoken(k) } else { "$under, ${spoken(k).replace("Up is", "up")}" }
+        let mine: Option<std.json.Value> = if own.get_view(k) is .Some(v) { .Some(v.to_owned()) } else { .None }
+        let ty = text(f, .Null, "type")
+        if ty == "array" && child(child(f, "items"), "properties").is_object() { continue }
+        if ty != "object" {
+            out.push(b.setting(path, k, f, mine, child(below, k), needed, name))
+            continue
+        }
+        let here = with_key(path, k)
+        if child(f, "properties").is_object() {
+            let there = mine is .Some(_)
+            out.push(Setting { path: here.clone(), name: name.clone(), kind: "part", value: "$there", set: there, help: text(f, .Null, "description"), find: other_names(k) })
+            if there { b.collect(here, child(own, k), .Null, f, keys_of(child(f, "properties")), name, mut out) }
+            continue
+        }
+        // Things by name, such as how much there is of each morph.
+        let each = child(f, "additionalProperties")
+        if child(each, "properties").is_object() && text(each, .Null, "type") == "object" && k == "bones" { continue }
+        let names = keys_of(child(own, k))
+        if k == "morphs" { for n in b.can.morphs { put_once(mut names, n) } }
+        if k == "blend" { for n in b.can.clips { put_once(mut names, n) } }
+        for n in names {
+            let there: Option<std.json.Value> = if child(own, k).get_view(n) is .Some(v) { .Some(v.to_owned()) } else { .None }
+            let s = b.setting(here, n, each, there, if text(each, .Null, "type") == "number" { std.json.Value.from_u64(0) } else { .Null }, false, if k == "morphs" { said(n) } else { "$name, ${said(n)}" })
+            s.find = "${other_names(k)} $n"
+            if s.help.is_empty() { s.help = text(f, .Null, "description") }
+            out.push(move s)
+        }
+    }
+}
+
+/// The settings of one part of the scene, in chapters.
+priv fn Book.chapters(b: Book, section: str, path: [str], own: std.json.Value, mut out: Vec<Chapter>) {
+    let schema = part(b.root, section)
+    let left = keys_of(child(schema, "properties"))
+    // A style brings values of its own.
+    let below: std.json.Value = if section == "objects" && is_drawing(meshes_shape(b.doc, path)) { parse("{\"lines\": false}") catch { Issue { .. } => .Null } } else if section != "look" { .Null } else {
+        let said_so: Vec<str> = ["${quote(k)}: ${child(own, k).encode()}" for k in ["style", "line"] if !child(own, k).is_null()]
+        parse(read_look(parse("{${std.text.join(said_so, ", ")}}") catch { Issue { .. } => .Null }).told()) catch { Issue { .. } => .Null }
+    }
+    for c in CHAPTERS {
+        if c.0 != section { continue }
+        let keys: Vec<str> = [k.clone() for k in c.2.split(" ")]
+        left = [k.clone() for k in left if position_of(keys, k) is .None]
+        let n = Chapter { name: c.1.clone() }
+        b.collect(path, own, below, schema, keys, "", mut n.all)
+        // Few things are held or have clips, so these keep out of the way of what comes next.
+        if n.name == "Held by" || n.name == "Clip" || n.name == "Physics" {
+            n.open = [true for x in n.all if x.set].len() > 0
+            n.elsewhere = n.name == "Clip" && !n.open && b.can.clips.is_empty()
+        }
+        let falls = n.name == "Physics"
+        // It has the chapter to itself, so its settings need no more than their own names.
+        if falls { for i in 1..std.num.max(n.all.len(), 1) { n.all[i].name = n.all[i].name.replace("Physics, ", "").replace("Seen from", "Falls from") } }
+        out.push(move n)
+        if falls { b.joints(with_key(path, "physics"), child(child(own, "physics"), "joints"), schema, mut out) }
+    }
+    if section == "environment" {
+        left = [k.clone() for k in left if k != "sky"]
+        let n = Chapter { name: "Sky" }
+        b.collect(path, own, .Null, schema, ["sky"], "", mut n.all)
+        // It has the chapter to itself, so its settings need no more than their own names.
+        for i in 1..std.num.max(n.all.len(), 1) { n.all[i].name = n.all[i].name.replace("Sky, ", "") }
+        out.push(move n)
+        left = [k.clone() for k in left if k != "fog"]
+        let m = Chapter { name: "Fog" }
+        b.collect(path, own, .Null, schema, ["fog"], "", mut m.all)
+        for i in 1..std.num.max(m.all.len(), 1) { m.all[i].name = m.all[i].name.replace("Fog, ", "") }
+        out.push(move m)
+    }
+    // Faces come by the dozen.
+    if section == "objects" && position_of(left, "morphs") is .Some(_) {
+        left = [k.clone() for k in left if k != "morphs"]
+        let n = Chapter { name: "Face and shape", open: false }
+        b.collect(path, own, .Null, schema, ["morphs"], "", mut n.all)
+        if n.all.len() > 0 { out.push(move n) }
+    }
+    if section == "sounds" { for i in 0..out.len() {
+        // Only what counts for this kind of sound.
+        out[i].all = [s.clone() for s in out[i].all if counts_for(own, s.path[s.path.len() - 1])]
+        for k in 0..out[i].all.len() { for w in SOUND_WORDS { if w.0 == out[i].all[k].path[out[i].all[k].path.len() - 1] { out[i].all[k].name = w.1.clone() } } }
+    } }
+    let rest = Chapter { name: "More" }
+    b.collect(path, own, .Null, schema, left, "", mut rest.all)
+    if section == "lights" { rest.name = "Light" }
+    if section == "shots" {
+        rest.name = "Camera"
+        for i in 0..out.len() { for k in 0..out[i].all.len() { out[i].all[k].name = out[i].all[k].name.replace("Seen from", "Starts at").replace("Silent", "Mute") } }
+        // It has the chapter to itself, so its settings need no more than their own names.
+        for i in 1..std.num.max(rest.all.len(), 1) { rest.all[i].name = rest.all[i].name.replace("Camera, ", "") }
+        if rest.all.len() > 0 { rest.all[0].name = "Another view" }
+    }
+    if rest.all.len() > 0 { out.push(move rest) }
+}
+
+/// What the settings of a sound are called.
+const SOUND_WORDS: [(str, str); 6] = [("make", "Kiln makes"), ("hits", "What hits"), ("as", "Made of"), ("at", "Starts at"), ("from", "Starts in the file at"), ("on", "Comes from")]
+
+/// Whether a setting means something for a sound of this kind.
+priv fn counts_for(sound: std.json.Value, field: str) -> bool {
+    let hits = !child(sound, "hits").is_null()
+    let what = text(sound, .Null, "make")
+    if field == "from" || field == "loop" { return !child(sound, "file").is_null() }
+    if field == "as" { return hits || what == "hit" }
+    if field == "size" { return what == "hit" }
+    if field == "seed" { return child(sound, "file").is_null() }
+    !(hits && position_of(["at", "length", "on", "fade_in", "fade_out"], field) is .Some(_) || what == "hit" && field == "length")
+}
+
+/// What holds a thing that falls, a chapter for each. They have no names, only numbers.
+priv fn Book.joints(b: Book, path: [str], list: std.json.Value, schema: std.json.Value, mut out: Vec<Chapter>) {
+    let whole = child(child(child(child(child(schema, "properties"), "physics"), "properties"), "joints"), "items")
+    for i in 0..list.len() {
+        let .Some(j) = list.at_view(i) else { continue }
+        let kind = text(j, .Null, "type")
+        let keys: Vec<str> = [k.clone() for k in keys_of(child(whole, "properties")) if !((k == "axis" || k == "opens") && kind != "hinge" || (k == "speed" || k == "damping") && kind != "spring" || k == "length" && kind != "rope" && kind != "spring" || k == "stiffness" && kind != "hinge" && kind != "ball" && !kind.is_empty())]
+        let to = text(j, .Null, "to")
+        let c = Chapter { name: if to.is_empty() { "Joint" } else { "Joint to ${said(to)}" }, about: "Physics", open: false }
+        b.collect(with_key(with_key(path, "joints"), "$i"), j.to_owned(), .Null, whole, keys, "", mut c.all)
+        out.push(move c)
+    }
+}
+
+/// Things with a name inside something, a chapter for each: layers, parts, bones.
+priv fn Book.members(b: Book, path: [str], list: std.json.Value, below: std.json.Value, schema: std.json.Value, about: str, mut out: Vec<Chapter>) {
+    let names: Vec<str> = if below.is_array() { listed_names(below) } else if list.is_array() { listed_names(list) } else { keys_of(list) }
+    for n in names {
+        let c = Chapter { name: said(n), about: about.clone(), open: about == "Drawing" && names.len() == 1 }
+        // Each shape of a drawing has only some of the fields.
+        let kind: str = if path[path.len() - 1] == "drawing" { text(member(list, n), .Null, "shape") } else { "" }
+        let keys: Vec<str> = [k.clone() for k in keys_of(child(schema, "properties")) if k != "name" && (kind.is_empty() || has_use_for(kind, k))]
+        b.collect(with_key(path, n), member(list, n), if below.is_null() { .Null } else { member(below, n) }, schema, keys, "", mut c.all)
+        out.push(move c)
+    }
+}
+
+priv fn listed_names(v: std.json.Value) -> Vec<str> { [if v.at_view(i) is .Some(x) { text(x, .Null, "name") } else { "" } for i in 0..v.len()] }
+
+priv fn Book.material(b: Book, name: str, about: str, open: bool, mut out: Vec<Chapter>) {
+    let own = child(child(b.doc, "materials"), name)
+    if !own.is_object() { return }
+    let whole = child(child(dress_up(b.doc) catch { Issue { .. } => b.doc.clone() }, "materials"), name)
+    let schema = part(b.root, "materials")
+    let path: Vec<str> = ["materials", name.clone()]
+    let c = Chapter { name: said(name), about: about.clone(), open }
+    b.collect(path, own, whole, schema, keys_of(child(schema, "properties")), "", mut c.all)
+    out.push(move c)
+    b.members(with_key(path, "layers"), child(own, "layers"), child(whole, "layers"), child(child(child(schema, "properties"), "layers"), "items"), "Layer of ${said(name)}", mut out)
+}
+
+/// Who else wears a material: "Material, also on Jug".
+priv fn worn_by(doc: std.json.Value, material: str, name: str) -> str {
+    let all = child(doc, "objects")
+    let others: Vec<str> = []
+    for i in 0..all.len() { if all.at_view(i) is .Some(o) && text(o, .Null, "material") == material && text(o, .Null, "name") != name { others.push(said(text(o, .Null, "name"))) } }
+    if others.is_empty() { "Material" } else { "Material, also on ${counted(others)}" }
+}
+
+/// The path of a track, with the name of a thing where it has a number.
+priv fn named_path(doc: std.json.Value, track: str) -> Vec<str> {
+    let p = split_path(track)
+    if p.len() > 1 && p[0] == "objects" && object_index(doc, p[1]) is .None {
+        let n = std.num.parse_u64(p[1]) ?? std.u64.MAX
+        let names = names_of(doc)
+        if n < names.len() { p[1] = names[n].clone() }
+    }
+    p
+}
+
+/// Puts a key in the place of the setting it is about, so that this can be changed for that moment where it always is.
+pub fn put_key(mut all: Vec<Chapter>, doc: std.json.Value, track: str, key: str) {
+    let p = named_path(doc, track)
+    let of_key: Option<(Vec<str>, str)> = .None
+    for c in all { for d in c.all { if d.path.len() > 2 && d.path[0] == "animate" && d.path[1] == track && d.path[2] == key && d.path[d.path.len() - 1] != "ease" { of_key = .Some(([k.clone() for k in d.path], d.value.clone())) } } }
+    let .Some(found) = of_key else { return }
+    for i in 0..all.len() { for k in 0..all[i].all.len() { if all[i].all[k].moves && all[i].all[k].path == p {
+        all[i].all[k].path = [q.clone() for q in found.0]
+        all[i].all[k].value = found.1.clone()
+        all[i].all[k].moves = false
+        all[i].all[k].set = true
+        all[i].all[k].needed = true
+    } } }
+}
+
+/// What changes over time here, a setting for each key.
+priv fn Book.movement(b: Book, subject: [str], material: str, mut out: Vec<Chapter>) {
+    let c = Chapter { name: "Movement" }
+    let tracks = child(b.doc, "animate")
+    for t in keys_of(tracks) {
+        let p = named_path(b.doc, t)
+        if p.len() < 2 { continue }
+        let named = p[0] == "objects" || p[0] == "lights" || p[0] == "sounds"
+        let mine = p[0] == subject[0] && (!named || p[1] == subject[1]) || p[0] == "materials" && p[1] == material
+        if !mine && !(p[0] == "meshes" && subject[0] == "objects" && p[1] == text(object_of(b.doc, subject[1]), .Null, "shape")) { continue }
+        // What it moves says what its keys are.
+        let like: Option<Setting> = .None
+        for i in 0..out.len() { for k in 0..out[i].all.len() { if out[i].all[k].path == p {
+            out[i].all[k].moves = true
+            let q = out[i].all[k]
+            like = .Some(Setting { path: [], name: q.name.clone(), kind: q.kind.clone(), unit: q.unit.clone(), choices: q.choices.clone(), round: q.round, low: q.low, high: q.high, find: q.find.clone() })
+        } } }
+        let l = like ?? Setting { path: [], name: said(p[p.len() - 1]), kind: "any" }
+        let keys = child(tracks, t)
+        for k in keys_of(keys) {
+            let v = child(keys, k)
+            let path: Vec<str> = ["animate", t.clone(), k.clone()]
+            let has = v.is_object()
+            if has { path.push("value") }
+            let now = if has { child(v, "value") } else { v }
+            let shown = if l.kind == "three" && now.is_array() { tabbed(now, 3) } else if l.kind == "two" && now.is_array() { tabbed(now, 2) } else if l.kind == "color" { hex_of(color(write_field("c", now), .Null, "c")) } else { plainly(now) }
+            c.all.push(Setting { path: move path, name: "${l.name}, $k", kind: l.kind.clone(), value: shown, unit: l.unit.clone(), choices: l.choices.clone(), set: true, needed: true, round: l.round, low: l.low, high: l.high, find: "animate key ${l.find}" })
+            if has && v.get_view("ease") is .Some(e) { c.all.push(Setting { path: ["animate", t.clone(), k.clone(), "ease"], name: "${l.name}, $k, ease", kind: "any", value: plainly(e), set: true, find: "animate key easing curve" }) }
+        }
+    }
+    if c.all.len() > 0 { out.push(move c) }
+}
+
+/// Everything that can be set about a part of the scene: `["objects", "cup"]`, `["lights", "0"]`, `["camera"]`,
+/// `["environment"]`, `["look"]` or `["render"]`. Those that a scene has once come along, to be found from anywhere.
+pub fn details_of(doc: std.json.Value, root: std.json.Value, subject: [str], move can: Abilities) -> Vec<Chapter> {
+    let b = Book { doc: doc.clone(), root: root.clone(), can: move can }
+    let out: Vec<Chapter> = []
+    let material: str = ""
+    if subject[0] == "objects" {
+        let o = object_of(doc, subject[1])
+        b.chapters("objects", subject, o, mut out)
+        material = text(o, .Null, "material")
+        b.material(material, worn_by(doc, material, subject[1]), true, mut out)
+        let mesh = text(o, .Null, "shape")
+        let m = child(child(doc, "meshes"), mesh)
+        if m.is_object() {
+            let schema = part(root, "meshes")
+            let props = child(schema, "properties")
+            let path: Vec<str> = ["meshes", mesh.clone()]
+            let n: u64 = 0
+            let all = child(doc, "objects")
+            for i in 0..all.len() { if all.at_view(i) is .Some(x) && text(x, .Null, "shape") == mesh { n += 1 } }
+            let c = Chapter { name: "Shape", about: if n > 1 { "${said(mesh)}, $n things have it" } else { said(mesh) } }
+            let parts = child(m, "parts")
+            let shapes = child(m, "drawing")
+            b.collect(path, m, .Null, schema, split_path(if parts.is_array() { "detail.clips.morphs" } else if shapes.is_array() { "clips" } else { "file.up" }), "", mut c.all)
+            out.push(move c)
+            b.members(with_key(path, "parts"), parts, .Null, child(child(props, "parts"), "items"), "Part", mut out)
+            b.members(with_key(path, "drawing"), shapes, .Null, child(child(props, "drawing"), "items"), "Drawing", mut out)
+            b.members(with_key(path, "bones"), child(m, "bones"), .Null, child(child(props, "bones"), "additionalProperties"), "Bone of ${said(mesh)}", mut out)
+            // Parts may wear materials of their own.
+            let worn: Vec<str> = []
+            for i in 0..parts.len() { if parts.at_view(i) is .Some(x) { put_once(mut worn, text(x, .Null, "material")) } }
+            for i in 0..shapes.len() { if shapes.at_view(i) is .Some(x) { put_once(mut worn, text(x, .Null, "material")) } }
+            for w in worn { if !w.is_empty() && w != material { b.material(w, "Material", false, mut out) } }
+        }
+        let posed = child(o, "bones")
+        let limbs = keys_of(posed)
+        // A drawing without bones can only be turned as a whole, as any thing can.
+        if b.can.bones.len() <= MOST_BONES && !(is_drawing(m) && child(m, "bones").is_null()) { for n in b.can.bones { put_once(mut limbs, n) } }
+        let schema = child(child(child(part(root, "objects"), "properties"), "bones"), "additionalProperties")
+        for n in limbs {
+            let c = Chapter { name: said(n), about: "Pose", open: false }
+            b.collect(["objects", subject[1].clone(), "bones", n.clone()], child(posed, n), .Null, schema, keys_of(child(schema, "properties")), "", mut c.all)
+            out.push(move c)
+        }
+    } else if subject[0] == "lights" { b.chapters("lights", subject, light_of_name(doc, subject[1]), mut out) } else if subject[0] == "sounds" { b.chapters("sounds", subject, sound_of(doc, subject[1]), mut out) } else if subject[0] == "titles" {
+        let own = child_at(child(doc, "titles"), title_index(doc, subject[1]) ?? 0)
+        b.chapters("titles", subject, own, mut out)
+        // Words and scenes have little in common.
+        let idle: Vec<str> = if text(own, .Null, "text").is_empty() { ["text", "size", "color", "font", "place", "align", "shadow", "way", "by", "arrive"] } else { ["from"] }
+        let kept: Vec<Chapter> = []
+        for c in out {
+            let all: Vec<Setting> = [d.clone() for d in c.all if position_of(idle, d.path[2]) is .None]
+            if all.len() > 0 { kept.push(Chapter { name: c.name.clone(), about: c.about.clone(), open: c.open, elsewhere: c.elsewhere, all: move all }) }
+        }
+        out = move kept
+    } else if subject[0] == "shots" { b.chapters("shots", subject, child_at(child(doc, "shots"), shot_index(doc, subject[1]) ?? 0), mut out) } else { b.chapters(subject[0], subject, child(doc, subject[0]), mut out) }
+    b.movement(subject, material, mut out)
+    for once in ["camera", "environment", "look", "render", "physics"] {
+        if once == subject[0] || part(root, once).is_null() { continue }
+        let n = out.len()
+        b.chapters(once, [once.clone()], child(doc, once), mut out)
+        for i in n..out.len() {
+            out[i].elsewhere = true
+            out[i].about = subject_name([once.clone()], doc)
+        }
+    }
+    move out
+}
+
+/// A light by its name or number.
+priv fn light_of_name(doc: std.json.Value, name: str) -> std.json.Value {
+    let all = child(doc, "lights")
+    let i = item_index(all, name) catch { Issue { .. } => return .Null }
+    if all.at_view(i) is .Some(l) { l.to_owned() } else { .Null }
+}
+
+/// What to call a part of the scene.
+pub fn subject_name(subject: [str], doc: std.json.Value) -> str {
+    if subject[0] == "objects" || subject[0] == "sounds" { return said(subject[1]) }
+    if subject[0] == "shots" {
+        let shot = child_at(child(doc, "shots"), shot_index(doc, subject[1]) ?? 0)
+        let name = text(shot, .Null, "name")
+        let file = text(shot, .Null, "scene")
+        return if !name.is_empty() { said(name) } else if !file.is_empty() { said(scene_name(file)) } else { "Shot ${subject[1]}" }
+    }
+    if subject[0] == "titles" {
+        let t = child_at(child(doc, "titles"), title_index(doc, subject[1]) ?? 0)
+        let words = text(t, .Null, "text")
+        return if words.is_empty() { said(subject[1]) } else { first_words(words) }
+    }
+    if subject[0] == "meshes" { return said(subject[3]) }
+    if subject[0] == "lights" {
+        let l = light_of_name(doc, subject[1])
+        let name = text(l, .Null, "name")
+        if !name.is_empty() { return said(name) }
+        let kind = text(l, .Null, "type")
+        return if kind == "sun" { "Sun" } else if kind == "sphere" { "Round light" } else { "Area light" }
+    }
+    if subject[0] == "environment" { "Sky" } else if subject[0] == "look" { "Look" } else if subject[0] == "render" { "Picture" } else if subject[0] == "physics" { "Physics" } else { "Camera" }
+}
+
+// ---- What someone typed.
+
+const UNITS: [(str, str, f64); 22] = [
+    ("m", "m", 1.0), ("m", "cm", 0.01), ("m", "mm", 0.001), ("m", "km", 1000.0), ("m", "in", 0.0254), ("m", "\"", 0.0254), ("m", "ft", 0.3048), ("m", "'", 0.3048), ("m", "yd", 0.9144),
+    ("°", "°", 1.0), ("°", "deg", 1.0), ("°", "degrees", 1.0), ("°", "rad", 57.29577951308232), ("°", "turns", 360.0), ("°", "turn", 360.0),
+    ("s", "s", 1.0), ("s", "ms", 0.001), ("s", "min", 60.0), ("W", "w", 1.0), ("W", "kw", 1000.0), ("", "%", 0.01), ("", "x", 1.0),
+]
+
+/// The number that someone typed: "30 cm" is 0.3 where metres are wanted, and "0,5" is 0.5.
+pub fn measured_as(typed: str, unit: str) -> Option<f64> {
+    let t = typed.trim().replace(",", ".")
+    let end: u64 = 0
+    while end < t.len() {
+        let c = t.byte(end)
+        let digit = c >= '0' && c <= '9' || c == '.'
+        let sign = (c == '-' || c == '+') && (end == 0 || t.byte(end - 1) | 32 == 'e')
+        let power = c | 32 == 'e' && end > 0 && end + 1 < t.len() && (t.byte(end + 1) == '-' || t.byte(end + 1) == '+' || t.byte(end + 1) >= '0' && t.byte(end + 1) <= '9')
+        if !digit && !sign && !power { break }
+        end += 1
+    }
+    let x = std.num.parse_f64(t[..end]) catch { std.Malformed { .. } => return .None }
+    let rest = std.text.ascii_lower_str(t[end..].trim())
+    if rest.is_empty() { return .Some(x) }
+    for u in UNITS { if u.1 == rest && (u.0 == unit || u.0.is_empty()) { return .Some(tidy(x * u.2, 9)) } }
+    .None
+}
+
+priv fn not_that(s: Setting, typed: str, what: str) -> Issue { Issue { path: s.name.clone(), message: "“$typed” isn't $what" } }
+
+/// What to write for what someone typed, as JSON, or none to leave it out.
+pub fn written_for(s: Setting, typed: str) -> Option<str> fails { Issue } {
+    let t = typed.trim()
+    if t.replace("\t", "").trim().is_empty() {
+        if s.needed { fail Issue { path: s.name.clone(), message: "can't be left out" } }
+        return .None
+    }
+    let a_number = if s.unit == "m" { "a length, such as 30 cm" } else if s.unit == "°" { "an angle" } else if s.unit == "s" { "a time" } else { "a number" }
+    if s.kind == "number" {
+        let .Some(x) = measured_as(t, s.unit) else { fail not_that(s, t, a_number) }
+        return .Some(number(if s.round { std.f64.round(x) } else { x }))
+    }
+    if s.kind == "three" || s.kind == "two" {
+        let out: Vec<f64> = []
+        for p in t.split("\t") {
+            let .Some(x) = measured_as(p, s.unit) else { fail not_that(s, p, a_number) }
+            out.push(x)
+        }
+        return .Some(listed_text(out))
+    }
+    if s.kind == "switch" { return .Some(t) }
+    if s.kind == "part" {
+        if t == "false" { return .None }
+        for x in STARTERS { if x.0 == s.path[s.path.len() - 1] { return .Some(x.1.clone()) } }
+        return .Some("{}")
+    }
+    if s.kind != "any" { return .Some(quote(t)) }
+    let json = parse(t) catch { Issue { .. } => .Null }
+    if !json.is_null() { return .Some(t) }
+    if measured_as(t, s.unit) is .Some(x) && !t.contains(",") { return .Some(number(x)) }
+    let list: Vec<f64> = []
+    for p in t.split(",") { if measured_as(p, s.unit) is .Some(x) { list.push(x) } }
+    if list.len() > 1 && list.len() == t.split(",").len() { return .Some(listed_text(list)) }
+    .Some(quote(t))
+}
+
+/// What a number becomes when someone drags it that many steps.
+pub fn nudged(s: Setting, steps: f64) -> str {
+    let now = measured_as(s.value, s.unit) ?? 0.0
+    // Sizes grow and shrink by a part of what they are, and so never get to nothing.
+    if s.path.len() > 0 && s.path[s.path.len() - 1] == "scale" && now > 0.0 { return number(precise(now * std.f64.exp2(steps / 100.0))) }
+    // A setting with two ends goes from one to the other within a hand's width.
+    let bounded = s.low > -1.0e11 && s.high < 1.0e11 && s.high - s.low <= 400.0
+    let step = if s.unit == "°" { 0.5 } else if bounded { (s.high - s.low) / 200.0 } else { std.f64.max(now.abs(), 0.1) / 100.0 }
+    if s.round { step = std.f64.max(step, if now >= 100.0 { now / 100.0 } else { 0.1 }) }
+    let x = std.f64.clamp(now + steps * step, s.low, s.high)
+    number(if s.round { std.f64.round(x) } else { precise(x) })
+}
+
+/// The changes that give a setting this value, or that leave it out. A material that others wear too gets a copy first, so
+/// that only the thing in hand changes.
+pub fn set_to(scene: str, doc: std.json.Value, subject: [str], s: Setting, new: Option<str>) -> Vec<Change> fails { Issue } {
+    let p = s.path
+    if p[0] == "sounds" && p.len() == 3 && p[2] == "name" { return sound_called_anew(scene, doc, p[1], plain_text(new ?? "\"\""))? }
+    if p[0] == "sounds" && p.len() == 3 && position_of(["file", "make", "hits"], p[2]) is .Some(_) && new is .Some(t) {
+        // It is either of them, and what only the one before could have goes with that.
+        let was = sound_of(doc, p[1])
+        let out: Vec<Change> = [change(p, t)]
+        for k in ["file", "make", "hits"] { if k != p[2] && !child(was, k).is_null() { out.push(Change { path: ["sounds", p[1].clone(), k.clone()], text: .None }) } }
+        let next = parse("{${quote(p[2])}: $t}")?
+        for k in keys_of(was) { if position_of(["name", "file", "make", "hits"], k) is .None && !counts_for(next, k) { out.push(Change { path: ["sounds", p[1].clone(), k.clone()], text: .None }) } }
+        return out
+    }
+    if p[0] == "objects" && p.len() == 3 && p[2] == "name" { return called_anew(scene, doc, p[1], plain_text(new ?? "\"\""))? }
+    if p[0] == "objects" && p.len() == 3 && p[2] == "material" && new is .Some(m) { return dressed_in(doc, p[1], plain_text(m)) }
+    if p[0] == "materials" && p.len() > 2 {
+        let mine = in_material(doc, p[1], p[2..], new)
+        if mine is .None { return [] }
+        let c = mine ?? Change { path: [], text: .None }
+        if subject[0] == "objects" && text(object_of(doc, subject[1]), .Null, "material") == p[1] && others_with(doc, p[1], subject[1]) > 0 {
+            let (name, own) = copy_of_material(scene, doc, subject[1], p[1], [c])?
+            return [change(["materials", name.clone()], own), change(["objects", subject[1].clone(), "material"], quote(name))]
+        }
+        let path: Vec<str> = ["materials", p[1].clone()]
+        for k in c.path { path.push(k.clone()) }
+        return [Change { path: move path, text: c.text.clone() }]
+    }
+    [Change { path: p.clone(), text: new.clone() }]
+}
+
+/// The change within one material. A layer that comes from what the material is `like` gets a place of its own first.
+priv fn in_material(doc: std.json.Value, material: str, path: [str], new: Option<str>) -> Option<Change> {
+    let own = child(child(child(doc, "materials"), material), "layers")
+    if path.len() == 3 && path[0] == "layers" && position_of(listed_names(own), path[1]) is .None {
+        let .Some(t) = new else { return .None }
+        let all: Vec<str> = [if own.at_view(i) is .Some(l) { laid_out(l.to_owned(), 8) } else { "" } for i in 0..own.len()]
+        all.push("{\"name\": ${quote(path[1])}, ${quote(path[2])}: $t}")
+        return .Some(Change { path: ["layers"], text: .Some("[${std.text.join(all, ", ")}]") })
+    }
+    .Some(Change { path: [k.clone() for k in path], text: new.clone() })
+}
+
+/// Gives a sound another name, and its keys too.
+priv fn sound_called_anew(scene: str, doc: std.json.Value, old: str, new: str) -> Vec<Change> fails { Issue } {
+    if new == old { return [] }
+    if new.trim().is_empty() { fail Issue { path: "Name", message: "can't be left out" } }
+    if position_of(sound_names(doc), new) is .Some(_) { fail Issue { path: "Name", message: "there is a ${said(new)} already" } }
+    let out: Vec<Change> = []
+    let tracks = keys_of(child(doc, "animate"))
+    for i in 0..tracks.len() { if tracks[i].starts_with("sounds.$old.") {
+        out.push(Change { path: ["animate", tracks[i].clone()], text: .None })
+        out.push(Change { path: ["animate", "sounds.$new.${tracks[i][old.len() + 8..]}"], text: written_at(scene, ["animate", tracks[i].clone()]), at: .Some(i) })
+    } }
+    out.push(change(["sounds", old.clone(), "name"], quote(new)))
+    out
+}
+
+/// Gives a thing another name, and tells everything that calls it by the old one.
+pub fn called_anew(scene: str, doc: std.json.Value, old: str, new: str) -> Vec<Change> fails { Issue } {
+    if new == old { return [] }
+    if new.trim().is_empty() { fail Issue { path: "Name", message: "can't be left out" } }
+    if position_of(names_of(doc), new) is .Some(_) { fail Issue { path: "Name", message: "there is a ${said(new)} already" } }
+    let out: Vec<Change> = []
+    let all = child(doc, "objects")
+    for i in 0..all.len() {
+        let .Some(o) = all.at_view(i) else { continue }
+        let name = text(o, .Null, "name")
+        let on = text(o, .Null, "on")
+        if on == old || on.starts_with("$old.") { out.push(change(["objects", name.clone(), "on"], quote("$new${on[old.len()..]}"))) }
+        let bones = child(o.to_owned(), "bones")
+        for b in keys_of(bones) { if text(child(bones, b), .Null, "reach") == old { out.push(change(["objects", name.clone(), "bones", b.clone(), "reach"], quote(new))) } }
+    }
+    for x in sound_list(doc) { for f in ["on", "hits"] { if text(x, .Null, f) == old { out.push(change(["sounds", text(x, .Null, "name"), f.clone()], quote(new))) } } }
+    for j in joints_to(doc, old) { out.push(change(["objects", j.0.clone(), "physics", "joints", "${j.1}", "to"], quote(new))) }
+    let camera = child(doc, "camera")
+    if text(camera, .Null, "look_at") == old { out.push(change(["camera", "look_at"], quote(new))) }
+    let frame = child(camera, "frame")
+    if frame.is_array() && frame.encode().contains(quote(old)) { out.push(change(["camera", "frame"], "[${std.text.join([if frame.at_view(i) is .Some(f) { if f.as_str() == .Some(old.clone()) { quote(new) } else { f.encode() } } else { "" } for i in 0..frame.len()], ", ")}]")) }
+    let tracks = child(doc, "animate")
+    let keys = keys_of(tracks)
+    for i in 0..keys.len() {
+        let t = keys[i].clone()
+        let goal = t.ends_with(".look_at") || t.ends_with(".reach")
+        for k in keys_of(child(tracks, t)) {
+            let v = child(child(tracks, t), k)
+            if goal && v.as_str() == .Some(old.clone()) { out.push(change(["animate", t.clone(), k.clone()], quote(new))) }
+            if goal && child(v, "value").as_str() == .Some(old.clone()) { out.push(change(["animate", t.clone(), k.clone(), "value"], quote(new))) }
+        }
+        if t.starts_with("objects.$old.") {
+            let now = edited(scene, out)?.0
+            out.push(Change { path: ["animate", t.clone()], text: .None })
+            out.push(Change { path: ["animate", "objects.$new.${t[old.len() + 9..]}"], text: written_at(now, ["animate", t.clone()]), at: .Some(i) })
+        }
+    }
+    out.push(change(["objects", old.clone(), "name"], quote(new)))
+    out
+}
+
+/// The words for a shell that set the same. None where a name has a dot in it, since those tell the names apart.
+pub fn command_for(file: str, s: Setting) -> Option<str> {
+    for k in s.path { if k.contains(".") { return .None } }
+    let v = written_for(s, s.value) catch { Issue { .. } => return .None }
+    let json = v ?? "null"
+    let plain = plain_text(json)
+    // Words go without quotes, unless they would be read as something else.
+    let raw = if json.starts_with("\"") && (parse(plain) catch { Issue { .. } => .Null }).is_null() && plain != "null" { plain } else { json }
+    .Some("kiln render ${in_shell(file)} --set ${in_shell("${std.text.join(s.path, ".")}=$raw")}")
+}
+
+priv fn in_shell(s: str) -> str {
+    let plain = !s.is_empty()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(c >= '0' && c <= '9' || c | 32 >= 'a' && c | 32 <= 'z' || c == '.' || c == '_' || c == '-' || c == '=' || c == '/' || c == ',') { plain = false }
+    }
+    if plain { s.clone() } else { "'${s.replace("'", "'\\''")}'" }
+}
+
+// ---- As JSON, for a window to show.
+
+pub fn Setting.told(s: Setting) -> str {
+    let labels: Vec<str> = [quote(if c.is_empty() { "None" } else if s.kind == "choice" { if c == "agx" { "AgX" } else if c == "aces" { "ACES" } else { said(c) } } else { c.clone() }) for c in s.choices]
+    let choices = if s.choices.is_empty() { "" } else { ", \"choices\": [${std.text.join([quote(c) for c in s.choices], ", ")}], \"labels\": [${std.text.join(labels, ", ")}]" }
+    "{\"key\": ${quote("[${std.text.join([quote(k) for k in s.path], ",")}]")}, \"name\": ${quote(s.name)}, \"kind\": ${quote(s.kind)}, \"value\": ${quote(s.value)}, \"unit\": ${quote(s.unit)}, \"help\": ${quote(s.help)}, \"set\": ${s.set}, \"needed\": ${s.needed}, \"moves\": ${s.moves}, \"find\": ${quote(std.text.ascii_lower_str("${s.name} ${s.find}"))}$choices}"
+}
+
+pub fn Chapter.told(c: Chapter) -> str { "{\"name\": ${quote(c.name)}, \"about\": ${quote(c.about)}, \"open\": ${c.open}, \"elsewhere\": ${c.elsewhere}, \"rows\": [${std.text.join([s.told() for s in c.all], ", ")}]}" }

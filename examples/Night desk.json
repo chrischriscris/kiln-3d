@@ -1,0 +1,154 @@
+{
+  "render": {"width": 1920, "height": 1200, "samples": 260, "exposure": 1.1},
+  "environment": {"color": "#0b1424", "top_color": "#101f3a", "strength": 1.6},
+  "materials": {
+    "wall": {"like": "plaster", "tint": [0.42, 0.5, 0.52]},
+    "desk": {"like": "walnut"},
+    "enamel": {"color": "#1d5a4c", "roughness": 0.25},
+    "brass": {"color": "#c79a4b", "metallic": 1, "roughness": 0.25},
+    "inside": {"color": "#f3ead8", "roughness": 0.6},
+    "bulb": {"color": "#ffffff", "emission": "#ffc37a", "emission_strength": 170},
+    "white": {
+      "color": "#ebe6db",
+      "roughness": 0.2,
+      "layers": [{"name": "iron spots", "pattern": "speckles", "size": 0.01, "cover": 0.35, "color": "#5a4634", "amount": 0.8}]
+    },
+    "clay": {
+      "color": "#a5694a",
+      "roughness": 0.9,
+      "layers": [{"name": "grit", "pattern": "noise", "size": 0.006, "color": "#7d4a32", "amount": 0.6, "height": 0.0004}]
+    },
+    "red": {"color": "#a63a28", "roughness": 0.8},
+    "ink": {"color": "#22395c", "roughness": 0.8},
+    "ochre": {"color": "#c98f2f", "roughness": 0.8},
+    "paper": {"color": "#ece3cf", "roughness": 0.95}
+  },
+  "meshes": {
+    "mug": {
+      "parts": [
+        {"name": "body", "shape": "cylinder", "size": [0.1, 0.1, 0.12], "round": 0.01},
+        {
+          "name": "handle",
+          "shape": "tube",
+          "points": [[0.045, 0, 0.035], [0.085, 0, 0.03], [0.085, 0, -0.02], [0.045, 0, -0.035]],
+          "radius": 0.008,
+          "blend": 0.014
+        },
+        {
+          "name": "inside",
+          "shape": "cylinder",
+          "op": "cut",
+          "size": [0.088, 0.088, 0.12],
+          "round": 0.012,
+          "position": [0, 0, 0.008],
+          "blend": 0.003
+        },
+        {
+          "name": "foot",
+          "shape": "box",
+          "op": "paint",
+          "material": "clay",
+          "size": [0.2, 0.2, 0.03],
+          "position": [0, 0, -0.06]
+        }
+      ]
+    },
+    "shade": {
+      "parts": [
+        {
+          "name": "cone",
+          "shape": "lathe",
+          "closed": true,
+          "outline": [[0.03, 0.08], [0.034, 0.08], [0.105, -0.05], [0.101, -0.05]]
+        },
+        {"name": "cap", "shape": "cylinder", "size": [0.066, 0.066, 0.03], "round": 0.006, "position": [0, 0, 0.088]}
+      ]
+    },
+    "arm": {
+      "parts": [
+        {"name": "foot", "shape": "cylinder", "size": [0.19, 0.19, 0.022], "round": 0.008, "position": [0, 0, 0.011]},
+        {"name": "low", "shape": "tube", "points": [[0, 0, 0.02], [0.07, 0, 0.27]], "radius": 0.0065, "curve": false},
+        {
+          "name": "high",
+          "shape": "tube",
+          "points": [[0.07, 0, 0.27], [-0.14, 0, 0.43]],
+          "radius": 0.0065,
+          "curve": false
+        },
+        {"name": "joint", "shape": "sphere", "size": [0.03, 0.03, 0.03], "position": [0.07, 0, 0.27]},
+        {"name": "joint 2", "shape": "sphere", "size": [0.026, 0.026, 0.026], "position": [-0.14, 0, 0.43]}
+      ]
+    },
+    "book": {
+      "parts": [
+        {"name": "cover", "shape": "box", "size": [0.24, 0.17, 0.034], "round": 0.003},
+        {
+          "name": "gap",
+          "shape": "box",
+          "op": "cut",
+          "size": [0.24, 0.166, 0.026],
+          "position": [0.006, -0.006, 0],
+          "material": "paper"
+        }
+      ]
+    },
+    "pages": {
+      "parts": [
+        {
+          "name": "left",
+          "shape": "extrude",
+          "outline": [[-0.17, 0.004], [-0.09, 0.017], [-0.01, 0.012], [0, 0], [-0.17, 0]],
+          "height": 0.23,
+          "rotation": [90, 0, 0]
+        },
+        {
+          "name": "right",
+          "shape": "extrude",
+          "outline": [[0.17, 0.004], [0.09, 0.017], [0.01, 0.012], [0, 0], [0.17, 0]],
+          "height": 0.23,
+          "rotation": [90, 0, 0]
+        }
+      ]
+    },
+    "pencil": {"parts": [{"name": "body", "shape": "cylinder", "size": [0.008, 0.008, 0.17], "rotation": [90, 0, 0]}]}
+  },
+  "objects": [
+    {"name": "desk", "shape": "box", "material": "desk", "scale": [2.4, 1, 0.05], "position": [0, 0, -0.025]},
+    {"name": "wall", "shape": "box", "material": "wall", "scale": [6, 0.1, 3], "position": [0, 0.5, 0.6]},
+    {"name": "lamp", "shape": "arm", "material": "brass", "position": [0.27, 0.16, 0]},
+    {"name": "shade", "shape": "shade", "material": "enamel", "position": [0.115, 0.16, 0.41], "rotation": [0, 24, 0]},
+    {"name": "bulb", "shape": "sphere", "material": "bulb", "position": [0.108, 0.16, 0.395], "scale": 0.045},
+    {"name": "book 1", "shape": "book", "material": "red", "position": [-0.33, 0.17, 0.017], "rotation": [0, 0, 8]},
+    {"name": "book 2", "shape": "book", "material": "ink", "position": [-0.325, 0.165, 0.051], "rotation": [0, 0, -3]},
+    {
+      "name": "book 3",
+      "shape": "book",
+      "material": "ochre",
+      "position": [-0.33, 0.175, 0.085],
+      "rotation": [0, 0, 14]
+    },
+    {
+      "name": "mug",
+      "shape": "mug",
+      "material": "white",
+      "anchor": "bottom",
+      "position": [-0.12, 0.02, 0],
+      "rotation": [0, 0, -30]
+    },
+    {"name": "open book", "shape": "pages", "material": "paper", "position": [0.1, -0.1, 0], "rotation": [0, 0, -14]},
+    {
+      "name": "pencil",
+      "shape": "pencil",
+      "material": "ochre",
+      "position": [0.31, -0.09, 0.004],
+      "rotation": [0, 0, 28]
+    }
+  ],
+  "camera": {
+    "position": [-0.12, -1.28, 0.42],
+    "look_at": [-0.01, 0.05, 0.17],
+    "fov": 32,
+    "aperture": 0.006,
+    "focus_distance": 1.3
+  }
+}

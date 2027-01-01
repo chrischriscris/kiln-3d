@@ -1,0 +1,3 @@
+{
+  "compilerOptions": { "target": "ESNext", "module": "Preserve", "moduleResolution": "bundler", "strict": true, "noUncheckedIndexedAccess": true, "noUnusedLocals": true, "noEmit": true, "skipLibCheck": true, "types": ["bun"] }
+}

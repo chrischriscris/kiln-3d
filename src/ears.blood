@@ -1,0 +1,309 @@
+/// Sound in the window: plays it along with the film, shows it under the strip, and lets hands put sounds in, move them,
+/// and make them louder or quieter. What is heard when comes from `sound.blood`.
+namespace kiln
+
+/// What is wanted by `held` of a `SOUND`: a hand comes down on the sound under the strip at moment `x`, goes on, and lets
+/// go. Then another volume, a sound that the words name put in, none of it to be heard, and one picked by its number.
+const GRASP_SOUND: u32 = 0
+const PULL_SOUND: u32 = 1
+const DROP_SOUND: u32 = 2
+const SOUND_VOLUME: u32 = 3
+const ADD_SOUND: u32 = 4
+const MUTE_SOUND: u32 = 5
+const PICK_SOUND: u32 = 6
+
+/// The picture of sound has so many columns.
+const COLUMNS: u64 = 600
+/// What is quieter than this at its loudest can't be picked by its place.
+const SEEN_SOUND: f32 = 0.0005
+/// How long a film with a sound is where nothing moves yet, in seconds.
+const FIRST_FILM: f64 = 5.0
+
+/// One that a hand has: which, what of its `at`, how far from its start the hand is, and where it goes.
+priv struct Grasped { name: str, which: Option<u64>, off: f64, from_: f64, to: f64, before: bool }
+
+/// The sound of the film, as the window has it.
+pub struct Tune {
+    records: Records = Records {}
+    /// The scene that it is of, and whether that had a mistake.
+    of_: str = "-"
+    cost: u64 = 0
+    heard: Vec<f32> = []
+    names: Vec<str> = []
+    /// What each looks like, and then all of it.
+    shapes: Vec<Vec<f32>> = []
+    /// Since when what is playing plays, as in `playing`.
+    since: Option<u64> = .None
+    quiet: bool = false
+    hand: Option<Grasped> = .None
+    told: str = ""
+}
+
+/// The sound that is picked: one is in hand like any other part of the scene.
+pub fn Showing.sound_in_hand(s: Showing) -> str {
+    if s.touch is .Some(_) || s.dial is .Some(_) || s.subject.len() < 2 || s.subject[0] != "sounds" { return "" }
+    if position_of(sound_names(s.plain), s.subject[1]) is .Some(_) { s.subject[1].clone() } else { "" }
+}
+
+pub fn sound_of(doc: std.json.Value, name: str) -> std.json.Value {
+    for x in sound_list(doc) { if text(x, .Null, "name") == name { return x.clone() } }
+    .Null
+}
+
+/// What a sound is, in a word or two.
+pub fn sound_about(x: std.json.Value) -> str {
+    let file = text(x, .Null, "file")
+    if !file.is_empty() { return std.path.file_name(file) ?? file }
+    let who = text(x, .Null, "hits")
+    if !who.is_empty() { return if who == "all" { "Whatever hits something" } else { "${said(who)} hitting things" } }
+    let what = text(x, .Null, "make")
+    if what == "hit" { "Knock" } else { said(what) }
+}
+
+/// Stops what plays.
+pub fn Showing.hush(mut s: Showing) needs { Window } {
+    if s.tune.since is .None { return }
+    s.tune.since = .None
+    Window.sound([], 0)
+}
+
+/// Whether there is anything to hear in it.
+priv fn Showing.is_heard_of(s: Showing) -> bool { if s.film is .Some(r) { has_sound(r) } else { child(s.plain, "sounds").len() > 0 } }
+
+/// Whether it is still to be worked out, and a good time for that.
+pub fn Showing.tune_due(s: Showing, now: u64) -> bool {
+    if s.tune.of_ == s.written || !s.is_heard_of() || !s.job.script.moves || s.trial is .Some(_) || s.falls_on() || s.pull is .Some(_) || s.tune.hand is .Some(_) { return false }
+    s.playing is .Some(_) || now >= s.moved + REST_NANOS && !s.due && (s.finished || s.tune.cost < STRIP_NANOS)
+}
+
+/// Has the sound go along with the picture.
+pub fn Showing.attend_ears(mut s: Showing, now: u64) needs { Ears, Window, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    if !s.is_heard_of() || !s.job.script.moves {
+        s.hush()
+        if s.tune.of_ != "-" { s.tune = Tune { quiet: s.tune.quiet, told: s.tune.told.clone() } }
+        s.tell_lanes()
+        return
+    }
+    if s.tune_due(now) { s.work_out_sound()? }
+    // Things have to have fallen before anyone knows how that sounds.
+    let playing: Option<u64> = if s.tune.quiet || s.tune.of_ != s.written || s.falls_on() || s.tune.heard.is_empty() || !s.seen { .None } else { s.playing }
+    if playing != s.tune.since {
+        if playing is .Some(from_) {
+            let long = s.tune.heard.len() / 2
+            Window.sound(s.tune.heard, ((std.sys.Clock.now() - from_).to_f64() / 1.0e9 * RATE.to_f64()).to_u64() % long)
+            s.tune.since = playing
+        } else { s.hush() }
+    }
+    s.tell_lanes()
+}
+
+priv fn Showing.work_out_sound(mut s: Showing) needs { Ears, Window, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    s.tune.of_ = s.written.clone()
+    s.tune.heard = []
+    s.tune.names = []
+    s.tune.shapes = []
+    let problem: str = try {
+        let m = if s.film is .Some(r) { s.stage.mix_all(r, mut s.tune.records)? } else { s.stage.mix(s.job.script, mut s.tune.records)? }
+        let (x, _) = m.finished(s.tune.records)
+        let part_: Vec<f32> = Vec.filled(m.long * 2, 0.0)
+        for i in 0..m.noises.len() {
+            for k in 0..part_.len() { part_[k] = 0.0 }
+            m.add_up(s.tune.records, 0, .Some(i), mut part_)
+            s.tune.shapes.push(outline_of(part_, COLUMNS))
+            s.tune.names.push(m.noises[i].name.clone())
+        }
+        s.tune.shapes.push(outline_of(x, COLUMNS))
+        s.tune.heard = move x
+        ""
+    } catch { Invalid { issues } => if issues.is_empty() { "can't be heard" } else { issues[0].text() }, _ => ? }
+    if !problem.is_empty() { Window.note(std.bytes.of_str(problem)) }
+    // Figures were posed for other moments, and hands need them as they are in the picture.
+    let time = s.scene_time()
+    let (scene, world, _) = s.stage.moment(s.job, time)?
+    s.scene = move scene
+    s.world = move world
+    s.posed = true
+    s.tune.cost = std.sys.Clock.now() - start
+}
+
+/// When a sound starts, by what the scene says, or with a hand at it.
+priv fn Showing.starts_of(s: Showing, name: str) -> Vec<f64> {
+    let x = sound_of(s.plain, name)
+    if x.get_view("hits") is .Some(_) { return [] }
+    let out = moments_in(child(x, "at"))
+    if s.tune.hand is .Some(h) && h.name == name { if h.which is .Some(i) && i < out.len() { out[i] = h.to } }
+    out
+}
+
+/// Tells the window what there is to hear, and what of it is in hand.
+priv fn Showing.tell_lanes(mut s: Showing) needs { Window } {
+    let names = sound_names(s.plain)
+    let picked = s.sound_in_hand()
+    let json: str = ""
+    let shapes: Vec<u8> = []
+    // The sounds of a film's scenes show too, but one gets at them there.
+    if s.is_heard_of() && s.job.script.moves {
+        let which: i64 = if position_of(names, picked) is .Some(i) { i.to_i64() } else { -1 }
+        let rest: str = ""
+        if which >= 0 {
+            let x = sound_of(s.plain, picked)
+            let keyed_ = !child(child(s.plain, "animate"), "sounds.$picked.volume").is_null() || s.track_at("sounds.$picked.volume") is .Some(_)
+            rest = ", \"name\": ${quote(said(picked))}, \"about\": ${quote(sound_about(x))}, \"starts\": [${std.text.join([number(t) for t in s.starts_of(picked)], ", ")}], \"volume\": ${number(moment_of(x, "volume") ?? 0.0)}, \"keyed\": $keyed_"
+        }
+        // One that is dragged takes its picture along.
+        let shift: i64 = if s.tune.hand is .Some(h) && s.starts_of(h.name).len() == 1 { std.f64.round((h.to - h.from_) / std.f64.max(s.job.script.duration, 1.0e-6) * COLUMNS.to_f64()).to_i64() } else { 0 }
+        json = "{\"names\": [${std.text.join([quote(said(n)) for n in names], ", ")}], \"picked\": $which$rest, \"quiet\": ${s.tune.quiet}, \"ready\": ${s.tune.of_ == s.written}, \"cost\": ${s.tune.cost}, \"shift\": $shift}"
+        if json == s.tune.told { return }
+        // Quiet ones show too.
+        if s.tune.shapes.len() > 0 { for v in s.tune.shapes[s.tune.shapes.len() - 1] { shapes.push(seen_height(v)) } }
+        if position_of(s.tune.names, picked) is .Some(i) { for c in 0..COLUMNS {
+            let k = c.to_i64() - shift
+            shapes.push(if k >= 0 && k < COLUMNS.to_i64() { seen_height(s.tune.shapes[i][k.to_u64()]) } else { 0 })
+        } }
+    }
+    if json == s.tune.told { return }
+    Window.lanes(std.bytes.of_str(json), shapes)
+    s.tune.told = json
+}
+priv fn seen_height(v: f32) -> u8 { (std.f32.sqrt(std.f32.min(v, 1.0)) * 255.0 + 0.5).to_u8() }
+
+/// The sounds at a moment, the loudest first.
+priv fn Showing.sounds_at(s: Showing, t: f64) -> Vec<str> {
+    let c = std.f64.clamp(t / std.f64.max(s.job.script.duration, 1.0e-6) * COLUMNS.to_f64(), 0.0, COLUMNS.to_f64() - 1.0).to_u64()
+    let found: Vec<(f32, u64)> = []
+    for i in 0..s.tune.names.len() {
+        let most: f32 = 0.0
+        // About as wide as a finger.
+        for k in c - std.num.min(c, 5)..std.num.min(c + 6, COLUMNS) { most = std.f32.max(most, s.tune.shapes[i][k]) }
+        if most > SEEN_SOUND { found.push((most, i)) }
+    }
+    found.sort_by { a, b => b.0.cmp(a.0) }
+    let own = sound_names(s.plain)
+    [s.tune.names[f.1].clone() for f in found if position_of(own, s.tune.names[f.1]) is .Some(_)]
+}
+
+priv fn Showing.pick_sound(mut s: Showing, name: str) needs { Window } {
+    if s.touch is .Some(_) { s.let_go() }
+    if s.dial is .Some(_) { s.close_dial() }
+    s.cutter.picked = .None
+    if name != s.sound_in_hand() { s.course.picked = "" }
+    s.subject = if name.is_empty() { ["render"] } else { ["sounds", name.clone()] }
+    s.stir()
+}
+
+/// Lets go of a sound. Gives whether there was one in hand.
+pub fn Showing.drop_sound(mut s: Showing) -> bool needs { Window } {
+    if s.sound_in_hand().is_empty() { return false }
+    s.tune.hand = .None
+    s.pick_sound("")
+    true
+}
+
+pub fn Showing.delete_sound(mut s: Showing, a: Args, now: u64) -> bool needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let name = s.sound_in_hand()
+    if name.is_empty() { return false }
+    let make: Vec<Change> = []
+    let i = position_of(sound_names(s.plain), name) ?? 0
+    for t in keys_of(child(s.plain, "animate")) { if t.starts_with("sounds.$name.") || t.starts_with("sounds.$i.") { make.push(Change { path: ["animate", t.clone()], text: .None }) } }
+    make.push(Change { path: ["sounds", name.clone()], text: .None })
+    if s.make("Delete ${said(name)}", "", make, a, now) {
+        s.pick_sound("")
+        s.settle_time()
+    }
+    true
+}
+
+/// Puts a sound in at the moment that shows, and picks it. `what` is one that Kiln makes, or "hits", or else a file
+/// beside the scene.
+pub fn Showing.put_sound(mut s: Showing, what: str, wanted: str, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let name = free_name(sound_names(s.plain), wanted)
+    let make: Vec<Change> = []
+    if !s.job.script.moves { make.push(change(["render", "duration"], number(FIRST_FILM))) }
+    let own: str = if what == "hits" { "\"hits\": \"all\"" } else {
+        let at = tidy(s.time, 2)
+        "${if position_of(["hit", "click", "pop", "beep", "chime", "whoosh", "riser", "rumble", "wind", "rain"], what) is .Some(_) { "\"make\"" } else { "\"file\"" }}: ${quote(what)}${if at > 0.0 { ", \"at\": ${number(at)}" } else { "" }}"
+    }
+    if what == "hits" && !mentions_physics(s.plain) {
+        Window.note(if s.film is .Some(_) { "What falls is heard in its scene. Double-click a shot to open that" } else { "Nothing falls here yet. Give something physics, in Details" })
+        return
+    }
+    // Under everything else, unless someone wants it louder.
+    let soft = if what == "wind" || what == "rain" || what == "rumble" { ", \"volume\": -18" } else { "" }
+    let entry = "{\"name\": ${quote(name)}, $own$soft}"
+    make.push(if child(s.plain, "sounds").is_array() { change(["sounds", name.clone()], entry) } else { change(["sounds"], "[\n    $entry\n  ]") })
+    if s.make("Add ${said(name)}", "", make, a, now) {
+        s.settle_time()
+        s.pick_sound(name)
+    }
+}
+
+/// Puts a file that can be heard in. A copy goes next to the scene.
+pub fn Showing.put_sound_file(mut s: Showing, file: str, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let leaf = std.path.file_name(file) ?? "sound"
+    let dot = std.bytes.rfind_byte(std.bytes.of_str(leaf), '.') ?? leaf.len()
+    let .Some(copy) = s.bring(file, "Sounds") else { return }
+    let word = std.text.ascii_lower_str(std.text.join(words_of(leaf[..dot].clone()), " "))
+    s.put_sound(copy, if word.is_empty() { "sound" } else { word }, a, now)
+}
+
+/// Does what hands want of the sounds.
+pub fn Showing.attend_sounds(mut s: Showing, e: Deed, words: str, a: Args, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    s.settle_trial(a, now, true)
+    let t = std.f64.clamp(e.x.to_f64(), 0.0, s.job.script.duration)
+    if e.held == GRASP_SOUND {
+        let there = s.sounds_at(t)
+        let was = s.sound_in_hand()
+        let before = position_of(there, was) is .Some(_)
+        if there.is_empty() {
+            // Nothing to take, so it is about the moment.
+            s.tune.hand = .None
+            s.go_to(t, now)
+            return
+        }
+        let name = if before { was } else { there[0].clone() }
+        s.pick_sound(name)
+        let starts = s.starts_of(name)
+        // The last start before the hand is what it has.
+        let which: Option<u64> = .None
+        for i in 0..starts.len() { if which is .None || starts[i] <= t + 0.02 * s.job.script.duration && (starts[which ?? 0] > t || starts[i] > starts[which ?? 0]) { which = .Some(i) } }
+        let at = if which is .Some(i) { starts[i] } else { 0.0 }
+        s.tune.hand = .Some(Grasped { name, which, off: t - at, from_: at, to: at, before })
+    } else if e.held == PULL_SOUND {
+        let playing = s.playing is .Some(_)
+        if s.tune.hand is .None {
+            if !playing { s.go_to(t, now) }
+            return
+        }
+        if s.tune.hand.take() is .Some(h) {
+            let h = move h
+            if h.which is .Some(_) { h.to = tidy(std.f64.clamp(e.x.to_f64() - h.off, 0.0, std.f64.max(s.job.script.duration - 0.01, 0.0)), if s.job.script.duration > 60.0 { 1 } else { 2 }) }
+            s.tune.hand = .Some(move h)
+        }
+    } else if e.held == DROP_SOUND {
+        let .Some(h) = s.tune.hand.take() else { return }
+        if e.dy < 0.5 {
+            // Another tap at the same place is about the next one there.
+            let there = s.sounds_at(t)
+            if h.before && there.len() > 1 { s.pick_sound(there[((position_of(there, h.name) ?? 0) + 1) % there.len()]) }
+            return
+        }
+        let .Some(i) = h.which else {
+            Window.note("${said(h.name)} is heard whenever something hits something")
+            return
+        }
+        if h.to == h.from_ { return }
+        let starts = s.starts_of(h.name)
+        starts[i] = h.to
+        starts.sort()
+        let _ = s.make("Move ${said(h.name)}", "", [change(["sounds", h.name.clone(), "at"], if starts.len() == 1 { number(starts[0]) } else { listed_text(starts) })], a, now)
+    } else if e.held == SOUND_VOLUME {
+        let name = s.sound_in_hand()
+        if name.is_empty() { return }
+        let v = std.f64.round(std.f64.clamp(e.x.to_f64(), -96.0, 24.0))
+        let _ = s.make("Volume of ${said(name)}", "", [Change { path: ["sounds", name.clone(), "volume"], text: if v == 0.0 { .None } else { .Some(number(v)) } }], a, now)
+    } else if e.held == ADD_SOUND { s.put_sound(words, if words == "hits" { "knocks" } else if words == "hit" { "knock" } else { words }, a, now) } else if e.held == MUTE_SOUND { s.tune.quiet = !s.tune.quiet } else if e.held == PICK_SOUND {
+        let names = sound_names(s.plain)
+        if e.x.to_u64() < names.len() { s.pick_sound(names[e.x.to_u64()]) }
+    }
+}

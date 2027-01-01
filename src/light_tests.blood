@@ -1,0 +1,134 @@
+/// Where light comes from, on the real GPU.
+namespace kiln
+
+priv fn light_told(text: str, of: Lit) -> LightReport needs { std.sys.Fs, Gpu, std.sys.Clock, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, GpuError, std.sys.IoError } {
+    let doc = parse(text)?
+    let j = job(text, .Final)?
+    open_gpu()?
+    let st = Stage {}
+    let names = light_names(doc, j.script.at(0.0))
+    st.light_in(mut j, 0.0, of, names)?
+}
+priv fn light_near(a: f64, b: f64, by: f64) needs { std.test.Asserts } { if !((a - b).abs() <= by) { std.test.fail_msg("$a isn't $b") } }
+priv fn light_row(r: LightReport, light: str) -> LightRow {
+    for x in r.lights { if x.light == light { return x.clone() } }
+    LightRow { light: "none", percent: -1.0, straight: -1.0, bounced: -1.0, kept_away: .None, by: [] }
+}
+priv fn light_says(r: LightReport, what: str) -> bool needs { std.test.Asserts } {
+    for x in r.said { if x == what { return true } }
+    std.test.fail_msg("it says: ${std.text.join(r.said, " | ")}")
+    false
+}
+/// A room without a sky. The camera looks along +y, and x goes right.
+priv fn lit_room(lights: str, objects: str, more: str) -> str {
+    "{\"render\": {\"width\": 48, \"height\": 32, \"samples\": 2048, \"denoise\": false, \"adaptive\": false, \"exposure\": 0, \"tonemap\": \"standard\"$more}, \"environment\": {\"color\": [0,0,0]}, \"camera\": {\"position\": [0, -6, 3], \"look_at\": [0, 0, 0.6], \"fov\": 45}, \"materials\": {\"grey\": {\"color\": [0.5, 0.5, 0.5], \"roughness\": 1}, \"black\": {\"color\": [0.02, 0.02, 0.02], \"roughness\": 1}, \"glass\": {\"transmission\": 1, \"roughness\": 0}, \"chrome\": {\"metallic\": 1, \"roughness\": 0.02}, \"glow\": {\"color\": [0,0,0], \"emission_strength\": 4}}, \"lights\": [$lights], \"objects\": [{\"name\": \"floor\", \"shape\": \"plane\", \"material\": \"grey\", \"scale\": 12}$objects]}"
+}
+const OVERHEAD: str = "{\"name\": \"key\", \"type\": \"area\", \"position\": [0, 0, 4], \"look_at\": [0, 0, 0], \"size\": [1, 1], \"power\": 300}"
+const LIT_CUBE: str = ", {\"name\": \"cube\", \"shape\": \"box\", \"material\": \"grey\", \"position\": [0, 0, 0.5]}"
+
+test "light: all of it together is what the picture shows" {
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let glowing = ", {\"name\": \"tube\", \"shape\": \"box\", \"material\": \"glow\", \"position\": [1.6, 0.5, 1], \"scale\": [0.1, 0.1, 1.5]}, {\"name\": \"ball\", \"shape\": \"sphere\", \"material\": \"glass\", \"position\": [-1.3, 0, 0.5]}, {\"name\": \"bead\", \"shape\": \"sphere\", \"material\": \"chrome\", \"position\": [1, -1.2, 0.4], \"scale\": 0.8}"
+        for text in [
+            lit_room("$OVERHEAD, {\"type\": \"sun\", \"power\": 1, \"direction\": [-1, 1, -1]}", "$LIT_CUBE$glowing", "")
+            lit_room(OVERHEAD, "$LIT_CUBE$glowing", "").replace("\"color\": [0,0,0]}, \"camera\"", "\"sky\": {\"sun_height\": 20}}, \"camera\"")
+        ] {
+            let j = job(text, .Final)?
+            open_gpu()?
+            let st = Stage {}
+            let film = st.take(j, 0.0)?.film
+            let sum: f64 = 0.0
+            for i in 0u64..48 * 32 { sum += luminance(v3(film[i * 4], film[i * 4 + 1], film[i * 4 + 2])).to_f64() }
+            let r = light_told(text, .Whole)?
+            light_near(r.amount / (sum / (48.0 * 32.0)), 1.0, 0.02)
+            let all: f64 = 0.0
+            for x in r.lights { all += x.percent }
+            light_near(all, 100.0, 1.6)
+            // One pixel of the floor, and one of the cube.
+            for at in [(8u32, 25u32), (24u32, 14u32)] {
+                let i = (at.1 * 48 + at.0).to_u64() * 4
+                let one = light_told(text, .Pixel { x: at.0, y: at.1 })?
+                light_near(one.amount / luminance(v3(film[i], film[i + 1], film[i + 2])).to_f64(), 1.0, 0.04)
+            }
+        }
+    }
+}
+
+test "light: what is in the way has a name" {
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let roof = ", {\"name\": \"roof\", \"shape\": \"box\", \"material\": \"grey\", \"position\": [0, 0, 2.5], \"scale\": [3, 3, 0.1]}"
+        let r = light_told(lit_room("$OVERHEAD, {\"name\": \"fill\", \"type\": \"sphere\", \"position\": [-4, -4, 3], \"power\": 20}", "$LIT_CUBE$roof", ""), .Thing { name: "cube" })?
+        assert r.object == .Some("cube") && light_row(r, "key").kept_away == .Some(100.0) && light_row(r, "key").by == ["roof"]
+        assert light_says(r, "roof keeps away 100% of the light from key")
+        assert r.lights[0].light == "fill" && light_row(r, "fill").percent > 60.0
+        // Without the roof nothing is.
+        let free = light_told(lit_room(OVERHEAD, LIT_CUBE, ""), .Thing { name: "cube" })?
+        assert light_row(free, "key").kept_away is .None && free.lights.len() == 1 && light_says(free, "all of its light is from key")
+        light_near(free.reflects ?? 0.0, 50.0, 0.1)
+    }
+}
+
+test "light: which way things and lamps face" {
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let behind = "{\"name\": \"back\", \"type\": \"area\", \"position\": [0, 6, 0.8], \"look_at\": [0, 0, 0.8], \"power\": 200}, {\"name\": \"lost\", \"type\": \"area\", \"position\": [0, -7, 5], \"look_at\": [0, -20, 9], \"power\": 200}"
+        let sheet = "{\"name\": \"card\", \"shape\": \"plane\", \"material\": \"grey\", \"rotation\": [90, 0, 0], \"position\": [0, 0, 1.5], \"scale\": 2}"
+        let r = light_told(lit_room(behind, ", $sheet", "").replace("{\"name\": \"floor\", \"shape\": \"plane\", \"material\": \"grey\", \"scale\": 12}, ", ""), .Thing { name: "card" })?
+        assert light_says(r, "card has its back to back") && light_says(r, "lost points elsewhere") && light_says(r, "no light comes from card")
+        assert r.stops is .None && light_row(r, "back").percent == 0.0 && light_row(r, "lost").percent == 0.0
+    }
+}
+
+test "light: what it came off, and what is dark by itself" {
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        // Only the wall sees the lamp, and lights the cube.
+        let shaded = ", {\"name\": \"shield\", \"shape\": \"box\", \"material\": \"black\", \"position\": [1, -0.5, 1], \"scale\": [0.05, 5, 6]}, {\"name\": \"wall\", \"shape\": \"box\", \"material\": \"grey\", \"position\": [0, 3.5, 2], \"scale\": [8, 0.1, 4]}, {\"name\": \"coal\", \"shape\": \"box\", \"material\": \"black\", \"position\": [-1.5, 0, 0.5]}"
+        let text = lit_room("{\"name\": \"spot\", \"type\": \"area\", \"position\": [3, 2, 2], \"look_at\": [0, 3.5, 1.5], \"size\": [0.3, 0.3], \"power\": 200}", "$LIT_CUBE$shaded", "")
+        let r = light_told(text, .Thing { name: "cube" })?
+        assert light_row(r, "spot").bounced > 95.0 && r.bounced_off.len() > 1 && (r.bounced_off[0].object == "floor" || r.bounced_off[0].object == "wall")
+        let coal = light_told(text, .Thing { name: "coal" })?
+        assert coal.reflects == .Some(2.0) && light_says(coal, "coal is dark by itself: it sends back only 2% of the light on it")
+        // What isn't there, and what can't be seen.
+        let why = try {
+            let _ = light_told(text, .Thing { name: "cuba" })?
+            ""
+        } catch {
+            Usage { message } => message.clone()
+            _ => "something else"
+        }
+        assert why == "there is no object called \"cuba\"; did you mean \"cube\"?"
+    }
+}
+
+test "light: glass and chrome show what is around them" {
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let r = light_told(lit_room(OVERHEAD, ", {\"name\": \"ball\", \"shape\": \"sphere\", \"material\": \"glass\", \"position\": [0, 0, 0.6]}, {\"name\": \"bead\", \"shape\": \"sphere\", \"material\": \"chrome\", \"position\": [1.5, 0, 0.5]}", ""), .Thing { name: "ball" })?
+        assert light_says(r, "ball is see-through, so it shows what is behind and around it: mostly floor") && r.reflects is .None
+        let one = light_told(lit_room(OVERHEAD, ", {\"name\": \"bead\", \"shape\": \"sphere\", \"material\": \"chrome\", \"position\": [0, 0, 0.6]}", ""), .Thing { name: "bead" })?
+        assert light_says(one, "bead is shiny metal, so it shows what is around it: mostly floor")
+    }
+}
+
+test "light: the card of a thing says where its light comes from, until something changes" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-light-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(folder)?
+        defer std.sys.Fs.remove_tree(folder)?
+        let path = "$folder/s.json"
+        write_down(path, TABLE)?
+        let a = Args { words: ["window", path.clone()] }
+        let s = started(a)?
+        let _ = s.step(1)?
+        s.take("cup")
+        let i = s.touched() ?? 99
+        assert s.card_of(i).contains("\"name\": \"Check Light\"") && s.card_of(i).contains("\"note\": \"\"")
+        s.handle(Deed { kind: SET, held: ROW_LIT, x: 1.0, dy: 1.0 }, a, SECOND)?
+        let told = s.card_of(i)
+        assert told.contains("\"note\": \"Cup is") && told.contains("All of its light is from sky")
+        // Once more puts it away.
+        s.handle(Deed { kind: SET, held: ROW_LIT, x: 1.0, dy: 1.0 }, a, 2 * SECOND)?
+        assert s.card_of(i).contains("\"note\": \"\"")
+        s.handle(Deed { kind: SET, held: ROW_LIT, x: 1.0, dy: 1.0 }, a, 3 * SECOND)?
+        s.handle(Deed { kind: DUPLICATE }, a, 4 * SECOND)?
+        assert !s.card_of(i).contains("All of its light")
+    }
+}

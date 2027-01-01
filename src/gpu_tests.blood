@@ -1,0 +1,402 @@
+/// These run on the real GPU.
+namespace kiln
+
+priv fn prepare(text: str) -> (Stage, World, Params) needs { Gpu, std.sys.Fs, std.tasks.Tasks } fails { Issue, Invalid, BadMesh, std.sys.IoError, GpuError } {
+    let s = load(parse(text)?, ".")?
+    let st = Stage {}
+    let w = st.pose(s)?
+    open_gpu()?
+    st.send(w)?
+    let p = w.params(s, w.view(s.camera, s.render.width.to_f32() / s.render.height.to_f32(), .None), s.render.width, s.render.height)
+    (move st, move w, p)
+}
+
+const JUMBLE: str = r##"{"render": {"width": 48, "height": 32}, "materials": {"m": {}}, "camera": {"position": [3, -6, 2], "look_at": [0, 0, 0.5]}, "objects": [
+    {"name": "f", "shape": "plane", "material": "m", "scale": 6}, {"name": "b", "shape": "box", "material": "m", "rotation": [20, 30, 40], "scale": [1, 2, 0.5], "repeat": {"count": [3, 3, 2], "spacing": [1.3, 1.1, 1]}},
+    {"name": "s", "shape": "sphere", "material": "m", "position": [0.3, -1.5, 0.7], "scale": [0.5, 1, -1.5]}]}"##
+
+test "tracing finds the same nearest object as testing every triangle" {
+    provide { std.sys.MemFs, Gpu, std.tasks.PoolTasks } {
+        let (st, w, p) = prepare(JUMBLE)?
+        let got = look(p)?
+        let hits: u64 = 0
+        for y in 0u64..32 {
+            for x in 0u64..48 {
+                let nx = (x.to_f32() + 0.5) / 48.0 * 2.0 - 1.0
+                let ny = 1.0 - (y.to_f32() + 0.5) / 32.0 * 2.0
+                let d = p.cam_fwd.add(p.cam_right.scale(nx)).add(p.cam_up.scale(ny)).normalize_or_zero()
+                let best = std.f32.INFINITY
+                let object = NOTHING
+                for i in w.instances {
+                    // Instances of one mesh share its triangles, which the root's bounds don't tell apart, so ask the object.
+                    let range: (u64, u64) = if i.object == 0 { (0, 2) } else if i.object == 1 { (2, 14) } else { (14, st.geometry.tris.len()) }
+                    let o = i.to_object.transform_point3(p.cam_pos)
+                    let v = i.to_object.transform_vector3(d)
+                    for k in range.0..range.1 {
+                        let t = st.geometry.tris[k]
+                        let q = v.cross(t.e2)
+                        let det = 1.0 / t.e1.dot(q)
+                        let s = o.sub(t.v0)
+                        let u = s.dot(q) * det
+                        let r = s.cross(t.e1)
+                        let b = v.dot(r) * det
+                        let dist = t.e2.dot(r) * det
+                        if u >= 0.0 && b >= 0.0 && u + b <= 1.0 && dist > 0.0 && dist < best {
+                            best = dist
+                            object = i.object
+                        }
+                    }
+                }
+                let f = got[y * 48 + x]
+                assert f.object == object
+                if object != NOTHING {
+                    hits += 1
+                    assert (f.p.sub(p.cam_pos).length() - best).abs() < 0.001 * best
+                }
+            }
+        }
+        assert hits > 500
+    }
+}
+
+test "an image doesn't depend on how its samples are batched" {
+    provide { std.sys.MemFs, Gpu, std.tasks.PoolTasks } {
+        let (_, _, p) = prepare(JUMBLE)?
+        let err: [u8; 64] = [0; 64]
+        let films: Vec<Vec<f32>> = []
+        for step in [7u64, 64, 1000] {
+            assert Gpu.begin(48, 32) == 0
+            let e = effort(48, 32)
+            // Tiles of several units each, one with many.
+            e.even(40)
+            e.quota[7] = 300
+            let units = e.units(0, 1)
+            let rays: Vec<u32> = Vec.filled(units.len() * 2, 0)
+            let at: u64 = 0
+            while at < units.len() {
+                let stop = std.num.min(at + step, units.len())
+                assert Gpu.samples(p, units[at..stop], mut rays[at * 2..stop * 2], mut err) == 0
+                at = stop
+            }
+            let f: Vec<f32> = Vec.filled(48 * 32 * 4, 0.0)
+            Gpu.film(mut f)
+            films.push(move f)
+        }
+        assert films[0] == films[1]
+        assert films[0] == films[2]
+    }
+}
+
+priv fn job(text: str, quality: Quality) -> Job needs { std.sys.Fs, std.tasks.Tasks } fails { Issue, Invalid } {
+    let l = Library {}
+    let script = open_script(parse(text)?, ".", mut l)?
+    let r = script.at(0.0).render
+    Job { script: move script, framing: .None, width: r.width, height: r.height, quality }
+}
+
+/// Average brightness of a white ball in a white world. Anything but 1 means light is lost or made up.
+priv fn furnace(material: str) -> f32 needs { Gpu, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Issue, Invalid, BadMesh, std.sys.IoError, GpuError } {
+    let j = job("{\"render\": {\"width\": 32, \"height\": 32, \"samples\": 1024, \"denoise\": false, \"max_bounces\": 64, \"clamp_indirect\": 0}, \"environment\": {\"color\": [1,1,1]}, \"materials\": {\"m\": $material}, \"objects\": [{\"name\": \"a\", \"shape\": \"sphere\", \"material\": \"m\"}], \"camera\": {\"position\": [0, -1.4, 0], \"look_at\": [0, 0, 0], \"fov\": 25}}", .Final)?
+    open_gpu()?
+    let st = Stage {}
+    let r = st.take(j, 0.0)?
+    let sum: f64 = 0.0
+    for i in 0..r.film.len() { if i % 4 != 3 { sum += r.film[i].to_f64() } }
+    (sum / (32.0 * 32.0 * 3.0)).to_f32()
+}
+
+test "white materials neither lose light nor make it up" {
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        for m in ["\"roughness\": 0", "\"roughness\": 0.3", "\"roughness\": 0.6", "\"roughness\": 1", "\"roughness\": 1, \"ior\": 1"] {
+            for kind in ["", ", \"metallic\": 1", ", \"transmission\": 1"] {
+                if m.contains("ior") && kind.len() > 0 { continue }
+                let got = furnace("{\"color\": [1,1,1], $m$kind}")?
+                if (got - 1.0).abs() > 0.015 { std.test.fail_msg("$m$kind gives $got") }
+            }
+        }
+    }
+}
+
+/// A ball in even light, which shows how much each slant of it gives back.
+priv fn cloth_ball(sheen: str) -> str {
+    r##"{"render": {"width": 64, "height": 64, "samples": 256, "denoise": false}, "environment": {"color": [1,1,1], "top_color": [1,1,1], "strength": 1},
+        "materials": {"m": {"color": [0.04, 0.09, 0.16], "roughness": 1, "ior": 1, "sheen": SHEEN}}, "objects": [{"name": "a", "shape": "sphere", "material": "m"}], "camera": {"position": [0, -10, 0], "look_at": [0, 0, 0], "fov": 5.8}}"##.replace("SHEEN", sheen)
+}
+
+/// The red of one pixel on the middle row of such a ball.
+priv fn red_across(p: Picture, x: u64) -> f32 { p.film[(32 * 64 + x) * 4] }
+
+test "soft cloth is paler where it is seen from the side, and nowhere brighter than white" {
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        open_gpu()?
+        let st = Stage {}
+        let (plain, soft) = (st.take(job(cloth_ball("0"), .Final)?, 0.0)?, st.take(job(cloth_ball("1"), .Final)?, 0.0)?)
+        assert (red_across(soft, 32) / red_across(plain, 32) - 1.0).abs() < 0.05
+        assert red_across(soft, 3) > red_across(plain, 3) * 2.0 && red_across(soft, 3) < 0.21
+        assert (furnace("{\"color\": [1,1,1], \"roughness\": 1, \"sheen\": 1}")? - 1.0).abs() < 0.015
+    }
+}
+
+test "lights don't show up in the picture or cast shadows" {
+    provide { std.sys.MemFs, Gpu, std.tasks.PoolTasks } {
+        let (_, _, p) = prepare(r##"{"render": {"width": 8, "height": 8}, "materials": {"m": {}}, "objects": [{"name": "a", "shape": "box", "material": "m"}],
+            "lights": [{"type": "sphere", "position": [0, -3, 0], "radius": 1}], "camera": {"position": [0, -9, 0], "look_at": [0, 0, 0], "fov": 5}}"##)?
+        for f in look(p)? { assert f.object == 0 }
+    }
+}
+
+priv fn off_by(a: Picture, b: Picture) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..a.film.len() { if i % 4 != 3 { sum += (a.film[i] - b.film[i]).abs().to_f64() } }
+    sum / a.film.len().to_f64()
+}
+
+priv fn brightness(a: Picture) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..a.film.len() { if i % 4 != 3 { sum += a.film[i].to_f64() } }
+    sum / a.film.len().to_f64()
+}
+
+priv fn lit(options: str) -> str {
+    "{\"render\": {\"width\": 96, \"height\": 64, $options}, \"environment\": {\"strength\": 0.1}, \"materials\": {\"m\": {}, \"g\": {\"transmission\": 1}}, \"objects\": [{\"name\": \"f\", \"shape\": \"plane\", \"material\": \"m\", \"scale\": 6}, {\"name\": \"a\", \"shape\": \"box\", \"material\": \"m\", \"anchor\": \"bottom\"}, {\"name\": \"b\", \"shape\": \"sphere\", \"material\": \"g\", \"position\": [1.2, 0, 0.5]}], \"lights\": [{\"type\": \"area\", \"position\": [1, -2, 3], \"size\": [2, 2]}]}"
+}
+
+test "denoising gets closer to the clean image and keeps its brightness" {
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        open_gpu()?
+        let st = Stage {}
+        let clean = st.take(job(lit("\"samples\": 4096, \"denoise\": false"), .Final)?, 0.0)?
+        for n in ["8", "64"] {
+            let rough = st.take(job(lit("\"samples\": $n, \"denoise\": false"), .Final)?, 0.0)?
+            let smooth = st.take(job(lit("\"samples\": $n"), .Final)?, 0.0)?
+            assert off_by(smooth, clean) < off_by(rough, clean) * 0.7
+            assert (brightness(smooth) / brightness(clean) - 1.0).abs() < 0.02
+        }
+    }
+}
+
+test "motion blur smears what moves, and repeats exactly" {
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        open_gpu()?
+        let text = r##"{"render": {"width": 120, "height": 40, "samples": 64, "fps": 10, "shutter": 1, "denoise": false}, "environment": {"strength": 0}, "materials": {"m": {"color": [0,0,0], "ior": 1, "emission_strength": 1}},
+            "objects": [{"name": "a", "shape": "box", "material": "m"}], "camera": {"position": [0, -10, 0], "look_at": [0, 0, 0], "fov": 20},
+            "animate": {"objects.a.position": {"0s": [-5, 0, 0], "1s": {"value": [5, 0, 0], "ease": "linear"}}}}"##
+        let st = Stage {}
+        let a = st.take(job(text, .Final)?, 0.5)?
+        // A 1 m box crossing 1 m while the shutter is open covers 2 m, half lit on average.
+        let wide: u64 = 0
+        let sum: f32 = 0.0
+        for x in 0u64..120 {
+            let l = a.film[(20 * 120 + x) * 4]
+            sum += l
+            if l > 0.0 { wide += 1 }
+        }
+        assert (sum / wide.to_f32() - 0.5).abs() < 0.05
+        let still = st.take(job(text.replace("\"shutter\": 1", "\"shutter\": 0"), .Final)?, 0.5)?
+        let edge = 0u64
+        for x in 0u64..120 { if still.film[(20 * 120 + x) * 4] > 0.0 { edge += 1 } }
+        assert wide > edge * 17 / 10 && wide < edge * 23 / 10
+        assert st.take(job(text, .Final)?, 0.5)?.film == a.film
+    }
+}
+
+test "the solid view needs no light" {
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        open_gpu()?
+        let st = Stage {}
+        let p = st.take(job(JUMBLE.replace("\"materials\"", "\"environment\": {\"strength\": 0}, \"materials\""), .Solid)?, 0.0)?
+        assert brightness(p) > 0.1
+    }
+}
+
+test "a film replaces the old one only when it is done" {
+    provide { std.sys.SystemFs, Gpu, Movie } {
+        let path = "/tmp/kiln-test-film.mp4"
+        std.sys.Fs.write(path, [1, 2, 3])?
+        let err: [u8; 256] = [0; 256]
+        assert Movie.open(std.bytes.of_str(path), 64, 48, 24.0, mut err) == 0
+        for i in 0u8..5 { assert Movie.frame(Vec.filled(64 * 48 * 4, i * 40), mut err) == 0 }
+        assert std.sys.Fs.read(path)?.len() == 3
+        assert Movie.close(mut err) == 0
+        assert std.sys.Fs.read(path)?.len() > 500
+        assert !(std.sys.Fs.exists("$path.part")?)
+        std.sys.Fs.remove(path)?
+    }
+}
+
+test "what is out of frame is reported as such, with a direction" {
+    provide { std.sys.MemFs, Gpu, std.tasks.PoolTasks } {
+        let (st, w, p) = prepare(r##"{"render": {"width": 64, "height": 64}, "materials": {"m": {}}, "objects": [{"name": "a", "shape": "box", "material": "m"}, {"name": "l", "shape": "box", "material": "m", "position": [-9, 0, 0]},
+            {"name": "u", "shape": "box", "material": "m", "position": [0, 0, 9]}, {"name": "k", "shape": "box", "material": "m", "position": [0, -20, 0]}, {"name": "h", "shape": "box", "material": "m", "position": [0, 3, 0], "scale": 0.5}],
+            "camera": {"position": [0, -8, 0], "look_at": [0, 0, 0]}}"##)?
+        let s = load(parse(JUMBLE)?, ".")?
+        s.objects = [Object { name: o.name.clone(), shape: .Box, material: 0, position: o.bounds.min, bottom: false, rotation: math.Quat.IDENTITY, scale: math.Vec3.ONE, shading: .Auto, count: [1, 1, 1], spacing: math.Vec3.ZERO, clip: "", clip_start: 0.0, clip_speed: 1.0, clip_loop: true, blend: [], bones: [] } for o in w.things]
+        let warnings: Vec<str> = []
+        let (all, _) = objects_report(w, s, p, look(p)?, mut warnings)
+        assert all[0].status == "visible"
+        assert all[1].direction == .Some("left")
+        assert all[2].direction == .Some("above")
+        assert all[3].direction == .Some("behind the camera")
+        assert all[4].status == "hidden" && all[4].hidden_by == .Some("a")
+        assert st.geometry.tris.len() > 0
+    }
+}
+
+test "shortcuts lead to the same picture" {
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        open_gpu()?
+        let r = device([])
+        let ways = r.ways()
+        ways.push(Way { without: "all", flags: 0 })
+        let j = job(JUMBLE, .Final)?
+        for i in 0..ways.len() {
+            Gpu.take_shortcuts(ways[i].flags)
+            let st = Stage {}
+            ways[i].pixels = st.take(j, 0.0)?.pixels.clone()
+            let (same, off, _) = difference_of(ways[0].pixels, ways[i].pixels)
+            assert same > 0.95
+            assert off < 0.01
+        }
+        assert ways.len() > 2
+        assert difference_of([9, 9, 9, 255, 0, 0, 0, 255], [9, 9, 9, 255, 0, 7, 0, 255]) == (0.5, 0.5, 7)
+    }
+}
+
+test "shortcuts are left out by name" {
+    assert read_without("all")?.len() == SHORTCUTS.len()
+    assert read_without("slim-kernels")? == ["slim-kernels"]
+    assert (try { read_without("slim")?.len() } catch { Usage { .. } => 99 }) == 99
+}
+
+/// A room lit only by way of its ceiling, with a ball that passes by and a box that pops up: hard light, few samples.
+const ROOM: str = r##"{"render": {"width": 96, "height": 64, "samples": 8, "exposure": 0, "fps": 24}, "environment": {"strength": 0},
+    "materials": {"wall": {"color": [0.8, 0.8, 0.75]}, "red": {"color": [0.8, 0.1, 0.1], "roughness": 0.3}, "steel": {"metallic": 1, "roughness": 0}},
+    "objects": [{"name": "floor", "shape": "box", "material": "wall", "position": [0, 0, -0.05], "scale": [4, 4, 0.1]}, {"name": "top", "shape": "box", "material": "wall", "position": [0, 0, 3.05], "scale": [4, 4, 0.1]},
+        {"name": "back", "shape": "box", "material": "wall", "position": [0, 2, 1.5], "scale": [4, 0.1, 3]}, {"name": "left", "shape": "box", "material": "red", "position": [-2, 0, 1.5], "scale": [0.1, 4, 3]},
+        {"name": "right", "shape": "box", "material": "wall", "position": [2, 0, 1.5], "scale": [0.1, 4, 3]}, {"name": "ball", "shape": "sphere", "material": "red", "position": [-1, 0, 0.5]},
+        {"name": "mirror", "shape": "sphere", "material": "steel", "position": [1, 1, 0.5]}, {"name": "flag", "shape": "box", "material": "wall", "position": [0, 1, 0.4], "scale": 0.5}],
+    "lights": [{"type": "area", "position": [0, 0, 1.8], "look_at": [0, 0, 3], "size": [0.5, 0.5], "power": 200}],
+    "camera": {"position": [0, -5, 1.5], "look_at": [0, 0, 1.3], "fov": 45},
+    "animate": {"camera.position": {"0s": [-1, -5, 1.5], "1s": {"value": [1, -5, 1.5], "ease": "linear"}}, "objects.ball.position": {"0s": [-1.2, 0, 0.5], "1s": {"value": [1.2, 0, 0.5], "ease": "linear"}}, "objects.flag.scale": {"0s": 0, "0.2s": 0, "0.21s": 0.5}}}"##
+
+/// How far apart two pictures are, in steps of 255.
+priv fn picture_error(a: [u8], b: [u8]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..a.len() { sum += (a[i].to_f64() - b[i].to_f64()) * (a[i].to_f64() - b[i].to_f64()) }
+    std.f64.sqrt(sum / (a.len() / 4 * 3).to_f64())
+}
+
+test "films that remember earlier frames come closer to the truth" {
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        open_gpu()?
+        let truth = job(ROOM.replace("\"samples\": 8", "\"samples\": 2048, \"denoise\": false"), .Final)?
+        let j = job(ROOM, .Final)?
+        let ends: Vec<Vec<u8>> = []
+        let names: Vec<str> = []
+        for without in [["metalfx"], [""], [""]] {
+            open_gpu_without(without)?
+            let st = Stage {}
+            let last: Vec<u8> = []
+            for i in 0u64..10 {
+                j.frame = .Some(i)
+                let p = st.take(j, i.to_f64() / 24.0)?
+                last = p.pixels.clone()
+                if i == 9 { names.push(p.denoiser.clone()) }
+            }
+            ends.push(move last)
+        }
+        assert names[0] == "own"
+        // The same every time.
+        assert ends[1] == ends[2]
+        if Gpu.shortcuts() & METALFX == 0 {
+            assert names[1] == "own" && ends[0] == ends[1]
+            return
+        }
+        assert names[1] == "metalfx"
+        let st = Stage {}
+        let right = st.take(truth, 9.0 / 24.0)?.pixels.clone()
+        // One seed alone may be lucky or not by a tenth.
+        let (own, theirs) = (picture_error(ends[0], right), picture_error(ends[1], right))
+        for seed in 1..3 {
+            let k = job(ROOM.replace("\"samples\": 8", "\"samples\": 8, \"seed\": $seed"), .Final)?
+            for way in 0..2 {
+                open_gpu_without([if way == 0 { "metalfx" } else { "" }])?
+                let st = Stage {}
+                let last: Vec<u8> = []
+                for i in 0u64..10 {
+                    k.frame = .Some(i)
+                    last = st.take(k, i.to_f64() / 24.0)?.pixels.clone()
+                }
+                if way == 0 { own += picture_error(last, right) } else { theirs += picture_error(last, right) }
+            }
+        }
+        assert theirs < 0.85 * own
+    }
+}
+
+test "a denoiser that doesn't work is only a warning" {
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        open_gpu()?
+        let j = job(ROOM, .Final)?
+        let st = Stage {}
+        let right = st.take(j, 0.0)?
+        assert right.denoiser == "own" && Gpu.shortcuts() & OIDN == 0
+        Gpu.denoiser(b"/nowhere/libOpenImageDenoise.so")
+        open_gpu()?
+        assert Gpu.shortcuts() & OIDN != 0
+        let p = st.take(j, 0.0)?
+        assert p.denoiser == "own" && p.pixels == right.pixels
+        let warnings: Vec<str> = []
+        device_warning(mut warnings)
+        assert std.text.join(warnings, "").contains("Intel's denoiser is here but doesn't work, so Kiln's own did it: ")
+        Gpu.denoiser([])
+        open_gpu()?
+        warnings.clear()
+        device_warning(mut warnings)
+        assert !std.text.join(warnings, "").contains("Intel")
+    }
+}
+
+test "a film of any size gets a denoiser" {
+    provide { std.sys.MemFs, Gpu, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        open_gpu()?
+        for size in [(1u32, 1u32), (100, 3), (15, 40), (16, 16), (17, 90)] {
+            let j = job(ROOM, .Draft)?
+            j.width = size.0
+            j.height = size.1
+            let st = Stage {}
+            for i in 0u64..2 {
+                j.frame = .Some(i)
+                assert st.take(j, i.to_f64() / 24.0)?.denoiser != "none"
+            }
+        }
+    }
+}
+
+test "instances keep their seats when others have no size" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let j = job(ROOM, .Final)?
+        let st = Stage {}
+        let (_, a, _) = st.moment(j, 0.0)?
+        let (_, b, _) = st.moment(j, 0.5)?
+        assert a.places == b.places
+        assert a.instances.len() + 1 == b.instances.len()
+        for w in [a, b] {
+            assert w.seats.len() == w.instances.len()
+            // Every object has one instance here, and the lamp comes last.
+            for i in 0..w.seats.len() { assert w.instances[i].object == NOTHING || w.instances[i].object == w.seats[i] }
+        }
+    }
+}
+
+test "several shots work before anything else has used the graphics card" {
+    provide { std.sys.Host, Gpu, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-shots-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(folder)?
+        defer std.sys.Fs.remove_tree(folder)?
+        let a = read_args(["render", "-", "--solid", "--size", "32x32", "--shot", "left from=left", "--shot", "top from=top"])?
+        let d = Desk { stage: Stage {}, doc: doc_of(EXAMPLE, a)?, dir: folder.clone(), out: "$folder/s.png", t0: std.sys.Clock.now() }
+        let r = several(mut d, a, false)?
+        assert r.shots.len() == 2 && std.sys.Fs.exists("$folder/s-left.png")? && std.sys.Fs.exists("$folder/s-top.png")?
+    }
+}

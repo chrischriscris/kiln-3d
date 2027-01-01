@@ -1,0 +1,429 @@
+/// Reads the `parts` of a model from a scene.
+namespace kiln
+
+pub const PART_SHAPES: [str; 8] = ["box", "sphere", "cylinder", "cone", "torus", "tube", "extrude", "lathe"]
+
+/// Fields that only some shapes have.
+const ONLY: [(str, str); 10] = [
+    ("size", "box sphere cylinder cone torus"), ("round", "box cylinder cone extrude"), ("top", "box cylinder cone extrude"), ("twist", "box extrude"), ("outline", "extrude lathe"),
+    ("height", "extrude"), ("points", "tube"), ("radius", "tube"), ("curve", "tube extrude lathe"), ("closed", "tube lathe"),
+]
+
+priv struct Reader { solid: Solid = Solid {}, materials: Vec<str>, done: Vec<(str, u64, u64, f64)> = [], open: Vec<str> = [], outer: bool = true, sticks: Vec<Stick> = [] }
+
+priv fn radians(degrees: f32) -> f32 { degrees * std.f32.PI / 180.0 }
+
+/// A smooth line through every point, in steps of a sixteenth.
+priv fn curved(points: [math.Vec3], closed: bool) -> Vec<math.Vec3> {
+    let n = points.len()
+    if n < 3 { return points.to_vec() }
+    let out: Vec<math.Vec3> = []
+    let last = if closed { n } else { n - 1 }
+    for i in 0..last {
+        let b = points[i]
+        let c = points[(i + 1) % n]
+        // Past an open end the line carries on straight.
+        let a = if i > 0 { points[i - 1] } else if closed { points[n - 1] } else { b.scale(2.0).sub(c) }
+        let d = if i + 2 < n { points[i + 2] } else if closed { points[(i + 2) % n] } else { c.scale(2.0).sub(b) }
+        for k in 0u64..16 {
+            let t = k.to_f32() / 16.0
+            let t2 = t * t
+            let t3 = t2 * t
+            out.push(a.scale(-0.5 * t3 + t2 - 0.5 * t).add(b.scale(1.5 * t3 - 2.5 * t2 + 1.0)).add(c.scale(-1.5 * t3 + 2.0 * t2 + 0.5 * t)).add(d.scale(0.5 * t3 - 0.5 * t2)))
+        }
+    }
+    if !closed { out.push(points[n - 1]) }
+    move out
+}
+
+priv fn point_list(v: std.json.Value) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(p) { out.push(v3(item(p, 0), item(p, 1), item(p, 2))) } }
+    move out
+}
+
+priv fn side_of(a: math.Vec3, b: math.Vec3, c: math.Vec3) -> f32 { (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) }
+
+/// The first two sides of an outline that cross.
+priv fn crossing(p: [math.Vec3]) -> Option<(u64, u64)> {
+    let n = p.len()
+    for i in 0..n {
+        for j in i + 2..n {
+            if i == 0 && j == n - 1 { continue }
+            let a = p[i]
+            let b = p[(i + 1) % n]
+            let c = p[j]
+            let d = p[(j + 1) % n]
+            if side_of(a, b, c) * side_of(a, b, d) < 0.0 && side_of(c, d, a) * side_of(c, d, b) < 0.0 { return .Some((i, j)) }
+        }
+    }
+    .None
+}
+
+priv fn Reader.add_outline(mut r: Reader, points: [math.Vec3], spun: bool) -> (u64, u64) {
+    let first = r.solid.outlines.len()
+    for i in 0..points.len() {
+        let a = points[i]
+        let b = points[(i + 1) % points.len()]
+        if a.x == b.x && a.y == b.y { continue }
+        r.solid.outlines.push(Edge { x0: a.x, y0: a.y, x1: b.x, y1: b.y, axis: spun && a.x <= 1.0e-6 && b.x <= 1.0e-6 })
+    }
+    let start = r.solid.chains.len()
+    let i = first
+    while i < r.solid.outlines.len() {
+        let n = std.num.min(r.solid.outlines.len() - i, 8)
+        let a = r.solid.outlines[i]
+        let mid = i + std.num.min(n, 4)
+        let groups = [edges_of(r.solid.outlines[i..mid]), edges_of(r.solid.outlines[mid..i + n])]
+        let c = Chain { groups, x0: a.x0, y0: a.y0, x1: a.x0, y1: a.y0, from_: a.y0, to: r.solid.outlines[i + n - 1].y1, first: i, count: n }
+        for k in i..i + n {
+            let e = r.solid.outlines[k]
+            c.x0 = least(c.x0, e.x1)
+            c.y0 = least(c.y0, e.y1)
+            c.x1 = most(c.x1, e.x1)
+            c.y1 = most(c.y1, e.y1)
+        }
+        r.solid.chains.push(c)
+        i += n
+    }
+    (start, r.solid.chains.len() - start)
+}
+
+/// A part's shape, how much room it takes around its own origin, and how thin it is.
+priv fn Reader.body(mut r: Reader, meshes: std.json.Value, p: std.json.Value, shape: str, here: str, mut out: Vec<Issue>) -> Option<(Body, Box3, f32)> {
+    let size = vec(p, .Null, "size") ?? math.Vec3.ONE
+    let half = size.scale(0.5)
+    let slim = least(size.x, least(size.y, size.z))
+    let round = std.f32.min(num(p, .Null, "round"), slim * 0.5)
+    let top = or(p, "top", if shape == "cone" { 0.0 } else { 1.0 })
+    let twist = radians(num(p, .Null, "twist"))
+    let curve = if p.get_view("curve") is .Some(c) { c.as_bool() ?? false } else { shape == "tube" }
+    let closed = if p.get_view("closed") is .Some(c) { c.as_bool() ?? false } else { false }
+    let room = Box3 { min: half.neg(), max: half }
+    if shape == "box" && top == 1.0 && twist == 0.0 { return .Some((.Box { half, round }, room, slim)) }
+    if shape == "sphere" { return .Some((.Ball { half }, room, slim)) }
+    if shape == "cylinder" || shape == "cone" {
+        let wide = most(top, 1.0)
+        return .Some((.Drum { rx: half.x, ry: half.y, half: half.z, top, round }, Box3 { min: v3(-half.x * wide, -half.y * wide, -half.z), max: v3(half.x * wide, half.y * wide, half.z) }, slim))
+    }
+    if shape == "torus" {
+        if p.get_view("size") is .None { return .Some((.Ring { major: 0.375, minor: 0.125 }, Box3 { min: v3(-0.5, -0.5, -0.125), max: v3(0.5, 0.5, 0.125) }, 0.25)) }
+        if size.x != size.y || size.z * 2.0 > size.x {
+            out.push(Issue { path: "$here.size", message: "a torus takes [across, across, thickness], with the thickness at most half of across" })
+            return .None
+        }
+        return .Some((.Ring { major: half.x - half.z, minor: half.z }, room, size.z))
+    }
+    if shape == "tube" {
+        let points = point_list(child(p, "points"))
+        if points.len() < 2 {
+            out.push(Issue { path: here.clone(), message: "a tube needs \"points\": at least two of [x, y, z]" })
+            return .None
+        }
+        let radii: Vec<math.Vec3> = []
+        let v = child(p, "radius")
+        for i in 0..points.len() { radii.push(v3(if v.is_array() { item(v, i) } else { or(p, "radius", 0.1) }, 0.0, 0.0)) }
+        if v.is_array() && v.len() != points.len() {
+            out.push(Issue { path: "$here.radius", message: "has ${v.len()} numbers for ${points.len()} points; give one per point, or a single number" })
+            return .None
+        }
+        let line = if curve { curved(points, closed) } else { points.clone() }
+        let wide = if curve { curved(radii, closed) } else { radii.clone() }
+        let ends = if closed && points.len() > 2 { line.len() } else { line.len() - 1 }
+        let first = r.solid.spans.len()
+        let b = Box3 {}
+        let slim = FAR
+        for i in 0..ends {
+            let j = (i + 1) % line.len()
+            // Smoothing may swing below the numbers given.
+            let s = seg_of(line[i], line[j], most(wide[i].x, 1.0e-4), most(wide[j].x, 1.0e-4))
+            for e in [(s.a, s.ra), (s.b, s.rb)] { b = b.add(e.0.add(math.Vec3.splat(e.1))).add(e.0.sub(math.Vec3.splat(e.1))) }
+            if i % 8 == 0 { r.solid.spans.push(Span { center: s.a, radius: 0.0, first: r.solid.segs.len(), count: 0 }) }
+            r.solid.segs.push(s)
+            r.solid.spans[r.solid.spans.len() - 1].count += 1
+        }
+        for i in first..r.solid.spans.len() {
+            let q = r.solid.spans[i]
+            let around = Box3 {}
+            for k in q.first..q.first + q.count { around = around.add(r.solid.segs[k].a).add(r.solid.segs[k].b) }
+            q.center = around.center()
+            for k in q.first..q.first + q.count {
+                let s = r.solid.segs[k]
+                q.radius = most(q.radius, most(s.a.sub(q.center).length() + s.ra, s.b.sub(q.center).length() + s.rb))
+            }
+            r.solid.spans[i] = q
+        }
+        for w in radii { slim = least(slim, w.x * 2.0) }
+        return .Some((.Path { first, count: r.solid.spans.len() - first }, b, slim))
+    }
+    if shape == "extrude" || shape == "box" {
+        let points: Vec<math.Vec3> = [v3(-half.x, -half.y, 0.0), v3(half.x, -half.y, 0.0), v3(half.x, half.y, 0.0), v3(-half.x, half.y, 0.0)]
+        if shape == "extrude" { points = point_list(child(p, "outline")) }
+        let tall = if shape == "box" { size.z } else { or(p, "height", 1.0) }
+        if points.len() < 3 {
+            out.push(Issue { path: here.clone(), message: "an extrude needs an \"outline\": at least three points [x, y]" })
+            return .None
+        }
+        if curve { points = curved(points, true) }
+        if crossing(points) is .Some(_) {
+            out.push(Issue { path: "$here.outline", message: "crosses itself; list the points in order around the edge" })
+            return .None
+        }
+        let (first, count) = r.add_outline(points, false)
+        let far: f32 = 0.0
+        let b = Box3 {}
+        for q in points {
+            far = most(far, length2(q.x, q.y))
+            b = b.add(v3(q.x, q.y, -tall * 0.5)).add(v3(q.x, q.y, tall * 0.5))
+        }
+        let wide = most(top, 1.0)
+        let flat = v3(b.max.x - b.min.x, b.max.y - b.min.y, tall)
+        let slim = least(flat.x, least(flat.y, flat.z))
+        round = std.f32.min(num(p, .Null, "round"), slim * 0.5)
+        let lean = far * wide * ((top - 1.0).abs() + twist.abs()) / tall
+        if twist != 0.0 { b = b.add(v3(-far, -far, 0.0)).add(v3(far, far, 0.0)) }
+        b = b.join(Box3 { min: v3(b.min.x * wide, b.min.y * wide, b.min.z), max: v3(b.max.x * wide, b.max.y * wide, b.max.z) })
+        // Along a rounded edge the sides and the top both count, which makes it steeper than either of them.
+        let steepest = (lean + std.f32.sqrt(lean * lean + 4.0)) * 0.5
+        return .Some((.Sheet { first, count, half: tall * 0.5, round, top, twist, slow: 1.0 / steepest }, b, slim))
+    }
+    if shape == "lathe" {
+        let points = point_list(child(p, "outline"))
+        if points.len() < 2 || (closed && points.len() < 3) {
+            out.push(Issue { path: here.clone(), message: "a lathe needs an \"outline\": points [radius, height] from the bottom to the top" })
+            return .None
+        }
+        for i in 0..points.len() { if points[i].x < 0.0 {
+            out.push(Issue { path: "$here.outline[$i]", message: "the radius can't be below 0" })
+            return .None
+        } }
+        if curve { points = curved(points, closed) }
+        for i in 0..points.len() { points[i].x = most(points[i].x, 0.0) }
+        if !closed {
+            points.push(v3(0.0, points[points.len() - 1].y, 0.0))
+            points.push(v3(0.0, points[0].y, 0.0))
+        }
+        if crossing(points) is .Some(_) {
+            out.push(Issue { path: "$here.outline", message: "crosses itself; list the points in order along the edge" })
+            return .None
+        }
+        let (first, count) = r.add_outline(points, true)
+        let b = Box3 {}
+        for q in points { b = b.add(v3(-q.x, -q.x, q.y)).add(v3(q.x, q.x, q.y)) }
+        return .Some((.Spun { first, count }, b, least(b.size().x, b.size().z)))
+    }
+    // Another model.
+    let (first, count) = r.model(meshes, shape, mut out)?
+    let b = r.solid.room_of(first, first + count)
+    let slim = FAR
+    for i in first..first + count { slim = least(slim, r.solid.leaves[i].slim) }
+    .Some((.Group { first, count }, b, slim))
+}
+
+priv fn flip(axis: str) -> math.Transform { math.Transform.from_scale(v3(if axis == "x" { -1.0 } else { 1.0 }, if axis == "y" { -1.0 } else { 1.0 }, if axis == "z" { -1.0 } else { 1.0 })) }
+
+/// Where the copies of a part go: a grid, then a circle, then a reflection.
+priv fn placements(p: std.json.Value) -> Vec<math.Transform> {
+    let first = math.Transform.from_scale_rotation_translation(math.Vec3.splat(or(p, "scale", 1.0)), turn_of(vec(p, .Null, "rotation") ?? math.Vec3.ZERO), vec(p, .Null, "position") ?? math.Vec3.ZERO)
+    let all: Vec<math.Transform> = []
+    if p.get_view("repeat") is .Some(rep) {
+        let c = child(rep, "count")
+        let gap = vec(rep, .Null, "spacing") ?? math.Vec3.ZERO
+        for x in 0..item(c, 0).to_u64() { for y in 0..item(c, 1).to_u64() { for z in 0..item(c, 2).to_u64() {
+            let step = v3((x.to_f32() - (item(c, 0) - 1.0) * 0.5) * gap.x, (y.to_f32() - (item(c, 1) - 1.0) * 0.5) * gap.y, (z.to_f32() - (item(c, 2) - 1.0) * 0.5) * gap.z)
+            all.push(math.Transform.from_translation(step).mul(first))
+        } } }
+    } else { all.push(first) }
+    if p.get_view("around") is .Some(ring) {
+        let n = num(ring, .Null, "count").to_u64()
+        let angle = or(ring, "angle", 360.0)
+        let axis = text(ring, .Null, "axis")
+        // A full circle would put the last copy on the first.
+        let step = radians(angle) / (if angle.abs() >= 360.0 { n } else { std.num.max(n, 2) - 1 }).to_f32()
+        let line = if axis == "x" { math.Vec3.X } else if axis == "y" { math.Vec3.Y } else { math.Vec3.Z }
+        let middle = vec(ring, .Null, "center") ?? math.Vec3.ZERO
+        let turned: Vec<math.Transform> = []
+        for t in all { for k in 0..n { turned.push(math.Transform.from_translation(middle).mul(math.Transform.from_axis_angle(line, step * k.to_f32())).mul(math.Transform.from_translation(middle.neg())).mul(t)) } }
+        all = move turned
+    }
+    let m = text(p, .Null, "mirror")
+    for axis in ["x", "y", "z"] {
+        if !m.contains(axis) { continue }
+        let other: Vec<math.Transform> = [flip(axis).mul(t) for t in all]
+        all.append_copy(other)
+    }
+    move all
+}
+
+priv fn Solid.span_room(g: Solid, k: u64) -> Box3 {
+    let q = g.spans[k]
+    let b = Box3 {}
+    for i in q.first..q.first + q.count {
+        let s = g.segs[i]
+        for e in [(s.a, s.ra), (s.b, s.rb)] { b = b.add(e.0.add(math.Vec3.splat(e.1))).add(e.0.sub(math.Vec3.splat(e.1))) }
+    }
+    b
+}
+
+/// Shapes in a model, counting what is inside the models it uses.
+const MOST_SHAPES: f64 = 200000.0
+/// The same for one that is used in another, where none of it can be skipped.
+const MOST_INSIDE: f64 = 2000.0
+const MOST_COPIES: u64 = 20000
+
+/// Adds a model's parts, and says which leaves they are.
+priv fn Reader.model(mut r: Reader, meshes: std.json.Value, name: str, mut out: Vec<Issue>) -> Option<(u64, u64)> {
+    for d in r.done { if d.0 == name { return .Some((d.1, d.2)) } }
+    let outer = r.outer
+    r.outer = false
+    r.open.push(name.clone())
+    let def = child(meshes, name)
+    // What is inside another model keeps still.
+    if outer { r.sticks = read_sticks(def, "meshes.$name", mut out) }
+    let parts = child(def, "parts")
+    let mine: Vec<Leaf> = []
+    let names: Vec<str> = []
+    // The bodies that have something in them.
+    let begun: Vec<u32> = []
+    let weight: f64 = 0.0
+    for i in 0..parts.len() {
+        let .Some(p) = parts.at_view(i) else { continue }
+        let label = text(p, .Null, "name")
+        let here = "meshes.$name.parts[$i]"
+        if position_of(names, label) is .Some(j) { out.push(Issue { path: "$here.name", message: "${quote(label)} is already the name of parts[$j]" }) }
+        names.push(label.clone())
+        let shape = text(p, .Null, "shape")
+        let own = position_of(PART_SHAPES, shape) is .Some(_)
+        if !own && !child(child(meshes, shape), "parts").is_array() {
+            let options: Vec<str> = [s.clone() for s in PART_SHAPES]
+            for m in keys_of(meshes) { if m != name && child(child(meshes, m), "parts").is_array() { options.push(m.clone()) } }
+            out.push(Issue { path: "$here.shape", message: "there is no shape or model called ${quote(shape)}; use ${std.text.join(options, ", ")}", suggestion: suggest(shape, options) })
+            continue
+        }
+        if position_of(r.open, shape) is .Some(_) && !own {
+            out.push(Issue { path: "$here.shape", message: "${quote(shape)} would contain itself" })
+            continue
+        }
+        for f in ONLY { if p.get_view(f.0) is .Some(_) && !(own && f.1.contains(shape)) { out.push(Issue { path: "$here.${f.0}", message: if own { "a $shape has no ${f.0}; that is for ${f.1.replace(" ", ", ")}" } else { "another model has no ${f.0}; use scale" } }) } }
+        let word = text(p, .Null, "op")
+        let op: Op = if word == "cut" { .Cut } else if word == "keep" { .Keep } else if word == "paint" { .Paint } else { .Add }
+        let material = text(p, .Null, "material")
+        if !material.is_empty() && position_of(r.materials, material) is .None { out.push(Issue { path: "$here.material", message: "there is no material called ${quote(material)}", suggestion: suggest(material, r.materials) }) }
+        if op == .Paint && material.is_empty() { out.push(Issue { path: here.clone(), message: "paint needs a \"material\"" }) }
+        let bone = NOTHING
+        let twin = NOTHING
+        let asked = text(p, .Null, "bone")
+        if outer && !asked.is_empty() {
+            if stick_of(r.sticks, asked) is .Some(k) {
+                bone = k.to_u32()
+                twin = bone
+                // A reflected part goes with the bone on that side.
+                if other_side(r.sticks[k].name) is .Some(far) && stick_of(r.sticks, far) is .Some(q) { twin = q.to_u32() }
+            } else {
+                let bones: Vec<str> = [s.name.clone() for s in r.sticks]
+                out.push(Issue { path: "$here.bone", message: if bones.len() == 0 { "the model has no bones; name them in meshes.$name.bones" } else { "there is no bone called ${quote(asked)}" }, suggestion: suggest(asked, bones) })
+            }
+        }
+        let body_ = if bone != NOTHING && !r.sticks[bone.to_u64()].bends { bone } else { NOTHING }
+        let started = false
+        for b in begun { if b == body_ { started = true } }
+        if op != .Add && !started {
+            out.push(Issue { path: "$here.op", message: if begun.len() == 0 { "there is nothing to $word yet; parts apply in order, so put it after what it changes" } else if body_ == NOTHING { "there is nothing to $word yet: what is before it is all on hinges, and a part only changes what moves with it, so give it their \"bone\"" } else { "there is nothing to $word on ${quote(asked)} yet: a part only changes those before it on the same hinge" } })
+        }
+        if op == .Add && !started { begun.push(body_) }
+        let .Some((body, room, slim)) = r.body(meshes, p, shape, here, mut out) else { continue }
+        let copies: f64 = 1.0
+        if p.get_view("repeat") is .Some(rep) { for k in 0u64..3 { copies *= item(child(rep, "count"), k).to_f64() } }
+        if p.get_view("around") is .Some(ring) { copies *= num(ring, .Null, "count").to_f64() }
+        if copies > MOST_COPIES.to_f64() {
+            out.push(Issue { path: here.clone(), message: "makes more than $MOST_COPIES copies" })
+            continue
+        }
+        let places = placements(p)
+        if op == .Keep && places.len() > 1 { out.push(Issue { path: here.clone(), message: "keep takes one shape, without mirror, repeat or around" }) }
+        if mine.len() + places.len() > MOST_COPIES {
+            out.push(Issue { path: here.clone(), message: "makes more than $MOST_COPIES copies" })
+            continue
+        }
+        let scale = or(p, "scale", 1.0)
+        let shell = num(p, .Null, "shell")
+        let bumps = child(p, "bumps")
+        let bump = num(bumps, .Null, "height")
+        let bump_size = or(bumps, "size", 0.2)
+        if bump > bump_size { out.push(Issue { path: "$here.bumps", message: "height can't be more than size, which is ${precise(bump_size.to_f64())}; those would be spikes" }) }
+        let blend = num(p, .Null, "blend")
+        let thinnest = if op == .Paint { FAR } else { least(slim, least(if shell > 0.0 { shell } else { FAR }, if bump > 0.0 { bump_size * 0.5 } else { FAR })) * scale }
+        let across = room.size()
+        let girth = (if body is .Group { .. } { least(across.x, least(across.y, across.z)) } else { slim }) * scale
+        // A line that isn't melted into anything can go in stretches, so that most of it gets skipped.
+        let stretches: Vec<(Body, Box3)> = [(body, room)]
+        if body is .Path { first, count } && (op == .Add || op == .Cut) && blend == 0.0 && shell == 0.0 && bump == 0.0 {
+            stretches = [(Body.Path { first: k, count: 1 }, r.solid.span_room(k)) for k in first..first + count]
+        }
+        let inside: f64 = 1.0
+        for d in r.done { if d.0 == shape { inside = d.3 } }
+        weight += inside * places.len().to_f64()
+        if inside > MOST_INSIDE || weight > MOST_SHAPES {
+            out.push(Issue { path: here.clone(), message: if inside > MOST_INSIDE { "${quote(shape)} is made of ${number(inside)} shapes, and a model inside another can have ${number(MOST_INSIDE)}; use it as an object instead" } else { "makes more than ${number(MOST_SHAPES)} shapes, counting the models inside; use some as objects instead" } })
+            break
+        }
+        let grow = math.Vec3.splat(bump * scale)
+        // Reflections across x come right after what they reflect.
+        let flips = text(p, .Null, "mirror")
+        let half = places.len() / (1u64 << flips.len().to_u32())
+        for n in 0..places.len() { for piece in stretches {
+            let t = places[n]
+            let far = flips.contains("x") && n / half % 2 == 1
+            let b = Box3 {}
+            for c in 0u64..8 { b = b.add(t.transform_point3(piece.1.corner(c))) }
+            mine.push(Leaf {
+                op, blend, body: piece.0, back: t.inverse(), scale, shell, bump, bump_size, part: i.to_u32(), bounds: Box3 { min: b.min.sub(grow), max: b.max.add(grow) }
+                true_: bump == 0.0 && (match piece.0 { .Drum { rx, ry, top, .. } => rx == ry || top == 1.0, .Sheet { slow, .. } => slow == 1.0, .Group { .. } => false, _ => true })
+                material: if material.is_empty() { NOTHING } else { (position_of(r.materials, material) ?? 0).to_u32() }
+                bone: if far { twin } else { bone }, slim: thinnest, girth
+            })
+        } }
+    }
+    r.open.truncate(r.open.len() - 1)
+    if outer {
+        r.solid.parts = names.clone()
+        r.solid.sticks = r.sticks.clone()
+    }
+    let first = r.solid.leaves.len()
+    let count = mine.len()
+    r.solid.leaves.append_move(move mine)
+    r.done.push((name.clone(), first, count, weight))
+    if begun.len() == 0 { return .None }
+    .Some((first, count))
+}
+
+/// Reads the model `name`, adding what is wrong with it to `out`.
+pub fn read_solid(meshes: std.json.Value, name: str, materials: [str], mut out: Vec<Issue>) -> Solid {
+    let r = Reader { materials: materials.to_vec() }
+    let before = out.len()
+    if r.model(meshes, name, mut out) is .Some((first, _)) { r.solid.first = first } else if out.len() == before { out.push(Issue { path: "meshes.$name.parts", message: "needs at least one part that adds something" }) }
+    r.solid.detail = num(child(meshes, name), .Null, "detail")
+    let Reader { solid, .. } = move r
+    let used: Vec<u32> = []
+    for l in solid.leaves {
+        let known = false
+        for u in used { if u == l.material { known = true } }
+        if !known { used.push(l.material) }
+    }
+    solid.materials = used.len()
+    move solid
+}
+
+/// Every model that `name` is made from, itself included, as text that changes when any of them does.
+pub fn recipe(meshes: std.json.Value, name: str, mut seen: Vec<str>) -> str {
+    if position_of(seen, name) is .Some(_) { return "" }
+    seen.push(name.clone())
+    let def = child(meshes, name)
+    let out = "$name=${def.encode()}\n"
+    let parts = child(def, "parts")
+    for i in 0..parts.len() { if parts.at_view(i) is .Some(p) {
+        let s = text(p, .Null, "shape")
+        if position_of(PART_SHAPES, s) is .None && child(meshes, s).is_object() { out.push(recipe(meshes, s, mut seen)) }
+    } }
+    out
+}

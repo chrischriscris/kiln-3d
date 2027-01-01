@@ -1,0 +1,121 @@
+namespace kiln
+
+priv fn scene(text: str) -> Scene needs { std.sys.Fs, std.tasks.Tasks } fails { Issue, Invalid } { load(parse(text)?, ".")? }
+
+priv fn complaints(text: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        let _ = scene(text)?
+        "none"
+    } catch {
+        Issue { path, message, suggestion } => Issue { path, message, suggestion }.text()
+        Invalid { issues } => {
+            let s = ""
+            for i in issues { s.push("${i.text()}\n") }
+            s
+        }
+    }
+}
+
+test "the example is a valid scene" { provide { std.sys.MemFs, std.tasks.PoolTasks } { assert complaints(EXAMPLE) == "none" } }
+
+test "an object list is enough" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let s = scene(r##"{"materials": {"m": {}}, "objects": [{"name": "a", "shape": "box", "material": "m"}]}"##)?
+        assert s.render.width == 1280
+        assert s.materials[0].roughness == 0.5
+        assert !s.render.auto_exposure
+    }
+}
+
+test "all mistakes are reported at once, with suggestions" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let all = complaints(r##"{"materials": {"red": {"roughness": 7, "color": "#ff00"}}, "objects": [
+            {"name": "a", "shape": "cube", "material": "rd", "location": [0, 0, 1]}, {"name": "a", "shape": "teapot", "material": "red", "position": [1, 2]}
+        ], "camera": {"frame": ["b"]}, "meshes": {"m": {"file": "gone.obj"}}}"##)
+        for part in ["roughness", "color", "\"box\"", "\"red\"", "\"position\"", "objects[1].name", "teapot", "objects[1].position", "camera.frame[0]", "gone.obj"] {
+            assert all.contains(part)
+        }
+    }
+}
+
+test "broken json points at the place" { provide { std.sys.MemFs, std.tasks.PoolTasks } { assert complaints("{\n  \"objects\": [,]\n}").contains("line 2") } }
+
+test "--set reaches into objects by name and keeps the rest" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let doc = assign(assign(parse(EXAMPLE)?, "objects.ball.position=[5,6,7]")?, "render.width=64")?
+        let s = load(doc, ".")?
+        assert s.objects[2].position == v3(5.0, 6.0, 7.0)
+        assert s.objects[1].name == "crate"
+        assert s.render.width == 64
+        assert s.render.height == 540
+        let hint = try {
+            let _ = assign(doc, "objects.bal.scale=2")?
+            ""
+        } catch { Issue { suggestion, .. } => suggestion }
+        assert hint == "\"ball\""
+    }
+}
+
+priv fn world(text: str) -> World needs { std.sys.Fs, std.tasks.Tasks } fails { Issue, Invalid, BadMesh, std.sys.IoError } {
+    let st = Stage {}
+    st.pose(scene(text)?)?
+}
+
+test "anchor bottom stands a tilted box on the floor, and repeat is centred" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let w = world(r##"{"materials": {"m": {}}, "objects": [
+            {"name": "a", "shape": "box", "material": "m", "anchor": "bottom", "position": [1, 2, 3], "rotation": [20, 30, 40], "scale": [1, 2, 3]},
+            {"name": "b", "shape": "sphere", "material": "m", "repeat": {"count": [3, 2, 1], "spacing": [2, 4, 0]}}]}"##)?
+        let a = w.things[0].bounds
+        assert (a.min.z - 3.0).abs() < 1.0e-5
+        assert (a.center().x - 1.0).abs() < 1.0e-5
+        let b = w.things[1].bounds
+        assert (b.min.x + 2.5).abs() < 1.0e-5 && (b.max.x - 2.5).abs() < 1.0e-5 && (b.max.y - 2.5).abs() < 1.0e-5
+        assert w.instances.len() == 7
+    }
+}
+
+test "lights are picked in proportion to their power" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let w = world(r##"{"materials": {"m": {}, "e": {"emission_strength": 2}}, "objects": [{"name": "a", "shape": "box", "material": "e", "scale": [1, 2, 3]}],
+            "lights": [{"type": "area", "position": [0, 0, 3], "power": 10}, {"type": "sphere", "position": [0, 0, 5], "power": 90}]}"##)?
+        let n = w.lights.len()
+        let chance: Vec<f64> = Vec.filled(n, 0.0)
+        for i in 0..n {
+            chance[i] = chance[i] + w.lights[i].keep.to_f64()
+            let j = w.lights[i].alias.to_u64()
+            chance[j] = chance[j] + (1.0 - w.lights[i].keep.to_f64())
+        }
+        for i in 0..n {
+            let l = w.lights[i]
+            let want = (l.e1.cross(l.e2).length() * 0.5 * luminance(l.radiance) / w.light_total * n.to_f32()).to_f64()
+            assert (chance[i] - want).abs() < 0.001 * want + 0.0001
+        }
+    }
+}
+
+test "automatic framing keeps every corner in view, from any side" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for from_ in ["[1,-1.6,0.8]", "[0,0,1]", "[0,0,-1]", "[-3,0.1,0]"] {
+            for size in ["[64,64]", "[200,20]", "[20,200]"] {
+                let s = scene("{\"materials\": {\"m\": {}}, \"objects\": [{\"name\": \"a\", \"shape\": \"box\", \"material\": \"m\", \"position\": [9, 9, 9], \"scale\": [5, 1, 2]}], \"camera\": {\"from\": $from_}}")?
+                let wide = size == "[200,20]"
+                let w: u32 = if size == "[64,64]" { 64 } else if wide { 200 } else { 20 }
+                let h: u32 = if size == "[64,64]" { 64 } else if wide { 20 } else { 200 }
+                let st = Stage {}
+                let world = st.pose(s)?
+                let p = world.params(s, world.view(s.camera, w.to_f32() / h.to_f32(), .None), w, h)
+                let widest: f32 = 0.0
+                for i in 0u64..8 {
+                    let at = project(p, world.things[0].bounds.corner(i))
+                    assert at is .Some(_)
+                    if at is .Some(q) {
+                        assert q.0 > 0.0 && q.0 < w.to_f32() && q.1 > 0.0 && q.1 < h.to_f32()
+                        widest = std.f32.max(widest, std.f32.max((q.0 / w.to_f32() - 0.5).abs(), (q.1 / h.to_f32() - 0.5).abs()))
+                    }
+                }
+                assert widest > 0.4
+            }
+        }
+    }
+}

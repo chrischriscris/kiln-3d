@@ -1,0 +1,142 @@
+/// Words and pictures in the window, without a window: putting them in, typing, and hands on what one sees from the front.
+namespace kiln
+
+/// An app with a new flat scene in a folder of its own.
+priv fn flat_app(folder: str) -> (Home, Showing, Args) needs { Gpu, Window, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { GpuError, BadMesh, Usage, Issue, Invalid, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$folder/memory/Pictures")?
+    let d = Home { scenes: folder.clone(), memory: "$folder/memory", examples: "", path: "$folder/Untitled.json" }
+    let (n, a) = d.load(d.path, BARE_FLAT)?
+    let s = move n
+    open_gpu()?
+    s.act(Deed { kind: SIZE, x: 320.0, y: 180.0 }, 0)?
+    let _ = s.step(1)?
+    (move d, move s, move a)
+}
+
+priv fn first_shape(s: Showing, mesh: str) -> std.json.Value { if child(child(child(s.plain, "meshes"), mesh), "drawing").at_view(0) is .Some(x) { x.to_owned() } else { .Null } }
+
+test "words: put in, typed over, and undone in one step" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-words-${std.sys.Clock.now()}"
+        defer std.sys.Fs.remove_tree(folder)?
+        let (d0, s0, a0) = flat_app(folder)?
+        let (d, s, a) = (move d0, move s0, move a0)
+        d.handle(mut s, mut a, deed(PUT, 6, 0.5, 0.55, false), SECOND)?
+        assert s.touched() == .Some(0) && s.to_write && s.scene.objects[0].name == "text"
+        s.show_card(SECOND)
+        assert !s.to_write
+        // Every letter shows at once, and the file gets the last word.
+        for w in ["B", "Bo", "Boats", ""] { s.attend_panels(Deed { kind: WORDS, held: ROW_WORDS }, w, a, 2 * SECOND)? }
+        let _ = s.step(2 * SECOND)?
+        assert text(first_shape(s, "text"), .Null, "text") == "Text"
+        s.attend_panels(Deed { kind: WORDS, held: ROW_WORDS, dy: 1.0 }, "Boats\nand \"more\"", a, 3 * SECOND)?
+        assert text(first_shape(s, "text"), .Null, "text") == "Boats\nand \"more\"" && s.steps.len() == 2
+
+        // Another font and colour, and words that arrive.
+        s.handle(Deed { kind: SET, held: ROW_FONT, x: 6.0, dy: 1.0 }, a, 4 * SECOND)?
+        s.handle(Deed { kind: SET, held: ROW_COLOR, x: 1.0, y: 0.0, dx: 0.0, dy: 1.0 }, a, 5 * SECOND)?
+        s.handle(Deed { kind: SET, held: ROW_ARRIVAL, x: 3.0, dy: 1.0 }, a, 6 * SECOND)?
+        let w = first_shape(s, "text")
+        assert text(w, .Null, "font") == "poster" && text(w, .Null, "fill") == "#ff0000" && text(w, .Null, "way") == "rise"
+        let _ = s.step(6 * SECOND + 1)?
+        assert s.job.script.moves && s.time == s.job.script.duration && !empty_box(s.world.things[0].bounds)
+        assert movers_of(s.plain, ["objects", "text"])[0].name == "Words, shown"
+        // At its beginning there is nothing to see, and the card still works.
+        s.act(Deed { kind: SEEK, x: 0.0 }, 7 * SECOND)?
+        let _ = s.step(7 * SECOND)?
+        s.show_card(7 * SECOND)
+        s.handle(Deed { kind: SET, held: ROW_ARRIVAL, x: 0.0, dy: 1.0 }, a, 8 * SECOND)?
+        assert child(s.plain, "animate").is_null() && !s.job.script.moves
+        while s.steps.len() > 1 { s.handle(Deed { kind: UNDO }, a, 9 * SECOND)? }
+        assert text(first_shape(s, "text"), .Null, "text") == "Text"
+    }
+}
+
+test "words: a copy has words of its own once someone changes them" {
+    let scene = "{\"meshes\": {\"t\": {\"drawing\": [{\"name\": \"w\", \"shape\": \"text\", \"text\": \"One\"}]}}, \"objects\": [{\"name\": \"a\", \"shape\": \"t\"}, {\"name\": \"b\", \"shape\": \"t\"}], \"animate\": {\"meshes.t.drawing.w.shown\": {\"0s\": 0, \"1s\": 1}}}"
+    let now = parse(edited(scene, shape_set(scene, parse(scene)?, "b", "w", [("text", "\"Two\"")]))?.0)?
+    assert texts_in((drawing_of(now, "a") ?? ("", std.json.Value.Null)).1)[0].1 == "One" && texts_in((drawing_of(now, "b") ?? ("", std.json.Value.Null)).1)[0].1 == "Two"
+    assert keys_of(child(now, "animate")) == ["meshes.t.drawing.w.shown", "meshes.${text(object_of(now, "b"), .Null, "shape")}.drawing.w.shown"]
+}
+
+test "pictures: dropped where the hand is, moved up and across, and turned like a clock" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-pictures-${std.sys.Clock.now()}"
+        defer std.sys.Fs.remove_tree(folder)?
+        let (d0, s0, a0) = flat_app(folder)?
+        let (d, s, a) = (move d0, move s0, move a0)
+        std.sys.Fs.write("$folder/memory/My badge.svg", std.bytes.of_str(BADGE))?
+        d.open(mut s, mut a, "$folder/memory/My badge.svg", 0.25, 0.5, true, SECOND)?
+        assert s.scene.objects.len() == 1 && std.sys.Fs.exists("$folder/Pictures/My badge.svg")?
+        assert near_to(s.world.things[0].bounds.center(), v3(-1.0, 0.0, 0.0), 0.02)
+        // The next one lies before it.
+        d.open(mut s, mut a, "$folder/memory/My badge.svg", 0.25, 0.5, true, 2 * SECOND)?
+        assert s.world.things[1].bounds.max.y < s.world.things[0].bounds.min.y
+        s.handle(Deed { kind: DELETE, held: 1 }, a, 3 * SECOND)?
+        assert s.world.things.len() == 1
+
+        tap_on(mut s, a, v3(-1.0, 0.0, 0.0), 4 * SECOND)?
+        assert s.touched() == .Some(0)
+        drag_from(mut s, a, 0.25, 0.5, 0.5, 0.25, 0, 5 * SECOND)?
+        assert near_to(s.world.things[0].bounds.center(), v3(0.0, 0.0, 0.56), 0.02)
+        // With shift only the longer way counts.
+        let (x, y) = spot_of(s, s.world.things[0].bounds.center())
+        drag_from(mut s, a, x, y, x + 0.02, y + 0.25, 1, 6 * SECOND)?
+        assert near_to(s.world.things[0].bounds.center(), v3(0.0, 0.0, 0.0), 0.02)
+        for i in 0u64..3 { let _ = s.step(7 * SECOND + i)? }
+        // A quarter of a turn: the knob on its right goes down below it.
+        let (kx, ky) = (s.knobs[0], s.knobs[1])
+        let down = place_of(s.params(s.view(1 << 40), s.width, s.height), v3(0.0, 0.0, -0.7)) ?? (0.0, 0.0)
+        drag_from(mut s, a, kx, ky, down.0, down.1, 0, 8 * SECOND)?
+        let r = vec(object_of(s.plain, text(object_of(s.plain, s.world.things[0].name), .Null, "name")), .Null, "rotation") ?? math.Vec3.ZERO
+        assert (r.y - 90.0).abs() < 2.0 && r.z == 0.0 && near_to(s.world.things[0].bounds.center(), v3(0.0, 0.0, 0.0), 0.03)
+        // Beside it there is only paper, which slides along with the hand.
+        let was = s.view(1 << 40)
+        s.handle(Deed { kind: BACK }, a, 9 * SECOND)?
+        drag_from(mut s, a, 0.1, 0.8, 0.2, 0.7, 0, 10 * SECOND)?
+        assert s.params(s.view(1 << 40), 8, 8).frontal() && s.view(1 << 40).position.sub(was.position).length() > 0.1
+    }
+}
+
+test "pictures: a font needs words, and becomes theirs" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-fonts-${std.sys.Clock.now()}"
+        defer std.sys.Fs.remove_tree(folder)?
+        let (d0, s0, a0) = flat_app(folder)?
+        let (d, s, a) = (move d0, move s0, move a0)
+        // Not a font at all: nothing changes.
+        std.sys.Fs.write("$folder/memory/bad.ttf", std.bytes.of_str("no"))?
+        d.open(mut s, mut a, "$folder/memory/bad.ttf", 0.5, 0.5, true, SECOND)?
+        assert s.steps.is_empty()
+        d.handle(mut s, mut a, deed(PUT, 6, 0.5, 0.55, false), 2 * SECOND)?
+        d.open(mut s, mut a, "$folder/memory/bad.ttf", 0.5, 0.5, true, 3 * SECOND)?
+        assert s.steps.len() == 1 && text(first_shape(s, "text"), .Null, "font") == "bold"
+    }
+}
+
+test "six: words in other letters, none of them hard to see" {
+    let scene = BARE_FLAT.replace("\"objects\": []", "\"meshes\": {\"t\": {\"drawing\": [{\"name\": \"w\", \"shape\": \"text\", \"text\": \"Hi\"}]}}, \"objects\": [{\"name\": \"t\", \"shape\": \"t\"}]")
+    let all = six_of(scene, "t", Stature {}, 0)?
+    let fonts: Vec<str> = []
+    for v in all {
+        let w = child(child(child(parse(edited(scene, v.make)?.0)?, "meshes"), "t"), "drawing")
+        if w.at_view(0) is .Some(x) {
+            put_once(mut fonts, text(x, .Null, "font"))
+            assert luminance(hex_color(text(x, .Null, "fill")) ?? math.Vec3.ONE) < 0.5
+        }
+    }
+    assert all.len() == 6 && fonts.len() == 6
+    assert way_back(scene, scene).is_empty()
+}
+
+test "details: a shape of a drawing has only what it can use" {
+    let doc = parse(TITLE)?
+    let all = details_of(doc, parse(SCHEMA)?, ["objects", "title"], Abilities {})
+    let words: Vec<str> = []
+    let sun: Vec<str> = []
+    for c in all { for x in c.all { if x.path.len() == 5 && x.path[2] == "drawing" { if x.path[3] == "words" { words.push(x.path[4].clone()) } else if x.path[3] == "sun" { sun.push(x.path[4].clone()) } } } }
+    assert position_of(words, "font") is .Some(_) && position_of(words, "round") is .None
+    assert position_of(sun, "size") is .Some(_) && position_of(sun, "font") is .None
+    let font = one_of(all, "meshes.title.drawing.words.font")?
+    assert font.kind == "choice" && font.value == "poster" && one_of(all, "meshes.title.drawing.words.shown")?.moves
+}

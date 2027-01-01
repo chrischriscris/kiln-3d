@@ -1,0 +1,87 @@
+/// What hands do to things, as changes to the text.
+namespace kiln
+
+const SHELF: str = r##"{
+  "materials": {
+    "clay": {"color": "#c4512d", "roughness": 0.5}, "tin": {"metallic": 1}, "oak": {"like": "oak"}
+  },
+  "camera": {"look_at": "cup", "frame": ["cup", "jug"]},
+  "objects": [
+    {"name": "cup", "shape": "box", "material": "clay", "position": [0, 0.123456, 1]},
+    {"name": "jug", "shape": "box", "material": "clay", "scale": [1, 2, 3], "rotation": [10, 0, 170]},
+    {"name": "bird", "shape": "sphere", "material": "tin", "scale": 0.2}
+  ],
+  "animate": {
+    "objects.bird.position": {"0s": [0, 0, 1], "1s": {"value": [1, 0, 1], "ease": "in"}},
+    "objects.2.rotation": {"0s": [0, 0, 0], "1s": [0, 0, 360]}
+  }
+}
+"##
+
+priv fn after(make: Vec<Change>) -> str fails { Issue } { edited(SHELF, make)?.0 }
+
+test "touch: moving leaves other numbers alone" {
+    let doc = parse(SHELF)?
+    assert after(moved_by(doc, "cup", v3(1.00049, 0.0, 0.0), 3))? == SHELF.replace("[0, 0.123456, 1]", "[1, 0.123456, 1]")
+    assert after(moved_by(doc, "jug", v3(0.0, 0.0, 0.25), 3))?.contains("170], \"position\": [0, 0, 0.25]}")
+    assert moved_by(doc, "cup", math.Vec3.ZERO, 3).len() == 0
+    // A thing on its way takes its whole path along.
+    assert after(moved_by(doc, "bird", v3(0.0, 2.0, 0.0), 3))? == SHELF.replace("\"0s\": [0, 0, 1]", "\"0s\": [0, 2, 1]").replace("[1, 0, 1]", "[1, 2, 1]")
+}
+
+test "touch: turning and sizing" {
+    let doc = parse(SHELF)?
+    assert after(spun_by(doc, "jug", 20.0, 0.0))? == SHELF.replace("170]", "-170]")
+    assert after(spun_by(doc, "jug", 20.0, 15.0))? == SHELF.replace("170]", "-165]")
+    assert after(spun_by(doc, "bird", 10.0, 0.0))? == SHELF.replace("\"0s\": [0, 0, 0]", "\"0s\": [0, 0, 10]").replace("360]", "370]")
+    assert after(sized_by(doc, "jug", 0.5))? == SHELF.replace("[1, 2, 3]", "[0.5, 1, 1.5]")
+    assert after(sized_by(doc, "bird", 2.0))? == SHELF.replace("0.2}", "0.4}")
+    assert after(sized_by(doc, "cup", 1.5))?.contains("1], \"scale\": 1.5}")
+    assert after(number_set(doc, "bird", "scale", 2, 0.5))? == SHELF.replace("0.2}", "[0.2, 0.2, 0.5]}")
+    assert after(number_set(doc, "jug", "rotation", 0, 0.0))? == SHELF.replace("[10,", "[0,")
+}
+
+test "touch: paint goes on this thing only" {
+    let doc = parse(SHELF)?
+    let own = after(painted(SHELF, doc, "bird", [("roughness", "0.1")])?)?
+    assert own == SHELF.replace("\"metallic\": 1", "\"metallic\": 1, \"roughness\": 0.1")
+    let split = after(painted(SHELF, doc, "cup", [("color", "\"#ffffff\"")])?)?
+    assert split == SHELF.replace("{\"like\": \"oak\"}", "{\"like\": \"oak\"}, \"cup clay\": {\"color\": \"#ffffff\", \"roughness\": 0.5}").replace("\"clay\", \"position\"", "\"cup clay\", \"position\"")
+    // From then on it has its own.
+    assert painted(split, parse(split)?, "cup", [("roughness", "1")])?.len() == 1
+
+    assert after(dressed_in(doc, "cup", "tin"))? == SHELF.replace("\"clay\", \"position\"", "\"tin\", \"position\"")
+    assert after(dressed_in(doc, "cup", "walnut"))?.contains("\"oak\": {\"like\": \"oak\"}, \"walnut\": {\"like\": \"walnut\"}")
+    let p = paintwork(doc, "cup") ?? Paintwork { color: math.Vec3.ZERO, color_field: "", roughness: 0.0, roughness_field: "", per: 0.0, glow: 0.0 }
+    assert hex_of(p.color) == "#c4512d" && p.color_field == "color" && p.roughness == 0.5 && p.roughness_field == "roughness"
+    let o = paintwork(parse(after(dressed_in(doc, "cup", "oak"))?)?, "cup") ?? p
+    assert o.color_field == "tint" && o.roughness == 0.45 && o.roughness_field == "roughness_scale" && o.per == 0.45
+}
+
+test "touch: copies and what is left after deleting are good scenes" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let doc = parse(SHELF)?
+        assert complaints(SHELF) == "none"
+        let (name, make) = copied(SHELF, doc, "bird", v3(0.5, 0.0, 0.0), 3)?
+        assert name == "bird 2" && make.len() == 3
+        let two = after(make)?
+        assert complaints(two) == "none"
+        assert two.contains("\"objects.bird 2.position\": {\"0s\": [0.5, 0, 1], \"1s\": {\"value\": [1.5, 0, 1], \"ease\": \"in\"}}")
+        assert copied(two, parse(two)?, "bird 2", math.Vec3.ZERO, 3)?.0 == "bird 3"
+
+        for n in ["cup", "jug", "bird"] {
+            let left = after(removed_from(SHELF, doc, n))?
+            assert complaints(left) == "none"
+            assert !left.contains("\"$n\"") && !left.contains("objects.$n")
+        }
+        assert free_name(["a"], "b") == "b" && free_name(["left_shoe"], "left_shoe") == "left_shoe_2" && free_name(["b7", "b8"], "b7") == "b9"
+        assert said("left_shoe") == "Left shoe" && said("") == "" && said("Élan") == "Élan"
+    }
+}
+
+test "touch: every ready-made material can be shown on a ball" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let ready = ready_made()
+        for n in keys_of(ready) { assert complaints(sample_scene(child(ready, n).encode())) == "none" }
+    }
+}

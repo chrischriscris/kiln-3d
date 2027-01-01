@@ -1,0 +1,189 @@
+/// What an agent asks the person, at the spot in the picture that it is about. It never waits for an answer: that comes
+/// as the next thing they say, today or tomorrow. An answer can bring its changes along, and then one can look at what it
+/// would do before taking it.
+namespace kiln
+
+@derive(std.Json)
+pub struct Reply { name: str, changes: str = "" }
+
+@derive(std.Json)
+pub struct Question {
+    id: u64
+    text: str
+    /// The thing it is about, or else a point, or neither.
+    about: str = ""
+    at: Vec<f64> = []
+    replies: Vec<Reply> = []
+}
+
+/// By `held` of an `ASK`: they look at what an answer would do, stop that, take it, answer in their own words, leave it to
+/// the agent, or open the question.
+const PEEK: u32 = 0
+const UNPEEK: u32 = 1
+const PICK: u32 = 2
+const OWN_WORDS: u32 = 3
+const YOU_DECIDE: u32 = 4
+const UNFOLDED: u32 = 5
+
+const MOST_REPLIES: u64 = 4
+
+/// The scene as it was before someone looked at what an answer would do.
+pub struct Peeked { was: str, sources: Vec<Origin> }
+
+/// The question that an agent wrote.
+pub fn question_in(v: std.json.Value, id: u64) -> Question {
+    let all = child(v, "answers")
+    let replies: Vec<Reply> = []
+    for i in 0..all.len() {
+        let .Some(r) = all.at_view(i) else { continue }
+        // Some leave out the object when there is nothing to change.
+        if r.as_str() is .Some(s) { replies.push(Reply { name: s }) } else {
+            let make = child(r.to_owned(), "changes")
+            replies.push(Reply { name: text(r.to_owned(), .Null, "name"), changes: if make.len() > 0 { make.encode() } else { "" } })
+        }
+    }
+    let at = child(v, "at")
+    Question { id, text: text(v, .Null, "question"), about: text(v, .Null, "about"), at: if at.len() == 3 { as_list(at, 0.0) } else { [] }, replies }
+}
+
+/// The changes that an answer brings along.
+pub fn Reply.make(r: Reply, scene: str) -> Vec<Change> fails { Issue } { if r.changes.is_empty() { [] } else { changes_asked(parse("{\"changes\": ${r.changes}}")?, scene)? } }
+
+// ---- For the agent.
+
+/// Whether that can be asked of this scene, and what to tell the agent then.
+priv fn ask_person(a: Args, v: std.json.Value) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, std.sys.IoError } {
+    if child(v, "take_back").as_bool() == .Some(true) { return "Your open questions are gone from the picture." }
+    let q = question_in(v, 0)
+    if q.text.trim().is_empty() { fail Issue { path: "question", message: "is empty" } }
+    let (was, dir) = read_text(a)?
+    let doc = parse(was)?
+    if !q.about.is_empty() && object_index(doc, q.about) is .None { fail Issue { path: "about", message: "there is no object ${quote(q.about)}", suggestion: suggest(q.about, names_of(doc)) } }
+    if q.replies.len() == 1 || q.replies.len() > MOST_REPLIES { fail Issue { path: "answers", message: "give two to four, or none if they should write their own" } }
+    for i in 0..q.replies.len() {
+        if q.replies[i].name.trim().is_empty() { fail Issue { path: "answers[$i].name", message: "is empty" } }
+        let make = q.replies[i].make(was)?
+        // Better now than when they take it.
+        if make.len() > 0 { let _ = stood_up(edited(was, make)?.0, dir)? }
+    }
+    "The question stands in the picture${if q.about.is_empty() { "" } else { ", at ${q.about}" }}. Go on with whatever doesn't depend on the answer, or else end your turn now. The answer comes as the next thing the person says."
+}
+
+// ---- For the person.
+
+/// Shows the questions that are open. `fresh` was asked just now.
+pub fn Home.show_questions(d: Home, mut s: Showing, fresh: u64) needs { Window } {
+    s.asked = [Question { id: q.id, text: q.text.clone(), about: q.about.clone(), at: q.at.clone(), replies: [Reply { name: r.name.clone(), changes: r.changes.clone() } for r in q.replies] } for q in d.talk.questions]
+    s.asked_at = [-1.0]
+    let rows: Vec<str> = []
+    for q in s.asked {
+        let names: Vec<str> = ["{\"name\": ${quote(r.name)}, \"shows\": ${!r.changes.is_empty()}}" for r in q.replies]
+        rows.push("{\"id\": ${q.id}, \"text\": ${quote(q.text)}, \"about\": ${quote(if q.about.is_empty() { "" } else { said(q.about) })}, \"answers\": [${std.text.join(names, ", ")}]}")
+    }
+    Window.asks(std.bytes.of_str("{\"who\": ${quote(d.name())}, \"new\": $fresh, \"questions\": [${std.text.join(rows, ", ")}]}"))
+}
+
+/// Takes in what the agent asked, now that it was allowed to.
+pub fn Home.take_question(mut d: Home, mut s: Showing, v: std.json.Value) needs { Window } {
+    let fresh: u64 = 0
+    if child(v, "take_back").as_bool() == .Some(true) { d.talk.questions.clear() } else {
+        d.talk.asked += 1
+        fresh = d.talk.asked
+        let q = question_in(v, d.talk.asked)
+        d.add_row("ask", q.text)
+        d.talk.questions.push(move q)
+    }
+    d.show_questions(mut s, fresh)
+}
+
+/// Where each question belongs in the picture, from 0 to 1, if that changed. What is out of sight still gives a direction.
+pub fn Showing.tell_questions(mut s: Showing, now: u64) needs { Window } {
+    if s.asked.is_empty() && s.asked_at.is_empty() { return }
+    let p = s.params(s.view(now), s.width, s.height)
+    let out: Vec<f32> = []
+    for q in s.asked {
+        let spot: Option<math.Vec3> = if q.at.len() == 3 { .Some(v3(q.at[0].to_f32(), q.at[1].to_f32(), q.at[2].to_f32())) } else { .None }
+        if object_index(s.plain, q.about) is .Some(i) && i < s.world.things.len() && !s.surrounds(i, now) && !empty_box(s.world.things[i].bounds) {
+            let b = s.world.things[i].bounds
+            spot = .Some(v3(b.center().x, b.center().y, b.max.z))
+        }
+        let at: (f32, f32) = (0.5, 0.2)
+        if spot is .Some(x) { at = place_of(p, x) ?? (0.5, 0.95) }
+        out.push(at.0)
+        out.push(at.1)
+    }
+    if same_floats(out, s.asked_at) { return }
+    Window.ask_spots(out)
+    s.asked_at = move out
+}
+
+priv fn same_floats(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if (a[i] - b[i]).abs() > 1.0e-5 { return false } }
+    true
+}
+
+/// Shows what `make` would do, without a word to the file.
+pub fn Showing.peek(mut s: Showing, make: [Change], a: Args, now: u64) needs { Window, std.sys.Fs, std.tasks.Tasks } {
+    s.unpeek(a, now)
+    let was = Peeked { was: s.written.clone(), sources: [Origin { path: o.path.clone(), there: o.there, modified: o.modified, len: o.len } for o in s.sources] }
+    let ok = try {
+        s.take_in(edited(was.was, make)?.0, a, false)?
+        true
+    } catch { _ => false }
+    if !ok { return }
+    // The camera that one looks through is part of what an answer may change.
+    s.peeked = .Some(move was)
+    s.moved = now
+    s.marked = false
+    s.disturb()
+}
+
+/// Shows the scene as it is again.
+pub fn Showing.unpeek(mut s: Showing, a: Args, now: u64) needs { Window, std.sys.Fs, std.tasks.Tasks } {
+    let .Some(p) = s.peeked.take() else { return }
+    let p = move p
+    s.take_in(p.was, a, false) catch { _ => {} }
+    // Whatever happened to the files meanwhile is still to be seen.
+    s.sources = [Origin { path: o.path.clone(), there: o.there, modified: o.modified, len: o.len } for o in p.sources]
+    s.moved = now
+    s.follow_touch()
+    s.disturb()
+}
+
+/// Does what someone wants with a question. The words start with its number.
+pub fn Home.answer_to(mut d: Home, mut s: Showing, a: Args, e: Deed, words: str, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let cut = words.find("\n") catch { _ => words.len() }
+    let id = std.num.parse_u64(words[..cut]) ?? 0
+    let own: str = words[std.num.min(cut + 1, words.len())..].trim()
+    let which = std.u64.MAX
+    for i in 0..d.talk.questions.len() { if d.talk.questions[i].id == id { which = i } }
+    if e.held != PEEK { s.unpeek(a, now) }
+    if which == std.u64.MAX || e.held == UNPEEK { return }
+    if e.held == UNFOLDED {
+        s.let_go()
+        return
+    }
+    let q = d.talk.questions[which].text.clone()
+    let about = d.talk.questions[which].about.clone()
+    let k = e.x.to_u64()
+    let shown = own.clone()
+    let there = ""
+    if e.held == PEEK || e.held == PICK {
+        if k >= d.talk.questions[which].replies.len() { return }
+        let r = Reply { name: d.talk.questions[which].replies[k].name.clone(), changes: d.talk.questions[which].replies[k].changes.clone() }
+        let make = r.make(s.written) catch { Issue { .. } => [] }
+        if e.held == PEEK {
+            if make.len() > 0 { s.peek(make, a, now) }
+            return
+        }
+        shown = r.name.clone()
+        if make.len() > 0 {
+            let done = s.make(r.name, about, make, a, now)
+            there = if done { " It is in the scene already, with the changes that you gave." } else { " Its changes couldn't be made any more, because the scene is another one by now. Please make them." }
+        }
+    } else if e.held == YOU_DECIDE { shown = "You decide" } else if own.is_empty() { return }
+    let _ = d.talk.questions.remove(which) catch { std.NotFound { .. } => return }
+    d.show_questions(mut s, 0)
+    d.say_as(mut s, a, shown, "About your question “$q”: $shown.$there", [], now)
+}

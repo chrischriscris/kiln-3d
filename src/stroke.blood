@@ -1,0 +1,353 @@
+/// What a hand draws, as clean lines: smooth curves with corners where the hand turned sharply, or the simple shape that
+/// was meant. Nothing here knows about a window or a scene.
+namespace kiln
+
+/// Corners are looked for over this many steps to each side, and a turn by more than this is one, in degrees.
+const CORNER_STEPS: u64 = 4
+const CORNER_TURN: f64 = 52.0
+
+/// A simple shape that a rough one was meant to be.
+pub enum Neat {
+    Line { a: Pt, b: Pt }
+    Box { mid: Pt, size: Pt }
+    Oval { mid: Pt, size: Pt }
+    /// With straight sides, all around or not.
+    Corners { points: Vec<Pt>, closed: bool }
+}
+
+pub fn Pt.unit(p: Pt) -> Pt {
+    let l = p.long()
+    if l > 1.0e-300 { p.by(1.0 / l) } else { pt(0.0, 0.0) }
+}
+pub fn Pt.off(p: Pt, a: Pt, b: Pt) -> f64 {
+    let way = b.less(a)
+    let long = way.along(way)
+    let t = if long > 0.0 { std.f64.clamp(p.less(a).along(way) / long, 0.0, 1.0) } else { 0.0 }
+    p.less(a.toward(b, t)).long()
+}
+
+pub fn ink_length(p: [Pt]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 1..std.num.max(p.len(), 1) { sum += p[i].less(p[i - 1]).long() }
+    sum
+}
+
+/// The same line with points at even steps of about `step`, however fast the hand was.
+pub fn evened(p: [Pt], step: f64) -> Vec<Pt> {
+    let long = ink_length(p)
+    if p.len() < 2 || long <= 0.0 { return p.to_vec() }
+    let n = std.f64.clamp(std.f64.round(long / step), 1.0, 4000.0).to_u64()
+    let out: Vec<Pt> = [p[0]]
+    let gone: f64 = 0.0
+    let i: u64 = 1
+    for k in 1..n {
+        let want = long * k.to_f64() / n.to_f64()
+        while i + 1 < p.len() && gone + p[i].less(p[i - 1]).long() < want {
+            gone += p[i].less(p[i - 1]).long()
+            i += 1
+        }
+        let here = p[i].less(p[i - 1]).long()
+        out.push(p[i - 1].toward(p[i], if here > 0.0 { std.f64.min((want - gone) / here, 1.0) } else { 0.0 }))
+    }
+    out.push(p[p.len() - 1])
+    out
+}
+
+/// Whether the ends of a line are so close that it was meant to go around. `near` is always close enough.
+pub fn goes_around(p: [Pt], near: f64) -> bool {
+    let long = ink_length(p)
+    p.len() > 3 && long > near * 3.0 && p[0].less(p[p.len() - 1]).long() < std.f64.max(near, long * 0.07)
+}
+
+/// Lets a line that goes around end where it began, without the bits that stick out where the ends cross.
+priv fn closed_up(p: [Pt]) -> Vec<Pt> {
+    let n = p.len()
+    let some = std.num.max(n / 7, 1)
+    let best = (0u64, n - 1)
+    let far = p[0].less(p[n - 1]).long()
+    for i in 0..some { for j in n - some..n {
+        // A longer line is better than one that is a hair closer.
+        let d = p[i].less(p[j]).long() + (i + n - 1 - j).to_f64() * ink_length(p[..2]) * 0.2
+        if d < far {
+            far = d
+            best = (i, j)
+        }
+    } }
+    let out: Vec<Pt> = [q for q in p[best.0..best.1 + 1]]
+    let mid = out[0].toward(out[out.len() - 1], 0.5)
+    out[0] = mid
+    out[out.len() - 1] = mid
+    out
+}
+
+/// How sharply an even line turns at `i`, in degrees.
+priv fn turn_at(p: [Pt], i: u64, closed: bool) -> f64 {
+    let n = p.len()
+    let k = CORNER_STEPS
+    if !closed && (i < k || i + k >= n) { return 0.0 }
+    // The last point of one that goes around is the first again.
+    let m = if closed { n - 1 } else { n }
+    let a = p[i].less(p[(i + m - k) % m]).unit()
+    let b = p[(i + k) % m].less(p[i]).unit()
+    std.f64.atan2(a.across(b).abs(), a.along(b)) * 180.0 / std.f64.PI
+}
+
+/// Where an even line has corners.
+pub fn corners_of(p: [Pt], closed: bool) -> Vec<u64> {
+    let m = if closed { p.len() - 1 } else { p.len() }
+    if m < CORNER_STEPS * 2 + 1 { return [] }
+    let turns: Vec<f64> = [turn_at(p, i, closed) for i in 0..m]
+    let out: Vec<u64> = []
+    for i in 0..m {
+        if turns[i] < CORNER_TURN { continue }
+        let top = true
+        for d in 1..CORNER_STEPS + 1 {
+            let (before, after) = ((i + m - d) % m, (i + d) % m)
+            if (closed || i >= d) && turns[before] >= turns[i] || (closed || i + d < m) && turns[after] > turns[i] { top = false }
+        }
+        // A small bend all along isn't a corner: beside a real one the line goes on straight.
+        if top { out.push(i) }
+    }
+    out
+}
+
+/// Takes the trembling out. Points in `fixed` stay.
+priv fn calmed(p: [Pt], fixed: [u64], closed: bool, times: u64) -> Vec<Pt> {
+    let q = p.to_vec()
+    let n = q.len()
+    let hold: Vec<bool> = Vec.filled(n, false)
+    for i in fixed { hold[i] = true }
+    if !closed {
+        hold[0] = true
+        hold[n - 1] = true
+    }
+    for _ in 0..times {
+        let was = q.clone()
+        for i in 0..n {
+            if hold[i] || n < 3 { continue }
+            let (a, b) = (if i > 0 { was[i - 1] } else { was[n - 2] }, if i + 1 < n { was[i + 1] } else { was[1] })
+            q[i] = a.plus(b).by(0.25).plus(was[i].by(0.5))
+        }
+    }
+    q
+}
+
+/// The curve with these directions at its ends that goes nearest to the points, which it passes at `u`.
+priv fn nearest_curve(p: [Pt], u: [f64], t1: Pt, t2: Pt) -> Curved {
+    let n = p.len()
+    let (a, z) = (p[0], p[n - 1])
+    let (aa, ab, bb, xa, xb) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    for i in 0..n {
+        let t = u[i]
+        let v = 1.0 - t
+        let q1 = t1.by(3.0 * t * v * v)
+        let q2 = t2.by(3.0 * t * t * v)
+        aa += q1.along(q1)
+        ab += q1.along(q2)
+        bb += q2.along(q2)
+        let d = p[i].less(a.by(v * v * v + 3.0 * t * v * v)).less(z.by(t * t * t + 3.0 * t * t * v))
+        xa += q1.along(d)
+        xb += q2.along(d)
+    }
+    let long = z.less(a).long()
+    let all = ink_length(p)
+    let det = aa * bb - ab * ab
+    let l = if det.abs() > 1.0e-9 * aa * bb { (xa * bb - xb * ab) / det } else { 0.0 }
+    let r = if det.abs() > 1.0e-9 * aa * bb { (aa * xb - ab * xa) / det } else { 0.0 }
+    // Handles that go backwards or far away make loops.
+    if l < long * 0.02 || r < long * 0.02 || l > all * 1.2 || r > all * 1.2 {
+        l = all / 3.0
+        r = all / 3.0
+    }
+    Curved { a: a.plus(t1.by(l)), b: z.plus(t2.by(r)), to: z }
+}
+
+/// A better guess for where the curve passes `p`.
+priv fn passes_at(c: Curved, from_: Pt, p: Pt, t: f64) -> f64 {
+    let d = c.at(from_, t).less(p)
+    let v = 1.0 - t
+    let d1 = c.a.less(from_).by(3.0 * v * v).plus(c.b.less(c.a).by(6.0 * v * t)).plus(c.to.less(c.b).by(3.0 * t * t))
+    let d2 = c.b.less(c.a.by(2.0)).plus(from_).by(6.0 * v).plus(c.to.less(c.b.by(2.0)).plus(c.a).by(6.0 * t))
+    let below = d1.along(d1) + d.along(d2)
+    if below.abs() < 1.0e-300 { t } else { std.f64.clamp(t - d.along(d1) / below, 0.0, 1.0) }
+}
+
+/// Goes along `p` with as few curves as stay within `off`.
+priv fn fit_curves(p: [Pt], t1: Pt, t2: Pt, off: f64, mut out: Trace) {
+    let n = p.len()
+    if n == 2 {
+        let l = p[1].less(p[0]).long() / 3.0
+        out.curve_to(p[0].plus(t1.by(l)), p[1].plus(t2.by(l)), p[1])
+        return
+    }
+    let u: Vec<f64> = [0.0]
+    for i in 1..n { u.push(u[i - 1] + p[i].less(p[i - 1]).long()) }
+    let long = std.f64.max(u[n - 1], 1.0e-300)
+    for i in 0..n { u[i] = u[i] / long }
+    let worst = n / 2
+    for round in 0u64..6 {
+        let c = nearest_curve(p, u, t1, t2)
+        let far: f64 = 0.0
+        for i in 1..n - 1 {
+            let d = c.at(p[0], u[i]).less(p[i]).long()
+            if d > far {
+                far = d
+                worst = i
+            }
+        }
+        if far <= off {
+            out.curves.push(c)
+            return
+        }
+        if far > off * 6.0 { break }
+        for i in 1..n - 1 { u[i] = passes_at(c, p[0], p[i], u[i]) }
+    }
+    // Two points right beside each other are of no use to whoever changes the line later.
+    worst = std.num.clamp(worst, std.num.max(n / 6, 1), n - 1 - std.num.max(n / 6, 1))
+    let k = std.num.min(std.num.min(worst, n - 1 - worst), 2)
+    let mid = p[worst - k].less(p[worst + k]).unit()
+    if mid == pt(0.0, 0.0) { mid = t1.by(-1.0) }
+    fit_curves(p[..worst + 1], t1, mid, off, mut out)
+    fit_curves(p[worst..], mid.by(-1.0), t2, off, mut out)
+}
+
+/// The direction in which a stretch starts.
+priv fn sets_out(p: [Pt]) -> Pt { p[std.num.min(3u64, p.len() - 1)].less(p[0]).unit() }
+priv fn comes_in(p: [Pt]) -> Pt { p[p.len() - 1 - std.num.min(3u64, p.len() - 1)].less(p[p.len() - 1]).unit() }
+
+/// A stretch without corners: straight if the hand meant that.
+priv fn fit_stretch(p: [Pt], t1: Pt, t2: Pt, off: f64, mut out: Trace) {
+    let n = p.len()
+    let (a, b) = (p[0], p[n - 1])
+    let far: f64 = 0.0
+    for q in p { far = std.f64.max(far, q.off(a, b)) }
+    if n < 2 { return }
+    if far < std.f64.max(off, a.less(b).long() * 0.012) { out.line_to(b) } else { fit_curves(p, t1, t2, off, mut out) }
+}
+
+/// What a hand drew, as a smooth line with as few points as it takes. `point` is as much as one sees: a point on the
+/// screen, in the units of the drawing.
+pub fn smoothed(drawn: [Pt], closed: bool, point: f64) -> Trace {
+    let p = evened(drawn, point * 3.0)
+    if closed { p = evened(closed_up(p), point * 3.0) }
+    let turns = corners_of(p, closed)
+    let off = point * 1.6
+    if closed && turns.len() > 0 && turns[0] > 0 {
+        // It starts at a corner then, so that no smooth place has a seam.
+        let m = p.len() - 1
+        let k = turns[0]
+        p = [p[(i + k) % m] for i in 0..m + 1]
+        for i in 0..turns.len() { turns[i] -= k }
+    }
+    let q = calmed(p, turns, closed && turns.len() == 0, 3)
+    let n = q.len()
+    let out = Trace { start: q[0], closed }
+    if closed && turns.len() == 0 {
+        let k = std.num.min(2, n - 2)
+        let way = q[k].less(q[n - 1 - k]).unit()
+        fit_curves(q, way, way.by(-1.0), off, mut out)
+        return out
+    }
+    let ends: Vec<u64> = [i for i in turns if i > 0]
+    ends.push(n - 1)
+    let from_: u64 = 0
+    for e in ends {
+        if e > from_ { fit_stretch(q[from_..e + 1], sets_out(q[from_..e + 1]), comes_in(q[from_..e + 1]), off, mut out) }
+        from_ = e
+    }
+    out
+}
+
+// ---- What was meant.
+
+/// The fewest points of a line that keep it within `off`.
+pub fn thinned(p: [Pt], off: f64) -> Vec<Pt> {
+    let n = p.len()
+    if n < 3 { return p.to_vec() }
+    let far: f64 = 0.0
+    let at: u64 = 0
+    for i in 1..n - 1 {
+        let d = p[i].off(p[0], p[n - 1])
+        if d > far {
+            far = d
+            at = i
+        }
+    }
+    if far <= off { return [p[0], p[n - 1]] }
+    let out = thinned(p[..at + 1], off)
+    let rest = thinned(p[at..], off)
+    for q in rest[1..] { out.push(q) }
+    out
+}
+
+/// Almost level, almost upright and almost the same become that.
+priv fn squared_up(a: Pt, b: Pt) -> Pt {
+    let d = b.less(a)
+    let small = d.long() * 0.08
+    pt(if d.x.abs() < small { a.x } else { b.x }, if d.y.abs() < small { a.y } else { b.y })
+}
+priv fn evenly_sized(size: Pt) -> Pt {
+    let m = (size.x + size.y) * 0.5
+    if (size.x - size.y).abs() < m * 0.16 { pt(m, m) } else { size }
+}
+
+/// The corners of something with straight sides that goes around.
+priv fn sides_of(p: [Pt], off: f64) -> Vec<Pt> {
+    // It is cut where it is farthest from the middle, which is a corner if there is one.
+    let m = p.len() - 1
+    let mid = pt(0.0, 0.0)
+    for q in p[..m] { mid = mid.plus(q.by(1.0 / m.to_f64())) }
+    let k: u64 = 0
+    for i in 0..m { if p[i].less(mid).long() > p[k].less(mid).long() { k = i } }
+    let around: Vec<Pt> = [p[(i + k) % m] for i in 0..m + 1]
+    // The point across from it splits it in two.
+    let far: u64 = 0
+    for i in 0..m { if around[i].less(around[0]).long() > around[far].less(around[0]).long() { far = i } }
+    let out = thinned(around[..far + 1], off)
+    let rest = thinned(around[far..], off)
+    for q in rest[1..rest.len() - 1] { out.push(q) }
+    out
+}
+
+/// The simple shape that a line was meant to be, or none if it isn't like any.
+pub fn meant(drawn: [Pt], closed: bool, point: f64) -> Option<Neat> {
+    let p = evened(drawn, std.f64.max(point * 2.0, ink_length(drawn) / 300.0))
+    if p.len() < 4 { return .None }
+    if !closed {
+        let (a, b) = (p[0], p[p.len() - 1])
+        let long = a.less(b).long()
+        let far: f64 = 0.0
+        for q in p { far = std.f64.max(far, q.off(a, b)) }
+        if far < long * 0.09 { return .Some(.Line { a, b: squared_up(a, b) }) }
+        let all = ink_length(p)
+        let few = thinned(p, all * 0.035)
+        return if few.len() <= 7 && corners_of(evened(p, all / 60.0), false).len() + 2 >= few.len() { .Some(.Corners { points: move few, closed: false }) } else { .None }
+    }
+    p = closed_up(p)
+    let (lo, hi) = box_of([p.clone()])
+    let size = hi.less(lo)
+    let mid = lo.toward(hi, 0.5)
+    let half = size.by(0.5)
+    if half.x <= 0.0 || half.y <= 0.0 { return .None }
+    let (round, square) = (0.0f64, 0.0f64)
+    for q in p {
+        let (x, y) = ((q.x - mid.x) / half.x, (q.y - mid.y) / half.y)
+        round += (std.f64.hypot(x, y) - 1.0).abs() / p.len().to_f64()
+        square += (1.0 - std.f64.max(x.abs(), y.abs())).abs() / p.len().to_f64()
+    }
+    // A hand cuts the corners of a box, and an oval leans a little.
+    if square < 0.075 && square < round { return .Some(.Box { mid, size: evenly_sized(size) }) }
+    if round < 0.11 { return .Some(.Oval { mid, size: evenly_sized(size) }) }
+    let few = sides_of(p, size.long() * 0.06)
+    if few.len() >= 3 && few.len() <= 8 { .Some(.Corners { points: move few, closed: true }) } else { .None }
+}
+
+/// A line through a simple shape.
+pub fn Neat.line(n: Neat) -> Trace {
+    match n {
+        .Line { a, b } => through_points([a, b], false, false)
+        .Box { mid, size } => rounded(mid.less(size.by(0.5)), mid.plus(size.by(0.5)), 0.0, 0.0)
+        .Oval { mid, size } => ellipse_at(mid, size.x * 0.5, size.y * 0.5)
+        .Corners { points, closed } => through_points(points, closed, false)
+    }
+}

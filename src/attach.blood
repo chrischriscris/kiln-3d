@@ -1,0 +1,203 @@
+/// Objects that go along with others: held in a hand, worn on a head, or riding on a tray.
+namespace kiln
+
+/// What an object is on, and since when. Times are in seconds.
+pub struct Hold {
+    object: u64
+    /// Empty for the object as a whole.
+    bone: str
+    /// Before this it stands where its own position says. Without it, that position is seen from the bone.
+    from_: Option<f64>
+    /// After this it stays where it was then.
+    until: Option<f64>
+}
+
+/// A place and a direction, without a size.
+@derive(Copy)
+pub struct Stand { turn: math.Quat, at: math.Vec3 }
+
+priv fn Stand.then(a: Stand, b: Stand) -> Stand { Stand { turn: a.turn.mul(b.turn).normalize_or_identity(), at: a.at.add(a.turn.mul_vec3(b.at)) } }
+priv fn Stand.back(a: Stand) -> Stand {
+    let turn = a.turn.conjugate()
+    Stand { turn, at: turn.mul_vec3(a.at).neg() }
+}
+/// The place of something of a certain size there.
+pub fn Stand.sized(a: Stand, scale: math.Vec3) -> math.Transform { math.Transform.from_scale_rotation_translation(scale, a.turn, a.at) }
+
+/// The pose of one object at one moment, kept while a scene is being set up.
+pub struct Struck {
+    moment: u64
+    object: u64
+    pose: Vec<math.Transform>
+    goals: Vec<Option<math.Vec3>>
+    /// Whether it still has to be finished, and whether something used it before that.
+    open: bool
+    asked: bool
+}
+
+/// Splits "hero.right_hand" into an object and a bone. Objects may have dots in their names too.
+pub fn split_on(names: [str], word: str) -> Option<(u64, str)> {
+    if word.is_empty() { return .None }
+    if position_of(names, word) is .Some(i) { return .Some((i, "")) }
+    let best: Option<(u64, str)> = .None
+    let long: u64 = 0
+    for i in 0..names.len() {
+        if names[i].len() >= long && !names[i].is_empty() && word.starts_with("${names[i]}.") {
+            long = names[i].len()
+            best = .Some((i, word[long + 1..].clone()))
+        }
+    }
+    best
+}
+
+/// One moment of a scene: `w` counts the earlier ones that it needs, and what comes after those is now.
+priv fn Scene.moment(s: Scene, w: u64) -> view Scene from { s } { if w < s.past.len() { s.past[w] } else { s } }
+
+/// The moment at `time`, which is `w` when it isn't a past one.
+priv fn Scene.when(s: Scene, time: f64, w: u64) -> u64 {
+    for i in 0..s.past.len() { if s.past[i].time == time { return i } }
+    w
+}
+
+/// Where an object stands by itself, as if it was on nothing.
+priv fn Stage.alone(mut st: Stage, s: Scene, i: u64) -> Stand needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let o = s.objects[i]
+    if o.grip != math.Vec3.ZERO { return Stand { turn: o.rotation, at: o.position.sub(math.Transform.from_scale_rotation_translation(o.scale, o.rotation, math.Vec3.ZERO).transform_vector3(o.grip)) } }
+    if !o.bottom { return Stand { turn: o.rotation, at: o.position } }
+    if o.shape is .File(file) && s.files[file].model is .Some(model) {
+        let k = st.figure(s, i, model)
+        return Stand { turn: o.rotation, at: stand(o, st.at_rest(k, o.rotation, o.scale)) }
+    }
+    let p = st.mesh(s, o.shape, o.shading)?
+    Stand { turn: o.rotation, at: stand(o, st.fit(p, math.Transform.from_scale_rotation_translation(o.scale, o.rotation, math.Vec3.ZERO), o.rotation, o.scale)) }
+}
+
+/// Where an object is at moment `w`, whatever its own bones do.
+pub fn Stage.spot(mut st: Stage, s: Scene, w: u64, i: u64) -> Stand needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let now = s.moment(w)
+    if now.objects[i].strewn.len() > 0 { return now.objects[i].strewn[0] }
+    let .Some(h) = now.objects[i].on else { return st.alone(now, i)? }
+    let end = if h.until is .Some(u) && u < now.time { s.when(u, w) } else { w }
+    let .Some(f) = h.from_ else {
+        let holder = st.holder(s, end, h)?
+        return holder.then(st.alone(s.moment(end), i)?)
+    }
+    if now.time <= f { return st.alone(now, i)? }
+    let start = s.when(f, w)
+    let first = st.holder(s, start, h)?
+    let last = st.holder(s, end, h)?
+    last.then(first.back()).then(st.alone(s.moment(start), i)?)
+}
+
+/// Where the bone is that holds something. It has the model's own directions when the model is at rest.
+priv fn Stage.holder(mut st: Stage, s: Scene, w: u64, h: Hold) -> Stand needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let base = st.spot(s, w, h.object)?
+    let now = s.moment(w)
+    let o = now.objects[h.object]
+    if h.bone.is_empty() { return base }
+    let .File(file) = o.shape else { return base }
+    let .Some(model) = now.files[file].model else { return base }
+    let .Some(k) = st.library.models[model].bone(h.bone) else { return base }
+    let q = st.strike_pose(s, w, h.object, model)?
+    let there = st.struck[q].pose[k]
+    let m = st.library.models[model]
+    let turn = quat_of(math.Mat3.from_cols(there.x_axis.normalize_or_zero(), there.y_axis.normalize_or_zero(), there.z_axis.normalize_or_zero()))
+    Stand { turn: base.turn.mul(turn).mul(m.rest_turn[k].conjugate()).mul(m.own()).normalize_or_identity(), at: base.sized(o.scale).transform_point3(there.transform_point3(m.end(k))) }
+}
+
+/// A point as something would have it for its `position` if it was `on` object `i`.
+pub fn Stage.seen_on(mut st: Stage, s: Scene, i: u64, p: math.Vec3) -> math.Vec3 needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let there = st.spot(s, s.past.len(), i)?
+    there.turn.conjugate().mul_vec3(p.sub(there.at))
+}
+
+/// Works out the pose of object `i`, and says where in `struck` it is.
+///
+/// A hand can reach for what the other hand holds, and then the pose depends on itself. So it starts without
+/// reaching, and is worked out again until nothing changes any more.
+pub fn Stage.strike_pose(mut st: Stage, s: Scene, w: u64, i: u64, model: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    for q in 0..st.struck.len() {
+        if st.struck[q].moment != w || st.struck[q].object != i { continue }
+        st.struck[q].asked = true
+        return q
+    }
+    let now = s.moment(w)
+    let o = now.objects[i]
+    let here = st.spot(s, w, i)?.sized(o.scale)
+    let q = st.struck.len()
+    let first = st.library.models[model].pose(o, now.time, [])
+    let reaches = false
+    for b in o.bones { if b.reach is .Some(_) { reaches = true } }
+    let deep: u64 = 0
+    for x in st.struck { if x.open { deep += 1 } }
+    st.struck.push(Struck { moment: w, object: i, pose: move first, goals: [], open: reaches, asked: false })
+    if !reaches { return q }
+    for _ in 0u64..(if deep < 3 { 12 } else { 1 }) {
+        st.struck[q].asked = false
+        let goals = st.goals(s, w, i, here)?
+        let next = st.library.models[model].pose(o, now.time, goals)
+        let done = !st.struck[q].asked || nearly_same(next, st.struck[q].pose)
+        st.struck[q].pose = move next
+        st.struck[q].goals = move goals
+        if done { break }
+        // Whatever was built on the pose before is no good any more.
+        st.struck.truncate(q + 1)
+    }
+    st.struck[q].open = false
+    q
+}
+
+priv fn nearly_same(a: [math.Transform], b: [math.Transform]) -> bool {
+    for i in 0..a.len() { if a[i].translation.sub(b[i].translation).length() > 1.0e-6 || a[i].x_axis.sub(b[i].x_axis).length() > 1.0e-6 || a[i].y_axis.sub(b[i].y_axis).length() > 1.0e-6 { return false } }
+    true
+}
+
+/// Where the bones of object `i` reach, in its model. `here` is where that is.
+priv fn Stage.goals(mut st: Stage, s: Scene, w: u64, i: u64, here: math.Transform) -> Vec<Option<math.Vec3>> needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    let out: Vec<Option<math.Vec3>> = []
+    let now = s.moment(w)
+    for b in now.objects[i].bones {
+        let at: Option<math.Vec3> = .None
+        if b.reach is .Some(aim) {
+            at = .Some(match aim {
+                .Place { at } => at
+                .Thing { object, grip } => st.spot(s, w, object)?.sized(now.objects[object].scale).transform_point3(grip)
+            })
+        }
+        out.push(if at is .Some(p) && here.try_inverse() is .Some(back) { .Some(back.transform_point3(p)) } else { .None })
+    }
+    out
+}
+
+/// Whether following `on` from any object leads back to it.
+priv fn check_loops(on: [Option<u64>], names: [str], path: str, mut out: Vec<Issue>) {
+    for i in 0..on.len() {
+        let k = on[i]
+        let n: u64 = 0
+        while k is .Some(j) && j != i && n < on.len() {
+            k = on[j]
+            n += 1
+        }
+        if k is .Some(j) && j == i {
+            out.push(Issue { path: path.replace("#", "$i"), message: "${quote(names[i])} would hang from itself, through what it is on" })
+            return
+        }
+    }
+}
+
+/// What an object is on has to be there, and have that bone. `broken` is when a mesh may be missing because of other mistakes.
+priv fn check_on(word: str, own: str, names: [str], shapes: [str], meshes: [str], library: Library, models: [Option<u64>], rigs: [Option<Model>], broken: bool, path: str, mut out: Vec<Issue>) {
+    if word.is_empty() { return }
+    let .Some((k, bone)) = split_on(names, word) else {
+        let head = split_path(word)[0].clone()
+        out.push(Issue { path: path.clone(), message: "there is no object called ${quote(head)}; write an object, or an object and its bone: \"hero.right_hand\"", suggestion: suggest(head, names) })
+        return
+    }
+    if names[k] == own {
+        out.push(Issue { path: path.clone(), message: "is the object itself; name another one" })
+        return
+    }
+    if bone.is_empty() { return }
+    let which = position_of(meshes, shapes[k])
+    if which is .Some(j) && rigs[j] is .Some(r) { check_bone(r, bone, path, mut out) } else if which is .Some(j) && models[j] is .Some(m) { check_bone(library.models[m], bone, path, mut out) } else if which is .None || !broken { out.push(Issue { path: path.clone(), message: "${quote(names[k])} has no bones; to go along with all of it, write only ${quote(names[k])}" }) }
+}

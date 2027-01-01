@@ -1,0 +1,31 @@
+{
+  "render": {"width": 960, "height": 540, "samples": 128},
+  "environment": {"color": "#cfd8e3", "top_color": "#7fa3d1", "strength": 0.6},
+  "materials": {
+    "table": {"color": "#b8b2a7", "roughness": 0.7},
+    "glaze": {"color": "#1f6f78", "roughness": 0.15},
+    "clay": {"color": "#c98f62", "roughness": 0.8},
+    "steel": {"color": "#d9d9de", "metallic": 1, "roughness": 0.25}
+  },
+  "meshes": {
+    "mug": {"parts": [
+      {"name": "body", "shape": "cylinder", "size": [0.08, 0.08, 0.1], "round": 0.008},
+      {"name": "handle", "shape": "tube", "points": [[0.035, 0, 0.03], [0.07, 0, 0.025], [0.07, 0, -0.02], [0.035, 0, -0.03]], "radius": 0.006, "blend": 0.012},
+      {"name": "inside", "shape": "cylinder", "op": "cut", "size": [0.07, 0.07, 0.1], "round": 0.01, "position": [0, 0, 0.006], "blend": 0.003},
+      {"name": "foot", "shape": "box", "op": "paint", "material": "clay", "size": [0.1, 0.1, 0.03], "position": [0, 0, -0.05]}
+    ]},
+    "gear": {"parts": [
+      {"name": "disc", "shape": "cylinder", "size": [0.1, 0.1, 0.02]},
+      {"name": "teeth", "shape": "box", "size": [0.014, 0.012, 0.02], "top": 0.8, "position": [0.055, 0, 0], "around": {"count": 16}},
+      {"name": "bore", "shape": "cylinder", "op": "cut", "size": [0.03, 0.03, 0.1]},
+      {"name": "holes", "shape": "cylinder", "op": "cut", "size": [0.02, 0.02, 0.1], "position": [0.032, 0, 0], "around": {"count": 5}}
+    ]}
+  },
+  "objects": [
+    {"name": "table", "shape": "plane", "material": "table", "scale": 3},
+    {"name": "mug", "shape": "mug", "material": "glaze", "anchor": "bottom"},
+    {"name": "gear", "shape": "gear", "material": "steel", "anchor": "bottom", "position": [-0.13, 0.02, 0]}
+  ],
+  "camera": {"frame": ["mug", "gear"], "from": [0.2, -1.6, 1.1]},
+  "lights": [{"type": "sun", "power": 3, "direction": [-0.5, 0.6, -1], "angle": 2}]
+}

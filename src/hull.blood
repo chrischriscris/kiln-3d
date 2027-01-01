@@ -1,0 +1,854 @@
+/// Convex solids: finding the one around some points, how heavy it is, and where two of them touch.
+/// All of this is plain sums and square roots, so every computer gets the same out of it.
+namespace kiln
+
+@derive(Copy)
+pub struct Facet { n: math.Vec3, d: f32, first: u32, count: u32 }
+/// An edge from `a` to `b`, and the two facets that meet there.
+@derive(Copy)
+pub struct Ridge { a: u32, b: u32, left: u32, right: u32 }
+
+pub struct Hull {
+    points: Vec<math.Vec3> = []
+    facets: Vec<Facet> = []
+    /// The corners of all facets, anticlockwise from outside.
+    rims: Vec<u32> = []
+    ridges: Vec<Ridge> = []
+    /// How much is added all around. A ball is one point with this.
+    round: f32 = 0.0
+    /// Something that is round about its own z has corners all the same, and turns one of them to whatever it meets.
+    wheel: bool = false
+    middle: math.Vec3 = math.Vec3.ZERO
+}
+
+@derive(Copy)
+priv struct Chip { v: [u32; 3], next: [u32; 3], n: math.Vec3, d: f32, far: f32, top: u32, alive: bool }
+
+priv fn chip(points: [math.Vec3], a: u32, b: u32, c: u32) -> Chip {
+    let p = points[a.to_u64()]
+    // Twice as many digits, as these can be long and thin.
+    let (ux, uy, uz) = long_way(points[b.to_u64()], p)
+    let (vx, vy, vz) = long_way(points[c.to_u64()], p)
+    let (x, y, z) = (uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx)
+    let l = std.f64.max(std.f64.sqrt(x * x + y * y + z * z), 1.0e-60)
+    let n = v3((x / l).to_f32(), (y / l).to_f32(), (z / l).to_f32())
+    Chip { v: [a, b, c], next: [NOTHING; 3], n, d: n.dot(p), far: 0.0, top: NOTHING, alive: true }
+}
+
+@inline(always)
+priv fn long_way(a: math.Vec3, b: math.Vec3) -> (f64, f64, f64) { (a.x.to_f64() - b.x.to_f64(), a.y.to_f64() - b.y.to_f64(), a.z.to_f64() - b.z.to_f64()) }
+
+priv fn furthest(points: [math.Vec3], way: math.Vec3) -> u64 {
+    let best: u64 = 0
+    let much = std.f32.NEG_INFINITY
+    for i in 0..points.len() {
+        let d = points[i].dot(way)
+        if d > much {
+            much = d
+            best = i
+        }
+    }
+    best
+}
+
+/// The solid around `points`, with `most` corners at most: those that stick out furthest come first, so what is left out is
+/// small. Something flat gets a little thickness.
+pub fn hull_of(points: [math.Vec3], most: u64) -> Option<Hull> {
+    if points.len() == 0 { return .None }
+    let b = Box3 {}
+    for p in points { b = b.add(p) }
+    let size = b.size()
+    let long = std.f32.max(size.x, std.f32.max(size.y, size.z))
+    if !(long > 1.0e-6) || !std.f32.is_finite(long) { return .None }
+    // Two points far from each other, one far from the line between them, and one far from the plane through them.
+    let way = if size.x >= size.y && size.x >= size.z { math.Vec3.X } else if size.y >= size.z { math.Vec3.Y } else { math.Vec3.Z }
+    let i0 = furthest(points, way.neg())
+    let i1 = furthest(points, way)
+    let line = points[i1].sub(points[i0]).normalize_or_zero()
+    let i2: u64 = 0
+    let much: f32 = -1.0
+    for i in 0..points.len() {
+        let d = points[i].sub(points[i0]).cross(line).length_sq()
+        if d > much {
+            much = d
+            i2 = i
+        }
+    }
+    let least_wide = long * 1.0e-3
+    if much < least_wide * least_wide {
+        // A line. Make it a stick.
+        let side = (if line.x.abs() < 0.7 { math.Vec3.X } else { math.Vec3.Y }).cross(line).normalize_or_zero().scale(long * 0.005)
+        let up = line.cross(side)
+        let all: Vec<math.Vec3> = []
+        for p in [points[i0], points[i1]] { for q in [side, up, side.neg(), up.neg()] { all.push(p.add(q)) } }
+        return hull_of(all, most)
+    }
+    let n = points[i1].sub(points[i0]).cross(points[i2].sub(points[i0])).normalize_or_zero()
+    let i3: u64 = 0
+    much = -1.0
+    for i in 0..points.len() {
+        let d = points[i].sub(points[i0]).dot(n).abs()
+        if d > much {
+            much = d
+            i3 = i
+        }
+    }
+    if much < least_wide {
+        let by = n.scale(long * 0.0025)
+        let all: Vec<math.Vec3> = []
+        for p in points {
+            all.push(p.add(by))
+            all.push(p.sub(by))
+        }
+        return hull_of(all, most)
+    }
+    let below = points[i3].sub(points[i0]).dot(n) < 0.0
+    let (a, c1, c2, d) = (i0.to_u32(), if below { i1.to_u32() } else { i2.to_u32() }, if below { i2.to_u32() } else { i1.to_u32() }, i3.to_u32())
+    let all: Vec<Chip> = [chip(points, a, c1, c2), chip(points, a, d, c1), chip(points, c1, d, c2), chip(points, c2, d, a)]
+    link(mut all, 0)
+    let eps = long * 1.0e-5
+    // The points outside, each in a list with others outside the same shard.
+    let after: Vec<u32> = Vec.filled(points.len(), NOTHING)
+    for i in 0..points.len() { hang(mut all, mut after, points, i, 0, eps) }
+    let corners: u64 = 4
+    let tried: u64 = 0
+    while corners < most && tried < most * 4 {
+        tried += 1
+        let top: Option<u64> = .None
+        let far: f32 = if corners < 16 { 0.0 } else { long * 1.0e-4 }
+        for i in 0..all.len() { if all[i].alive && all[i].top != NOTHING && all[i].far > far {
+            far = all[i].far
+            top = .Some(i)
+        } }
+        let .Some(t) = top else { break }
+        let eye: u64 = all[t].top.to_u64()
+        let k = all[t].top
+        while k != NOTHING {
+            if points[k.to_u64()].dot(all[t].n) > points[eye].dot(all[t].n) { eye = k.to_u64() }
+            k = after[k.to_u64()]
+        }
+        // All shards that the point can see go, and it is joined to the edge of the hole.
+        let seen: Vec<u64> = [t]
+        all[t].alive = false
+        let rim: Vec<(u32, u32, u32)> = []
+        let q: u64 = 0
+        while q < seen.len() {
+            let s = all[seen[q]]
+            q += 1
+            for e in 0u64..3 {
+                let o = s.next[e].to_u64()
+                if !all[o].alive { continue }
+                if points[eye].dot(all[o].n) - all[o].d > eps * 0.5 {
+                    all[o].alive = false
+                    seen.push(o)
+                } else { rim.push((s.v[e], s.v[(e + 1) % 3], s.next[e])) }
+            }
+        }
+        let start = all.len()
+        // One shard may have been counted as the edge and then gone after all.
+        let hole: Vec<(u32, u32, u32)> = [r for r in rim if all[r.2.to_u64()].alive]
+        for r in hole { all.push(chip(points, r.0, r.1, eye.to_u32())) }
+        for i in 0..hole.len() {
+            let o = hole[i].2.to_u64()
+            all[start + i].next[0] = hole[i].2
+            for e in 0u64..3 { if all[o].v[e] == hole[i].1 && all[o].v[(e + 1) % 3] == hole[i].0 { all[o].next[e] = (start + i).to_u32() } }
+            for j in 0..hole.len() {
+                if hole[j].0 == hole[i].1 { all[start + i].next[1] = (start + j).to_u32() }
+                if hole[j].1 == hole[i].0 { all[start + i].next[2] = (start + j).to_u32() }
+            }
+        }
+        for x in seen {
+            let k = all[x].top
+            while k != NOTHING {
+                let then = after[k.to_u64()]
+                if k.to_u64() != eye { hang(mut all, mut after, points, k.to_u64(), start, eps) }
+                k = then
+            }
+        }
+        corners += 1
+    }
+    let left: Vec<Chip> = [s for s in all if s.alive]
+    for s in left { for e in s.next { if e == NOTHING { return box_hull(b) } } }
+    .Some(flattened(points, all, long) ?? return box_hull(b))
+}
+
+/// What to fall back on.
+priv fn box_hull(b: Box3) -> Option<Hull> {
+    let c = b.center()
+    .Some(cuboid(b.size().scale(0.5)).moved(c))
+}
+
+/// Finds the neighbours of the shards from `from` on.
+priv fn link(mut all: Vec<Chip>, from: u64) {
+    for i in from..all.len() { for e in 0u64..3 { for j in from..all.len() { for f in 0u64..3 {
+        if all[j].v[f] == all[i].v[(e + 1) % 3] && all[j].v[(f + 1) % 3] == all[i].v[e] { all[i].next[e] = j.to_u32() }
+    } } } }
+}
+
+/// Puts a point on the list of the shard, from `from` on, that it is furthest outside of.
+priv fn hang(mut all: Vec<Chip>, mut after: Vec<u32>, points: [math.Vec3], i: u64, from: u64, eps: f32) {
+    let best: Option<u64> = .None
+    let far = eps
+    for s in from..all.len() {
+        if !all[s].alive { continue }
+        let d = points[i].dot(all[s].n) - all[s].d
+        if d > far {
+            far = d
+            best = .Some(s)
+        }
+    }
+    let .Some(s) = best else { return }
+    after[i] = all[s].top
+    all[s].top = i.to_u32()
+    all[s].far = std.f32.max(all[s].far, far)
+}
+
+priv fn Chip.area(s: Chip, points: [math.Vec3]) -> f32 { points[s.v[1].to_u64()].sub(points[s.v[0].to_u64()]).cross(points[s.v[2].to_u64()].sub(points[s.v[0].to_u64()])).length() }
+
+/// Joins shards that lie in one plane to facets, and gives the whole its edges.
+priv fn flattened(points: [math.Vec3], all: [Chip], long: f32) -> Option<Hull> {
+    let out = Hull {}
+    let group: Vec<u32> = Vec.filled(all.len(), NOTHING)
+    // The largest first, as their directions are the most certain.
+    let order: Vec<(f32, u64)> = [(all[i].area(points), i) for i in 0..all.len() if all[i].alive]
+    order.sort_by { x, y => if x.0 > y.0 { .Less } else if x.0 < y.0 { .Greater } else { x.1.cmp(y.1) } }
+    let named: Vec<u32> = Vec.filled(points.len(), NOTHING)
+    for o in order {
+        if group[o.1] != NOTHING { continue }
+        let g = out.facets.len().to_u32()
+        let (n, d) = (all[o.1].n, all[o.1].d)
+        let own: Vec<u64> = [o.1]
+        group[o.1] = g
+        let q: u64 = 0
+        while q < own.len() {
+            let s = all[own[q]]
+            q += 1
+            for e in s.next {
+                let x = e.to_u64()
+                if group[x] != NOTHING { continue }
+                let level = all[x].n.dot(n) > 0.99 || all[x].area(points) < long * long * 1.0e-7
+                for v in all[x].v { if (points[v.to_u64()].dot(n) - d).abs() > long * 2.0e-4 { level = false } }
+                if level {
+                    group[x] = g
+                    own.push(x)
+                }
+            }
+        }
+        // Once around it.
+        let steps: Vec<(u32, u32)> = []
+        for x in own { for e in 0u64..3 { if group[all[x].next[e].to_u64()] != g { steps.push((all[x].v[e], all[x].v[(e + 1) % 3])) } } }
+        if steps.len() < 3 { return .None }
+        let first = out.rims.len()
+        let at = steps[0].0
+        for _ in 0..steps.len() {
+            if named[at.to_u64()] == NOTHING {
+                named[at.to_u64()] = out.points.len().to_u32()
+                out.points.push(points[at.to_u64()])
+            }
+            out.rims.push(named[at.to_u64()])
+            let to = NOTHING
+            for s in steps { if s.0 == at { to = s.1 } }
+            if to == NOTHING { return .None }
+            at = to
+            if at == steps[0].0 { break }
+        }
+        if at != steps[0].0 { return .None }
+        let top = std.f32.NEG_INFINITY
+        for r in out.rims[first..] { top = std.f32.max(top, out.points[r.to_u64()].dot(n)) }
+        out.facets.push(Facet { n, d: top, first: first.to_u32(), count: (out.rims.len() - first).to_u32() })
+    }
+    if out.facets.len() < 4 { return .None }
+    out.find_ridges()
+    .Some(move out)
+}
+
+/// Edges from facets.
+priv fn Hull.find_ridges(mut h: Hull) {
+    let seen: Map<u64, u32> = Map.new()
+    for f in 0..h.facets.len() {
+        let x = h.facets[f]
+        for i in 0..x.count.to_u64() {
+            let a = h.rims[x.first.to_u64() + i]
+            let b = h.rims[x.first.to_u64() + (i + 1) % x.count.to_u64()]
+            if seen.lookup((b.to_u64() << 32) | a.to_u64()) is .Some(r) { h.ridges[r.to_u64()].right = f.to_u32() } else {
+                seen.insert((a.to_u64() << 32) | b.to_u64(), h.ridges.len().to_u32())
+                h.ridges.push(Ridge { a, b, left: f.to_u32(), right: f.to_u32() })
+            }
+        }
+    }
+    let sum = math.Vec3.ZERO
+    for p in h.points { sum = sum.add(p) }
+    h.middle = sum.scale(1.0 / std.num.max(h.points.len(), 1).to_f32())
+}
+
+/// The same one elsewhere.
+pub fn Hull.moved(move h: Hull, by: math.Vec3) -> Hull {
+    let h = move h
+    for i in 0..h.points.len() { h.points[i] = h.points[i].add(by) }
+    for i in 0..h.facets.len() { h.facets[i].d += h.facets[i].n.dot(by) }
+    h.middle = h.middle.add(by)
+    move h
+}
+
+/// A box, `half` as far each way.
+pub fn cuboid(half: math.Vec3) -> Hull {
+    let h = Hull {}
+    for i in 0u64..8 { h.points.push(v3(if i & 1 == 0 { -half.x } else { half.x }, if i & 2 == 0 { -half.y } else { half.y }, if i & 4 == 0 { -half.z } else { half.z })) }
+    let quads: [([u32; 4], math.Vec3, f32); 6] = [([0, 2, 3, 1], math.Vec3.NEG_Z, half.z), ([4, 5, 7, 6], math.Vec3.Z, half.z), ([0, 1, 5, 4], math.Vec3.NEG_Y, half.y), ([2, 6, 7, 3], math.Vec3.Y, half.y), ([0, 4, 6, 2], math.Vec3.NEG_X, half.x), ([1, 3, 7, 5], math.Vec3.X, half.x)]
+    for q in quads {
+        h.facets.push(Facet { n: q.1, d: q.2, first: h.rims.len().to_u32(), count: 4 })
+        for i in q.0 { h.rims.push(i) }
+    }
+    h.find_ridges()
+    h
+}
+
+pub fn ball(at: math.Vec3, radius: f32) -> Hull { Hull { points: [at], round: radius, middle: at } }
+
+/// Something round about z: its radius at the bottom and at the top, and half its height.
+pub fn spindle(low: f32, high: f32, half: f32) -> Option<Hull> {
+    let points: Vec<math.Vec3> = []
+    // Corners by halving angles, which takes no sine.
+    let ring: Vec<math.Vec3> = [math.Vec3.X, math.Vec3.Y, math.Vec3.NEG_X, math.Vec3.NEG_Y]
+    // First thirds of a quarter turn, then halves: 24 in all.
+    let (c, s): (f32, f32) = (0.8660254, 0.5)
+    let third: Vec<math.Vec3> = []
+    for i in 0u64..4 {
+        let a = ring[i]
+        let b = ring[(i + 1) % 4]
+        third.push(a)
+        third.push(a.scale(c).add(b.scale(s)))
+        third.push(a.scale(s).add(b.scale(c)))
+    }
+    for i in 0..third.len() {
+        for p in [third[i], third[i].add(third[(i + 1) % third.len()]).normalize_or_zero()] {
+            if low > 0.0 { points.push(v3(p.x * low, p.y * low, -half)) }
+            if high > 0.0 { points.push(v3(p.x * high, p.y * high, half)) }
+        }
+    }
+    if low <= 0.0 { points.push(v3(0.0, 0.0, -half)) }
+    if high <= 0.0 { points.push(v3(0.0, 0.0, half)) }
+    let h = hull_of(points, 64)?
+    h.wheel = true
+    .Some(move h)
+}
+
+pub fn Hull.bounds(h: Hull) -> Box3 {
+    let b = Box3 {}
+    for p in h.points { b = b.add(p) }
+    let r = math.Vec3.splat(h.round)
+    Box3 { min: b.min.sub(r), max: b.max.add(r) }
+}
+
+// ---- Weight.
+
+/// How much there is of something, where its middle is, and how hard it is to turn about that, all for a density of 1.
+@derive(Copy)
+pub struct Heft { volume: f32 = 0.0, middle: math.Vec3 = math.Vec3.ZERO, turn: math.Mat3 = math.Mat3.ZERO }
+
+priv fn outer(a: math.Vec3, b: math.Vec3) -> math.Mat3 { math.Mat3.from_cols(a.scale(b.x), a.scale(b.y), a.scale(b.z)) }
+priv fn plus(a: math.Mat3, b: math.Mat3) -> math.Mat3 { math.Mat3.from_cols(a.x_axis.add(b.x_axis), a.y_axis.add(b.y_axis), a.z_axis.add(b.z_axis)) }
+priv fn times(a: math.Mat3, k: f32) -> math.Mat3 { math.Mat3.from_cols(a.x_axis.scale(k), a.y_axis.scale(k), a.z_axis.scale(k)) }
+/// What turning about another point adds for a volume of 1.
+priv fn aside(r: math.Vec3) -> math.Mat3 { plus(math.Mat3.from_diagonal(math.Vec3.splat(r.length_sq())), times(outer(r, r), -1.0)) }
+
+pub fn Hull.heft(h: Hull) -> Heft {
+    if h.points.len() == 1 {
+        let v = 4.18879 * h.round * h.round * h.round
+        return Heft { volume: v, middle: h.points[0], turn: math.Mat3.from_diagonal(math.Vec3.splat(0.4 * v * h.round * h.round)) }
+    }
+    let o = h.middle
+    let volume: f32 = 0.0
+    let first = math.Vec3.ZERO
+    let second = math.Mat3.ZERO
+    for f in h.facets {
+        let a = h.points[h.rims[f.first.to_u64()].to_u64()].sub(o)
+        for i in 1..f.count.to_u64() - 1 {
+            let b = h.points[h.rims[f.first.to_u64() + i].to_u64()].sub(o)
+            let c = h.points[h.rims[f.first.to_u64() + i + 1].to_u64()].sub(o)
+            let v = a.dot(b.cross(c)) / 6.0
+            volume += v
+            let sum = a.add(b).add(c)
+            first = first.add(sum.scale(v / 4.0))
+            second = plus(second, times(plus(plus(outer(a, a), outer(b, b)), plus(outer(c, c), outer(sum, sum))), v / 20.0))
+        }
+    }
+    if volume <= 0.0 { return Heft {} }
+    // Of its corners round things lack a little.
+    let c = first.scale(1.0 / volume)
+    let trace = second.x_axis.x + second.y_axis.y + second.z_axis.z
+    let about = plus(math.Mat3.from_diagonal(math.Vec3.splat(trace)), times(second, -1.0))
+    Heft { volume, middle: o.add(c), turn: plus(about, times(aside(c), -volume)) }
+}
+
+/// All of them as one.
+pub fn hefts(all: [Heft]) -> Heft {
+    let volume: f32 = 0.0
+    let sum = math.Vec3.ZERO
+    for h in all {
+        volume += h.volume
+        sum = sum.add(h.middle.scale(h.volume))
+    }
+    if volume <= 0.0 { return Heft {} }
+    let middle = sum.scale(1.0 / volume)
+    let turn = math.Mat3.ZERO
+    for h in all { turn = plus(turn, plus(h.turn, times(aside(h.middle.sub(middle)), h.volume))) }
+    Heft { volume, middle, turn }
+}
+
+// ---- Dabing.
+
+@derive(Copy)
+pub struct Dab { at: math.Vec3 = math.Vec3.ZERO, gap: f32 = 0.0 }
+
+/// Up to four points where two solids touch or nearly do. `n` points from the first to the second.
+@derive(Copy)
+pub struct Meet { n: math.Vec3, many: u32, dabs: [Dab; 4] }
+
+/// A hull as it stands somewhere. Everything is worked out there, so that both have the same directions.
+pub struct Placed3 { points: Vec<math.Vec3>, ns: Vec<math.Vec3>, ds: Vec<f32>, middle: math.Vec3 }
+
+pub fn Hull.placed(h: Hull, s: Stand) -> Placed3 {
+    let points: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(h.points.len())
+    let m = s.turn.to_mat3()
+    for p in h.points { points.push(m.mul_vec3(p).add(s.at)) }
+    let ns: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(h.facets.len())
+    let ds: Vec<f32> = Vec.with_capacity<f32>(h.facets.len())
+    for f in h.facets {
+        let n = m.mul_vec3(f.n)
+        ns.push(n)
+        ds.push(f.d + n.dot(s.at))
+    }
+    Placed3 { points: move points, ns: move ns, ds: move ds, middle: m.mul_vec3(h.middle).add(s.at) }
+}
+
+/// Turns something round so that one of its corners points along `to`.
+priv fn faced(s: Stand, to: math.Vec3) -> Stand {
+    let w = s.turn.conjugate().mul_vec3(to)
+    let l = std.f32.sqrt(w.x * w.x + w.y * w.y)
+    if l < 1.0e-3 { return s }
+    // Half of the angle, again without a sine.
+    let c = w.x / l
+    let half = std.f32.sqrt(std.f32.max((1.0 + c) * 0.5, 0.0))
+    let sine = std.f32.sqrt(std.f32.max((1.0 - c) * 0.5, 0.0))
+    Stand { turn: s.turn.mul(math.Quat { x: 0.0, y: 0.0, z: if w.y < 0.0 { -sine } else { sine }, w: half }).normalize_or_identity(), at: s.at }
+}
+
+/// Where two solids touch, or will before long: closer than `reach`. `last` is the direction it was the time before.
+pub fn meet(a: Hull, sa: Stand, b: Hull, sb: Stand, reach: f32, last: math.Vec3) -> Option<Meet> {
+    if a.points.len() == 1 && b.points.len() == 1 {
+        let pa = sa.turn.mul_vec3(a.points[0]).add(sa.at)
+        let pb = sb.turn.mul_vec3(b.points[0]).add(sb.at)
+        let d = pb.sub(pa)
+        let l = d.length()
+        let gap = l - a.round - b.round
+        if gap > reach { return .None }
+        let n = if l > 1.0e-9 { d.scale(1.0 / l) } else { math.Vec3.Z }
+        return .Some(Meet { n, many: 1, dabs: [Dab { at: pa.add(n.scale(a.round + gap * 0.5)), gap }, Dab {}, Dab {}, Dab {}] })
+    }
+    if a.points.len() == 1 { return ball_meet(sa.turn.mul_vec3(a.points[0]).add(sa.at), a.round, b, sb, reach) }
+    if b.points.len() == 1 {
+        let m = ball_meet(sb.turn.mul_vec3(b.points[0]).add(sb.at), b.round, a, sa, reach)?
+        m.n = m.n.neg()
+        return .Some(m)
+    }
+    if !a.wheel && !b.wheel { return solid_meet(a, a.placed(sa), b, b.placed(sb), reach) }
+    let n = if last != math.Vec3.ZERO { last } else { sb.turn.mul_vec3(b.middle).add(sb.at).sub(sa.turn.mul_vec3(a.middle).add(sa.at)) }
+    let out: Option<Meet> = .None
+    for _ in 0u64..3 {
+        let pa = a.placed(if a.wheel { faced(sa, n) } else { sa })
+        let pb = b.placed(if b.wheel { faced(sb, n.neg()) } else { sb })
+        out = solid_meet(a, pa, b, pb, reach)
+        let .Some(m) = out else { break }
+        if m.n.dot(n) > 0.99999 * n.length() { break }
+        n = m.n
+    }
+    let m = out?
+    // Of a wheel only what it stands on counts, not the corner that a round thing doesn't have.
+    let slack = std.f32.max(if a.wheel { a.girth() } else { 0.0 }, if b.wheel { b.girth() } else { 0.0 }) * 0.012
+    let low = std.f32.INFINITY
+    for i in 0..m.many.to_u64() { low = std.f32.min(low, m.dabs[i].gap) }
+    let kept = Meet { n: m.n, many: 0, dabs: [Dab {}; 4] }
+    for i in 0..m.many.to_u64() { if m.dabs[i].gap <= low + slack {
+        kept.dabs[kept.many.to_u64()] = m.dabs[i]
+        kept.many += 1
+    } }
+    .Some(kept)
+}
+
+/// How far a wheel goes out from its middle.
+priv fn Hull.girth(h: Hull) -> f32 {
+    let most: f32 = 0.0
+    for p in h.points { most = std.f32.max(most, p.x * p.x + p.y * p.y) }
+    std.f32.sqrt(most)
+}
+
+priv fn nearest_on_edge(p: math.Vec3, a: math.Vec3, b: math.Vec3) -> math.Vec3 {
+    let d = b.sub(a)
+    let l = d.length_sq()
+    if l <= 0.0 { return a }
+    a.add(d.scale(std.f32.clamp(p.sub(a).dot(d) / l, 0.0, 1.0)))
+}
+
+/// The nearest point of a facet.
+priv fn nearest_on_facet(h: Hull, w: Placed3, f: u64, p: math.Vec3) -> math.Vec3 {
+    let n = w.ns[f]
+    let x = h.facets[f]
+    let q = p.sub(n.scale(p.dot(n) - w.ds[f]))
+    let inside = true
+    let best = q
+    let near = std.f32.INFINITY
+    for i in 0..x.count.to_u64() {
+        let a = w.points[h.rims[x.first.to_u64() + i].to_u64()]
+        let b = w.points[h.rims[x.first.to_u64() + (i + 1) % x.count.to_u64()].to_u64()]
+        if b.sub(a).cross(q.sub(a)).dot(n) < 0.0 { inside = false }
+        let e = nearest_on_edge(p, a, b)
+        let d = e.distance_sq(p)
+        if d < near {
+            near = d
+            best = e
+        }
+    }
+    if inside { q } else { best }
+}
+
+/// A ball against a solid. The direction goes from the ball to the solid.
+priv fn ball_meet(p: math.Vec3, r: f32, h: Hull, s: Stand, reach: f32) -> Option<Meet> {
+    let s = if h.wheel { faced(s, p.sub(s.at)) } else { s }
+    let w = h.placed(s)
+    let top: u64 = 0
+    let far = std.f32.NEG_INFINITY
+    for i in 0..w.ns.len() {
+        let d = p.dot(w.ns[i]) - w.ds[i]
+        if d > far {
+            far = d
+            top = i
+        }
+        if d > reach + r { return .None }
+    }
+    let n = w.ns[top].neg()
+    let gap = far
+    let at = p.add(n.scale(far))
+    if far > 1.0e-6 {
+        let near = std.f32.INFINITY
+        for i in 0..w.ns.len() {
+            if p.dot(w.ns[i]) - w.ds[i] <= 0.0 { continue }
+            let q = nearest_on_facet(h, w, i, p)
+            let d = q.distance(p)
+            if d < near {
+                near = d
+                at = q
+            }
+        }
+        gap = near
+        if near > 1.0e-6 { n = at.sub(p).scale(1.0 / near) }
+    }
+    if gap - r > reach { return .None }
+    let from_ = p.add(n.scale(r))
+    .Some(Meet { n, many: 1, dabs: [Dab { at: from_.add(at).scale(0.5), gap: gap - r }, Dab {}, Dab {}, Dab {}] })
+}
+
+@derive(Copy)
+priv struct Gap { much: f32, i: u64, j: u64 = 0, n: math.Vec3 }
+
+/// The facet of `a` that `b` is furthest outside of.
+priv fn facet_gap(a: Placed3, b: Placed3, enough: f32) -> Gap {
+    let best = Gap { much: std.f32.NEG_INFINITY, i: 0, n: math.Vec3.Z }
+    for i in 0..a.ns.len() {
+        let n = a.ns[i]
+        let low = std.f32.INFINITY
+        for p in b.points {
+            let d = p.x * n.x + p.y * n.y + p.z * n.z
+            if d < low { low = d }
+        }
+        let gap = low - a.ds[i]
+        if gap > best.much { best = Gap { much: gap, i, n } }
+        if gap > enough { return best }
+    }
+    best
+}
+
+/// The pair of edges with the most room between them.
+priv fn edge_gap(a: Hull, pa: Placed3, b: Hull, pb: Placed3, enough: f32) -> Option<Gap> {
+    let best: Option<Gap> = .None
+    let much = std.f32.NEG_INFINITY
+    for i in 0..a.ridges.len() {
+        let x = a.ridges[i]
+        let p = pa.points[x.a.to_u64()]
+        let e = pa.points[x.b.to_u64()].sub(p)
+        let n1 = pa.ns[x.left.to_u64()]
+        let n2 = pa.ns[x.right.to_u64()]
+        for j in 0..b.ridges.len() {
+            let y = b.ridges[j]
+            let m1 = pb.ns[y.left.to_u64()]
+            let m2 = pb.ns[y.right.to_u64()]
+            // Whether the arcs of directions between the facets of each cross, as only then the two edges can face each other.
+            let c1 = -m1.dot(e)
+            let c2 = -m2.dot(e)
+            if c1 * c2 >= 0.0 { continue }
+            let q = pb.points[y.a.to_u64()]
+            let f = pb.points[y.b.to_u64()].sub(q)
+            let d1 = n1.dot(f)
+            let d2 = n2.dot(f)
+            if d1 * d2 >= 0.0 || c1 * d1 >= 0.0 { continue }
+            let n = e.cross(f)
+            let l = n.length()
+            if l < 1.0e-3 * std.f32.sqrt(e.length_sq() * f.length_sq()) { continue }
+            n = n.scale(1.0 / l)
+            if n.dot(p.sub(pa.middle)) < 0.0 { n = n.neg() }
+            let gap = n.dot(q.sub(p))
+            if gap > much {
+                much = gap
+                best = .Some(Gap { much: gap, i, j, n })
+                if gap > enough { return best }
+            }
+        }
+    }
+    best
+}
+
+/// Where a line between two edges is shortest.
+priv fn between(p: math.Vec3, d: math.Vec3, q: math.Vec3, e: math.Vec3) -> (math.Vec3, math.Vec3) {
+    let r = p.sub(q)
+    let (a, b, c) = (d.dot(d), d.dot(e), e.dot(e))
+    let (x, y) = (d.dot(r), e.dot(r))
+    let k = a * c - b * b
+    let s = if k.abs() > 1.0e-12 * a * c { std.f32.clamp((b * y - c * x) / k, 0.0, 1.0) } else { 0.5 }
+    let t = std.f32.clamp((b * s + y) / std.f32.max(c, 1.0e-20), 0.0, 1.0)
+    (p.add(d.scale(s)), q.add(e.scale(t)))
+}
+
+priv fn solid_meet(a: Hull, pa: Placed3, b: Hull, pb: Placed3, reach: f32) -> Option<Meet> {
+    let fa = facet_gap(pa, pb, reach)
+    if fa.much > reach { return .None }
+    let fb = facet_gap(pb, pa, reach)
+    if fb.much > reach { return .None }
+    let e = edge_gap(a, pa, b, pb, reach)
+    if e is .Some(x) && x.much > reach { return .None }
+    // Facets make steadier contacts, so an edge has to be clearly better.
+    let size = std.f32.max(pa.points[0].distance(pa.middle), pb.points[0].distance(pb.middle))
+    let slack = std.f32.min(size * 0.004, 0.002)
+    let flat = std.f32.max(fa.much, fb.much)
+    if e is .Some(x) && x.much > flat + slack {
+        let r = a.ridges[x.i]
+        let s = b.ridges[x.j]
+        let p = pa.points[r.a.to_u64()]
+        let q = pb.points[s.a.to_u64()]
+        let (c, d) = between(p, pa.points[r.b.to_u64()].sub(p), q, pb.points[s.b.to_u64()].sub(q))
+        return .Some(Meet { n: x.n, many: 1, dabs: [Dab { at: c.add(d).scale(0.5), gap: x.much }, Dab {}, Dab {}, Dab {}] })
+    }
+    if fb.much > fa.much + slack {
+        let m = facet_meet(b, pb, fb.i, a, pa, reach)?
+        m.n = m.n.neg()
+        return .Some(m)
+    }
+    facet_meet(a, pa, fa.i, b, pb, reach)
+}
+
+/// The part of `b`'s facing facet that lies over facet `f` of `a`.
+priv fn facet_meet(a: Hull, pa: Placed3, f: u64, b: Hull, pb: Placed3, reach: f32) -> Option<Meet> { over(pa.ns[f], pa.ds[f], a.rim(pa, f), b.rim(pb, facing_away(pb, pa.ns[f])), reach) }
+
+/// The corners of a facet.
+priv fn Hull.rim(h: Hull, w: Placed3, f: u64) -> Vec<math.Vec3> {
+    let x = h.facets[f]
+    [w.points[h.rims[x.first.to_u64() + i].to_u64()] for i in 0..x.count.to_u64()]
+}
+
+/// The facet that looks the most against `n`.
+priv fn facing_away(w: Placed3, n: math.Vec3) -> u64 {
+    let out: u64 = 0
+    let low = std.f32.INFINITY
+    for i in 0..w.ns.len() {
+        let d = w.ns[i].dot(n)
+        if d < low {
+            low = d
+            out = i
+        }
+    }
+    out
+}
+
+/// The part of `poly` that lies over a facet with these corners, in the plane `n`, `d`.
+priv fn over(n: math.Vec3, d: f32, rim: [math.Vec3], move poly: Vec<math.Vec3>, reach: f32) -> Option<Meet> {
+    let poly = move poly
+    let next: Vec<math.Vec3> = []
+    for i in 0..rim.len() {
+        let p = rim[i]
+        let out = rim[(i + 1) % rim.len()].sub(p).cross(n)
+        let edge = out.dot(p)
+        next.clear()
+        for k in 0..poly.len() {
+            let u = poly[k]
+            let v = poly[(k + 1) % poly.len()]
+            let du = u.dot(out) - edge
+            let dv = v.dot(out) - edge
+            if du <= 0.0 { next.push(u) }
+            if (du < 0.0 && dv > 0.0) || (du > 0.0 && dv < 0.0) { next.push(u.add(v.sub(u).scale(du / (du - dv)))) }
+        }
+        std.mem.swap(mut poly, mut next)
+        if poly.len() == 0 { return .None }
+    }
+    let all: Vec<Dab> = []
+    for p in poly {
+        let gap = p.dot(n) - d
+        if gap <= reach { all.push(Dab { at: p.sub(n.scale(gap * 0.5)), gap }) }
+    }
+    if all.len() == 0 { return .None }
+    .Some(fewer(all, n))
+}
+
+/// Four points that hold as well as all of them: the deepest, and those that span the most.
+pub fn fewer(all: [Dab], n: math.Vec3) -> Meet {
+    let out = Meet { n, many: 0, dabs: [Dab {}; 4] }
+    if all.len() <= 4 {
+        for t in all {
+            out.dabs[out.many.to_u64()] = t
+            out.many += 1
+        }
+        return out
+    }
+    let first: u64 = 0
+    for i in 0..all.len() { if all[i].gap < all[first].gap - 1.0e-5 { first = i } }
+    let a = all[first].at
+    let second = first
+    let far: f32 = 0.0
+    for i in 0..all.len() {
+        let d = all[i].at.distance_sq(a)
+        if d > far {
+            far = d
+            second = i
+        }
+    }
+    out.dabs[0] = all[first]
+    out.many = 1
+    if second == first { return out }
+    let b = all[second].at
+    out.dabs[1] = all[second]
+    out.many = 2
+    let (left, right) = (first, first)
+    let (more, less): (f32, f32) = (1.0e-5 * far, -1.0e-5 * far)
+    for i in 0..all.len() {
+        let s = b.sub(a).cross(all[i].at.sub(a)).dot(n)
+        if s > more {
+            more = s
+            left = i
+        }
+        if s < less {
+            less = s
+            right = i
+        }
+    }
+    for k in [left, right] { if k != first {
+        out.dabs[out.many.to_u64()] = all[k]
+        out.many += 1
+    } }
+    out
+}
+
+// ---- Surfaces.
+
+/// One triangle of a surface that has only an outside. `beside` are the directions that the triangles next to it face,
+/// over the edges ab, bc and ca. Where there is none, it is the way out over that edge.
+@derive(Copy)
+pub struct Tile { points: [math.Vec3; 3], n: math.Vec3, beside: [math.Vec3; 3] }
+
+/// Whether something can be pushed that way by this triangle. If not, the one next to it has to do it, so nothing
+/// stumbles over edges in the middle of a floor.
+priv fn Tile.faces(t: Tile, way: math.Vec3) -> bool {
+    if way.dot(t.n) > 0.99999 { return true }
+    if way.dot(t.n) <= 0.0 { return false }
+    for k in 0u64..3 {
+        let out = t.points[(k + 1) % 3].sub(t.points[k]).cross(t.n).normalize_or_zero()
+        let far = way.dot(out)
+        if far <= 1.0e-4 { continue }
+        let b = t.beside[k]
+        if far * std.f32.max(b.dot(t.n), 0.0) > b.dot(out) * way.dot(t.n) + 1.0e-4 { return false }
+    }
+    true
+}
+
+/// Where a solid touches a triangle. The direction goes from the triangle to the solid.
+pub fn tile_meet(t: Tile, b: Hull, pb: Placed3, reach: f32) -> Option<Meet> {
+    let d = t.points[0].dot(t.n)
+    if pb.middle.dot(t.n) < d { return .None }
+    let low = std.f32.INFINITY
+    for p in pb.points { low = std.f32.min(low, p.dot(t.n)) }
+    let flat = low - d
+    if flat - b.round > reach { return .None }
+    if pb.points.len() == 1 { return tile_ball(t, pb.points[0], b.round, reach) }
+    let side = std.f32.NEG_INFINITY
+    let which: u64 = 0
+    for i in 0..pb.ns.len() {
+        let n = pb.ns[i]
+        let gap = std.f32.min(n.dot(t.points[0]), std.f32.min(n.dot(t.points[1]), n.dot(t.points[2]))) - pb.ds[i]
+        if gap > reach { return .None }
+        if gap > side {
+            side = gap
+            which = i
+        }
+    }
+    let best: Option<Gap> = .None
+    let much = std.f32.NEG_INFINITY
+    for i in 0u64..3 {
+        let p = t.points[i]
+        let e = t.points[(i + 1) % 3].sub(p)
+        for j in 0..b.ridges.len() {
+            let y = b.ridges[j]
+            let q = pb.points[y.a.to_u64()]
+            let f = pb.points[y.b.to_u64()].sub(q)
+            let n = e.cross(f)
+            let l = n.length()
+            if l < 1.0e-3 * std.f32.sqrt(e.length_sq() * f.length_sq()) { continue }
+            n = n.scale(1.0 / l)
+            if n.dot(t.n) < 0.0 { n = n.neg() }
+            // The edge of the solid that lies lowest in this direction, and the edge of the triangle that lies highest.
+            if t.points[(i + 2) % 3].sub(p).dot(n) > 0.0 { continue }
+            let k = n.neg()
+            if pb.ns[y.left.to_u64()].cross(k).dot(f) < 0.0 || k.cross(pb.ns[y.right.to_u64()]).dot(f) < 0.0 { continue }
+            let gap = n.dot(q.sub(p))
+            if gap > reach { return .None }
+            if gap > much {
+                much = gap
+                best = .Some(Gap { much: gap, i, j, n })
+            }
+        }
+    }
+    let slack = std.f32.min(pb.points[0].distance(pb.middle) * 0.004, 0.002)
+    if best is .Some(x) && x.much > std.f32.max(flat, side) + slack && t.faces(x.n) {
+        let p = t.points[x.i]
+        let y = b.ridges[x.j]
+        let q = pb.points[y.a.to_u64()]
+        let (c, d) = between(p, t.points[(x.i + 1) % 3].sub(p), q, pb.points[y.b.to_u64()].sub(q))
+        return .Some(Meet { n: x.n, many: 1, dabs: [Dab { at: c.add(d).scale(0.5), gap: x.much }, Dab {}, Dab {}, Dab {}] })
+    }
+    if side > flat + slack && t.faces(pb.ns[which].neg()) {
+        let m = over(pb.ns[which], pb.ds[which], b.rim(pb, which), t.points[..].to_vec(), reach)?
+        m.n = m.n.neg()
+        return .Some(m)
+    }
+    over(t.n, d, t.points, b.rim(pb, facing_away(pb, t.n)), reach)
+}
+
+priv fn tile_ball(t: Tile, p: math.Vec3, r: f32, reach: f32) -> Option<Meet> {
+    let q = p.sub(t.n.scale(p.sub(t.points[0]).dot(t.n)))
+    let inside = true
+    let near = std.f32.INFINITY
+    let best = q
+    for i in 0u64..3 {
+        let a = t.points[i]
+        let b = t.points[(i + 1) % 3]
+        if b.sub(a).cross(q.sub(a)).dot(t.n) < 0.0 { inside = false }
+        let e = nearest_on_edge(p, a, b)
+        let d = e.distance_sq(p)
+        if d < near {
+            near = d
+            best = e
+        }
+    }
+    let at = if inside { q } else { best }
+    let far = at.distance(p)
+    if far - r > reach { return .None }
+    let n = if inside || far < 1.0e-6 { t.n } else { p.sub(at).scale(1.0 / far) }
+    if !t.faces(n) { return .None }
+    .Some(Meet { n, many: 1, dabs: [Dab { at: at.add(n.scale((far - r) * 0.5)), gap: far - r }, Dab {}, Dab {}, Dab {}] })
+}

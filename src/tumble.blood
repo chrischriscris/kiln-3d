@@ -1,0 +1,833 @@
+/// Solid bodies that fall, hit each other and come to rest.
+///
+/// Every step finds what touches, and then goes through many small ones in which contacts give a little, like stiff
+/// springs with a lot of damping. That is Erin Catto's "soft step". It keeps piles calm without needing much work, and nothing
+/// in it depends on the computer, on how many cores there are, or on chance.
+namespace kiln
+
+/// Steps in a second, and small ones in each.
+pub const BEATS: u64 = 120
+priv const SMALL: u64 = 6
+/// How long something has to lie still before it is left alone, in seconds, and what counts as still, in m/s.
+priv const CALM_FOR: f32 = 0.4
+priv const CALM: f32 = 0.012
+/// Slower than this, things don't bounce.
+priv const SOFTLY: f32 = 0.25
+/// The most speed that comes from pushing apart what is inside each other.
+priv const PUSH: f32 = 2.0
+
+/// Where a body is and goes. `at` is the middle of its weight.
+@derive(Copy)
+pub struct Motion {
+    at: math.Vec3 = math.Vec3.ZERO, turn: math.Quat = math.Quat.IDENTITY, vel: math.Vec3 = math.Vec3.ZERO, spin: math.Vec3 = math.Vec3.ZERO
+    /// How far it went in this step so far.
+    slid: math.Vec3 = math.Vec3.ZERO, swung: math.Vec3 = math.Vec3.ZERO
+}
+
+@derive(Copy)
+pub struct Rigid {
+    /// Bodies of one family go through each other: the bones of a character.
+    family: u32
+    friction: f32 = 0.6
+    bounce: f32 = 0.0
+    /// One divided by its weight, or 0 if nothing can move it.
+    light: f32 = 0.0
+    /// How hard it is to turn, and the opposite of that, in its own directions and then in those of the scene.
+    heavy: math.Mat3 = math.Mat3.ZERO
+    ease: math.Mat3 = math.Mat3.ZERO
+    eased: math.Mat3 = math.Mat3.ZERO
+    /// How far it reaches from its middle.
+    long: f32 = 0.0
+    /// It turns the same way about any axis, so spinning can't make it wobble.
+    even: bool = true
+    asleep: bool = false
+    calm: f32 = 0.0
+}
+pub fn Rigid.free(r: Rigid) -> bool { r.light > 0.0 }
+
+/// Triangles that only have an outside, in the directions of their body.
+pub struct Ground { tiles: Vec<Tile>, nodes: Vec<Node>, root: u32 }
+
+@derive(Copy)
+pub enum Form { Solid { hull: u32 }, Surface { ground: u32 } }
+@derive(Copy)
+pub struct Shell { body: u32, form: Form, bounds: Box3 }
+
+@derive(Copy)
+priv struct Prop {
+    at: math.Vec3 = math.Vec3.ZERO
+    /// The arm of a push here about each middle, and how much spin one gives.
+    xa: math.Vec3 = math.Vec3.ZERO, xb: math.Vec3 = math.Vec3.ZERO, ta: math.Vec3 = math.Vec3.ZERO, tb: math.Vec3 = math.Vec3.ZERO
+    gap: f32 = 0.0
+    /// How fast they came together.
+    came: f32 = 0.0
+    push: f32 = 0.0, most: f32 = 0.0, k: f32 = 0.0
+    /// How far from where they rub.
+    off: f32 = 0.0
+}
+
+/// Where two bodies touch.
+@derive(Copy)
+pub struct Bond {
+    a: u32, b: u32, n: math.Vec3
+    /// Which shells, to find it again in the next step.
+    pair: u64
+    many: u32 = 0
+    props: [Prop; 4] = [Prop {}; 4]
+    /// All of them as one.
+    even: Prop = Prop {}
+    friction: f32 = 0.0, bounce: f32 = 0.0
+    /// They rub in one place, in the middle of what pushes, along it and about it.
+    ra: math.Vec3 = math.Vec3.ZERO, rb: math.Vec3 = math.Vec3.ZERO, drag: math.Vec3 = math.Vec3.ZERO, kt: f32 = 0.0
+    wring: f32 = 0.0, kw: f32 = 0.0, na: math.Vec3 = math.Vec3.ZERO, nb: math.Vec3 = math.Vec3.ZERO
+    /// Against rolling on for ever.
+    roll: math.Vec3 = math.Vec3.ZERO, roll_k: f32 = 0.0, roll_arm: f32 = 0.0
+    idle: bool = false
+}
+
+/// When something first hit something else, and how fast.
+@derive(Copy)
+pub struct Hit { step: u32, a: u32, b: u32, speed: f32, at: math.Vec3 }
+
+pub struct Pile {
+    gravity: math.Vec3 = v3(0.0, 0.0, -9.81)
+    moves: Vec<Motion> = []
+    rigids: Vec<Rigid> = []
+    hulls: Vec<Hull> = []
+    grounds: Vec<Ground> = []
+    shells: Vec<Shell> = []
+    bonds: Vec<Bond> = []
+    ties: Vec<Tie> = []
+    /// Bodies and the families that they go through until they are apart: whatever let them go.
+    passes: Vec<(u32, u32)> = []
+    /// Bodies that never touch, because they are joined. The lower number comes first.
+    joined: Map<u64, bool> = Map.new()
+    /// The deepest that anything was inside something else when it was let go: both bodies, and how far.
+    stuck: Vec<(u32, u32, f32)> = []
+    hits: Vec<Hit> = []
+    /// When each two bodies last touched.
+    met: Map<u64, u32> = Map.new()
+    step: u32 = 0
+}
+
+// ---- Small sums.
+
+/// Turns a little, by adding.
+@inline(always)
+priv fn tipped(q: math.Quat, by: math.Vec3) -> math.Quat {
+    let (x, y, z) = (by.x * 0.5, by.y * 0.5, by.z * 0.5)
+    let (a, b, c, d) = (q.x + x * q.w + y * q.z - z * q.y, q.y + y * q.w + z * q.x - x * q.z, q.z + z * q.w + x * q.y - y * q.x, q.w - x * q.x - y * q.y - z * q.z)
+    let k = 1.0 / std.f32.sqrt(a * a + b * b + c * c + d * d)
+    math.Quat { x: a * k, y: b * k, z: c * k, w: d * k }
+}
+
+/// The way of turning from one to the other in a second, if it takes `time`.
+pub fn spin_between(a: math.Quat, b: math.Quat, time: f32) -> math.Vec3 {
+    let d = b.mul(a.conjugate())
+    if d.w < 0.0 { d = d.neg() }
+    // Twice the sine of half the angle, made longer where that is no longer the angle itself.
+    let s = std.f32.sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
+    let k: f32 = 2.0 * (1.0 + s * s / 6.0 + 3.0 * s * s * s * s / 40.0) / time
+    v3(d.x * k, d.y * k, d.z * k)
+}
+
+/// The inertia, or its opposite, of something turned by `q`.
+priv fn swiveled(q: math.Quat, m: math.Mat3) -> math.Mat3 {
+    let r = q.to_mat3()
+    r.mul(m).mul(r.transpose())
+}
+
+@inline(always)
+priv fn give(mut m: Motion, r: Rigid, arm: math.Vec3, p: math.Vec3) {
+    m.vel = m.vel.add(p.scale(r.light))
+    m.spin = m.spin.add(r.eased.mul_vec3(arm.cross(p)))
+}
+
+/// How much a push at `ra` and `rb` along `n` moves them both apart.
+priv fn yields(a: Rigid, ra: math.Vec3, b: Rigid, rb: math.Vec3, n: math.Vec3) -> f32 {
+    let x = ra.cross(n)
+    let y = rb.cross(n)
+    a.light + b.light + x.dot(a.eased.mul_vec3(x)) + y.dot(b.eased.mul_vec3(y))
+}
+
+@inline(always)
+priv fn speed_at(m: Motion, arm: math.Vec3) -> math.Vec3 { m.vel.add(m.spin.cross(arm)) }
+
+/// How a stiff spring with damping behaves over a small step: how hard it pushes, and how much it gives.
+@derive(Copy)
+pub struct Soft { rate: f32, mass: f32, slack: f32 }
+pub fn soft(hertz: f32, damping: f32, h: f32) -> Soft {
+    let w = 6.2831855 * hertz
+    let a = 2.0 * damping + h * w
+    let b = h * w * a
+    let c = 1.0 / (1.0 + b)
+    Soft { rate: w / a, mass: b * c, slack: c }
+}
+
+// ---- Finding what touches.
+
+/// Where a box goes with its body.
+priv fn carried(b: Box3, m: Motion, r: math.Mat3) -> Box3 {
+    let c = r.mul_vec3(b.center()).add(m.at)
+    let h = b.size().scale(0.5)
+    let far = v3(h.x * r.x_axis.x.abs() + h.y * r.y_axis.x.abs() + h.z * r.z_axis.x.abs(), h.x * r.x_axis.y.abs() + h.y * r.y_axis.y.abs() + h.z * r.z_axis.y.abs(), h.x * r.x_axis.z.abs() + h.y * r.y_axis.z.abs() + h.z * r.z_axis.z.abs())
+    Box3 { min: c.sub(far), max: c.add(far) }
+}
+
+@inline(always)
+priv fn overlap(a: Box3, b: Box3) -> bool { a.min.x <= b.max.x && b.min.x <= a.max.x && a.min.y <= b.max.y && b.min.y <= a.max.y && a.min.z <= b.max.z && b.min.z <= a.max.z }
+
+/// All leaves of a tree with one thing in each, or a few, that a box touches.
+priv fn within(nodes: [Node], root: u32, b: Box3, mut out: Vec<u32>) {
+    let wait: [u32; 64] = [root; 64]
+    let n: u64 = 1
+    while n > 0 {
+        n -= 1
+        let c = wait[n]
+        if c & LEAF != 0 {
+            let first = c & 0x0fff_ffff
+            for i in 0..((c >> 28) & 7) + 1 { out.push(first + i) }
+            continue
+        }
+        let k = nodes[c.to_u64()]
+        if overlap(Box3 { min: k.rmin, max: k.rmax }, b) {
+            wait[n] = k.right
+            n += 1
+        }
+        if overlap(Box3 { min: k.lmin, max: k.lmax }, b) {
+            wait[n] = k.left
+            n += 1
+        }
+    }
+}
+
+pub fn ground_of(tiles: [Tile]) -> Ground {
+    let prims: Vec<Prim> = [Prim { b: Box3 {}.add(tiles[i].points[0]).add(tiles[i].points[1]).add(tiles[i].points[2]), id: i.to_u32() } for i in 0..tiles.len()]
+    let t = tree(mut prims, 0, 0, false)
+    Ground { tiles: [tiles[p.id.to_u64()] for p in prims], nodes: t.nodes.clone(), root: t.root }
+}
+
+@derive(Copy)
+priv struct Pair { a: u32, b: u32, last: math.Vec3 }
+
+/// Every two shells that may touch in this step. The one that is free comes second.
+priv fn Pile.pairs(w: Pile) -> Vec<Pair> {
+    let h = 1.0 / BEATS.to_f32()
+    let boxes: Vec<Box3> = Vec.with_capacity<Box3>(w.shells.len())
+    for s in w.shells {
+        let m = w.moves[s.body.to_u64()]
+        let b = carried(s.bounds, m, m.turn.to_mat3())
+        let far = (m.vel.length() + m.spin.length() * w.rigids[s.body.to_u64()].long) * h + 0.004
+        boxes.push(Box3 { min: b.min.sub(math.Vec3.splat(far)), max: b.max.add(math.Vec3.splat(far)) })
+    }
+    let out: Vec<Pair> = []
+    let prims: Vec<Prim> = [Prim { b: boxes[i], id: i.to_u32() } for i in 0..w.shells.len()]
+    if prims.len() < 2 { return out }
+    let t = tree(mut prims, 0, 0, true)
+    let near: Vec<u32> = []
+    for i in 0..w.shells.len() {
+        let r = w.rigids[w.shells[i].body.to_u64()]
+        // Something that is led along finds only what sleeps in its way, to wake it.
+        let led = !r.free() && w.moves[w.shells[i].body.to_u64()].goes()
+        if r.asleep || !r.free() && !led { continue }
+        near.clear()
+        within(t.nodes, t.root, boxes[i], mut near)
+        let mine: Vec<u64> = [prims[k.to_u64()].id.to_u64() for k in near]
+        mine.sort()
+        for j in mine {
+            let o = w.rigids[w.shells[j].body.to_u64()]
+            if led {
+                if o.free() && o.asleep && o.family != r.family && overlap(boxes[i], boxes[j]) && w.joined.lookup(two_key(w.shells[i].body, w.shells[j].body)) is .None { out.push(Pair { a: i.to_u32(), b: j.to_u32(), last: math.Vec3.ZERO }) }
+                continue
+            }
+            // Two that are both awake would find each other twice.
+            if o.family == r.family || o.free() && !o.asleep && j > i { continue }
+            if !overlap(boxes[i], boxes[j]) || w.joined.lookup(two_key(w.shells[i].body, w.shells[j].body)) is .Some(_) { continue }
+            out.push(Pair { a: j.to_u32(), b: i.to_u32(), last: math.Vec3.ZERO })
+        }
+    }
+    out
+}
+
+/// All places where two shells touch.
+priv fn Pile.meets(w: Pile, p: Pair) -> Vec<Meet> {
+    let h = 1.0 / BEATS.to_f32()
+    let x = w.shells[p.a.to_u64()]
+    let y = w.shells[p.b.to_u64()]
+    let (ma, mb) = (w.moves[x.body.to_u64()], w.moves[y.body.to_u64()])
+    let (ra, rb) = (w.rigids[x.body.to_u64()], w.rigids[y.body.to_u64()])
+    let reach = ma.vel.sub(mb.vel).length() * h + (ma.spin.length() * std.f32.min(ra.long, 10.0) + mb.spin.length() * rb.long) * h + std.f32.min(rb.long * 0.02, 0.004)
+    let (sa, sb) = (Stand { turn: ma.turn, at: ma.at }, Stand { turn: mb.turn, at: mb.at })
+    let out: Vec<Meet> = []
+    let .Solid { hull: hb } = y.form else { return out }
+    match x.form {
+        .Solid { hull: ha } => { if meet(w.hulls[ha.to_u64()], sa, w.hulls[hb.to_u64()], sb, reach, p.last) is .Some(m) { out.push(m) } }
+        .Surface { ground } => {
+            let g = w.grounds[ground.to_u64()]
+            // In the directions of the surface, so that its triangles can stay where they are.
+            let back = ma.turn.conjugate()
+            let s = Stand { turn: back.mul(mb.turn).normalize_or_identity(), at: back.mul_vec3(mb.at.sub(ma.at)) }
+            let hull = w.hulls[hb.to_u64()]
+            let placed = hull.placed(if hull.wheel { faced(s, math.Vec3.NEG_Z) } else { s })
+            let b = Box3 {}
+            for q in placed.points { b = b.add(q) }
+            let near: Vec<u32> = []
+            let far = math.Vec3.splat(reach + hull.round)
+            within(g.nodes, g.root, Box3 { min: b.min.sub(far), max: b.max.add(far) }, mut near)
+            // Dabs that push the same way belong together.
+            let ways: Vec<math.Vec3> = []
+            let dabs: Vec<Vec<Dab>> = []
+            for k in near {
+                let t = g.tiles[k.to_u64()]
+                let m = tile_meet(t, hull, placed, reach)
+                if hull.wheel && m is .Some(first) { m = tile_meet(t, hull, hull.placed(faced(s, first.n.neg())), reach) }
+                let .Some(m) = m else { continue }
+                let at = ways.len()
+                for i in 0..ways.len() { if at == ways.len() && ways[i].dot(m.n) > 0.99 { at = i } }
+                if at == ways.len() {
+                    ways.push(m.n)
+                    dabs.push([])
+                }
+                for i in 0..m.many.to_u64() { dabs[at].push(m.dabs[i]) }
+            }
+            for i in 0..ways.len() {
+                let m = fewer(dabs[i], ways[i])
+                m.n = ma.turn.mul_vec3(m.n)
+                for k in 0..m.many.to_u64() { m.dabs[k].at = ma.turn.mul_vec3(m.dabs[k].at).add(ma.at) }
+                out.push(m)
+            }
+        }
+    }
+    out
+}
+
+/// Finds every contact of this step, and carries over how hard each one pushed in the last.
+priv fn Pile.touch(mut w: Pile) needs { std.tasks.Tasks } {
+    let old = std.mem.take(mut w.bonds)
+    let known: Map<u64, u32> = Map.new()
+    for i in 0..old.len() { if known.lookup(old[i].pair) is .None { known.insert(old[i].pair, i.to_u32()) } }
+    let pairs = w.pairs()
+    for i in 0..pairs.len() { if known.lookup(pair_key(pairs[i])) is .Some(k) { pairs[i].last = old[k.to_u64()].n } }
+    let all = w.view_only()
+    let found: Vec<Vec<Meet>> = if pairs.len() < 48 { [w.meets(p) for p in pairs] } else { std.tasks.par_map_dynamic(pairs, 16) { p => all.meets(p) } }
+    // What sleeps keeps its contacts, and one that sleeps on another too.
+    for b in old {
+        let (x, y) = (w.rigids[b.a.to_u64()], w.rigids[b.b.to_u64()])
+        if (x.free() && !x.asleep) || (y.free() && !y.asleep) { continue }
+        w.bonds.push(b)
+        w.bonds[w.bonds.len() - 1].idle = true
+    }
+    let near: Vec<(u32, u32)> = []
+    for i in 0..pairs.len() {
+        let p = pairs[i]
+        let (a, b) = (w.shells[p.a.to_u64()].body, w.shells[p.b.to_u64()].body)
+        let (x, y) = (w.rigids[a.to_u64()], w.rigids[b.to_u64()])
+        if w.passes.len() > 0 {
+            let through = false
+            for q in w.passes { if q == (a, y.family) || q == (b, x.family) {
+                through = true
+                for m in found[i] { for k in 0..m.many.to_u64() { if m.dabs[k].gap < 0.0 { near.push(q) } } }
+            } }
+            if through { continue }
+        }
+        let key = pair_key(p)
+        for m in found[i] {
+            let c = Bond { a, b, n: m.n, pair: key, many: m.many, friction: std.f32.sqrt(x.friction * y.friction), bounce: std.f32.max(x.bounce, y.bounce) }
+            for k in 0..m.many.to_u64() {
+                c.props[k].at = m.dabs[k].at
+                c.props[k].gap = m.dabs[k].gap
+            }
+            if known.lookup(key) is .Some(first) { c.remember(old, first.to_u64(), std.f32.min(y.long, if x.free() { x.long } else { y.long }) * 0.2) }
+            w.bonds.push(c)
+        }
+    }
+    if w.passes.len() > 0 { w.passes = [q for q in w.passes if goes_through(near, q)] }
+}
+
+priv fn goes_through(all: [(u32, u32)], one: (u32, u32)) -> bool {
+    for a in all { if a == one { return true } }
+    false
+}
+
+/// Has a body that is let go pass through whatever it is deep inside of, as nothing good would come of pushing it out.
+/// What it is only a little inside of gets noted.
+pub fn Pile.let_go(mut w: Pile, body: u32) {
+    let boxes: Vec<Box3> = [carried(s.bounds, w.moves[s.body.to_u64()], w.moves[s.body.to_u64()].turn.to_mat3()) for s in w.shells]
+    let r = w.rigids[body.to_u64()]
+    for i in 0..w.shells.len() {
+        if w.shells[i].body != body { continue }
+        for j in 0..w.shells.len() {
+            let o = w.shells[j].body
+            if o == body || w.rigids[o.to_u64()].family == r.family || !overlap(boxes[i], boxes[j]) { continue }
+            if w.joined.lookup(two_key(o, body)) is .Some(_) { continue }
+            let deep: f32 = 0.0
+            for m in w.meets(Pair { a: j.to_u32(), b: i.to_u32(), last: math.Vec3.ZERO }) { for k in 0..m.many.to_u64() { deep = std.f32.max(deep, -m.dabs[k].gap) } }
+            if deep > r.long * 0.02 && deep > 0.0005 { w.stuck.push((body, o, deep)) }
+            if deep > r.long * 0.35 { w.passes.push((body, w.rigids[o.to_u64()].family)) }
+        }
+    }
+}
+
+pub fn two_key(a: u32, b: u32) -> u64 { if a < b { (a.to_u64() << 32) | b.to_u64() } else { (b.to_u64() << 32) | a.to_u64() } }
+
+/// The same pile, for others to look at.
+priv fn Pile.view_only(w: Pile) -> view Pile from { w } { w }
+
+priv fn pair_key(p: Pair) -> u64 { (p.a.to_u64() << 32) | p.b.to_u64() }
+
+/// Starts from how hard the last contact near each point pushed.
+priv fn Bond.remember(mut c: Bond, old: [Bond], first: u64, near: f32) {
+    let used: Vec<(u64, u64)> = []
+    for k in 0..c.many.to_u64() {
+        let best: Option<(u64, u64)> = .None
+        let far = near * near
+        let i = first
+        while i < old.len() && old[i].pair == c.pair {
+            if old[i].n.dot(c.n) > 0.9 { for q in 0..old[i].many.to_u64() {
+                let d = old[i].props[q].at.distance_sq(c.props[k].at)
+                let taken = false
+                for u in used { if u.0 == i && u.1 == q { taken = true } }
+                if !taken && d < far {
+                    far = d
+                    best = .Some((i, q))
+                }
+            } }
+            i += 1
+        }
+        let .Some(b) = best else { continue }
+        used.push(b)
+        let g = old[b.0].props[b.1]
+        c.props[k].push = g.push
+        // They rub on as before, but only along the new way of touching.
+        let o = old[b.0]
+        c.drag = o.drag.sub(c.n.scale(o.drag.dot(c.n)))
+        c.wring = o.wring
+    }
+    if first < old.len() && c.many == old[first].many { c.roll = old[first].roll }
+}
+
+// ---- Going on.
+
+priv fn leader(mut up: Vec<u32>, i: u64) -> u64 {
+    let k = i
+    while up[k].to_u64() != k {
+        up[k] = up[up[k].to_u64()]
+        k = up[k].to_u64()
+    }
+    k
+}
+
+/// Which bodies hang together, by contacts or joints: the same number for those.
+priv fn Pile.clusters(w: Pile) -> Vec<u64> {
+    let up: Vec<u32> = [i.to_u32() for i in 0..w.rigids.len()]
+    let join: Vec<(u32, u32)> = [(b.a, b.b) for b in w.bonds]
+    for t in w.ties { join.push((t.a, t.b)) }
+    for j in join {
+        if !w.rigids[j.0.to_u64()].free() || !w.rigids[j.1.to_u64()].free() { continue }
+        let (x, y) = (leader(mut up, j.0.to_u64()), leader(mut up, j.1.to_u64()))
+        if x < y { up[y] = x.to_u32() } else { up[x] = y.to_u32() }
+    }
+    [leader(mut up, i) for i in 0..w.rigids.len()]
+}
+
+priv fn Motion.goes(m: Motion) -> bool { m.vel != math.Vec3.ZERO || m.spin != math.Vec3.ZERO }
+
+pub fn Pile.wake(mut w: Pile, i: u64) {
+    w.rigids[i].asleep = false
+    w.rigids[i].calm = 0.0
+}
+
+/// Wakes whatever hangs together with something awake.
+priv fn Pile.stir_up(mut w: Pile) {
+    let any = false
+    for r in w.rigids { if r.asleep { any = true } }
+    if !any { return }
+    for i in 0..w.bonds.len() {
+        let (a, b) = (w.bonds[i].a.to_u64(), w.bonds[i].b.to_u64())
+        // What it lies on moves.
+        if w.rigids[b].asleep && !w.rigids[a].free() && w.moves[a].goes() { w.wake(b) }
+        if w.rigids[a].asleep && !w.rigids[b].free() && w.moves[b].goes() { w.wake(a) }
+    }
+    for i in 0..w.ties.len() {
+        let (a, b) = (w.ties[i].a.to_u64(), w.ties[i].b.to_u64())
+        if w.rigids[b].asleep && !w.rigids[a].free() && w.moves[a].goes() { w.wake(b) }
+        if w.rigids[a].asleep && !w.rigids[b].free() && w.moves[b].goes() { w.wake(a) }
+    }
+    let groups = w.clusters()
+    let awake: Vec<bool> = Vec.filled(w.rigids.len(), false)
+    for i in 0..w.rigids.len() { if w.rigids[i].free() && !w.rigids[i].asleep { awake[groups[i]] = true } }
+    for i in 0..w.rigids.len() { if w.rigids[i].asleep && awake[groups[i]] { w.wake(i) } }
+    for i in 0..w.bonds.len() { if w.bonds[i].idle && (awake_at(w.rigids, w.bonds[i].a) || awake_at(w.rigids, w.bonds[i].b)) { w.bonds[i].idle = false } }
+}
+
+priv fn awake_at(r: [Rigid], i: u32) -> bool { r[i.to_u64()].free() && !r[i.to_u64()].asleep }
+
+/// One step. Those that aren't free have their speed from whoever moves them.
+pub fn Pile.go(mut w: Pile) needs { std.tasks.Tasks } {
+    let step = 1.0 / BEATS.to_f32()
+    let h = step / SMALL.to_f32()
+    for i in 0..w.moves.len() {
+        w.moves[i].slid = math.Vec3.ZERO
+        w.moves[i].swung = math.Vec3.ZERO
+        if w.rigids[i].free() { w.rigids[i].eased = swiveled(w.moves[i].turn, w.rigids[i].ease) }
+    }
+    // Woken before it looks for contacts, so that they are fresh.
+    w.stir_up()
+    w.touch()
+    w.stir_up()
+    for i in 0..w.bonds.len() { if !w.bonds[i].idle { w.get_ready(i) } }
+    for i in 0..w.ties.len() { w.ties[i].get_ready(w.moves, w.rigids, h) }
+    let firm = soft(0.125 / h, 10.0, h)
+    let firmer = soft(0.25 / h, 10.0, h)
+    for _ in 0..SMALL {
+        for i in 0..w.moves.len() { if awake_at(w.rigids, i.to_u32()) { w.moves[i].pull(w.rigids[i], w.gravity, h) } }
+        for i in 0..w.ties.len() { w.ties[i].warm(mut w.moves, w.rigids) }
+        for i in 0..w.bonds.len() { if !w.bonds[i].idle { w.bonds[i].warm(mut w.moves, w.rigids) } }
+        w.hold_together(h, true)
+        for i in 0..w.bonds.len() { if !w.bonds[i].idle {
+            let still = !w.rigids[w.bonds[i].a.to_u64()].free() || !w.rigids[w.bonds[i].b.to_u64()].free()
+            w.bonds[i].solve(mut w.moves, w.rigids, h, if still { firmer } else { firm }, true)
+        } }
+        for i in 0..w.moves.len() {
+            if w.rigids[i].asleep { continue }
+            let by = w.moves[i].vel.scale(h)
+            let round = w.moves[i].spin.scale(h)
+            w.moves[i].slid = w.moves[i].slid.add(by)
+            w.moves[i].swung = w.moves[i].swung.add(round)
+            w.moves[i].at = w.moves[i].at.add(by)
+            if round != math.Vec3.ZERO { w.moves[i].turn = tipped(w.moves[i].turn, round) }
+        }
+        w.hold_together(h, false)
+        for i in 0..w.bonds.len() { if !w.bonds[i].idle { w.bonds[i].solve(mut w.moves, w.rigids, h, firm, false) } }
+    }
+    for i in 0..w.bonds.len() { if !w.bonds[i].idle { w.bonds[i].bounce_off(mut w.moves, w.rigids) } }
+    w.note_hits()
+    w.settle(step)
+    w.step += 1
+}
+
+/// There and back again, so that a pull goes along a whole chain at once.
+priv fn Pile.hold_together(mut w: Pile, h: f32, firmly: bool) {
+    let n = w.ties.len()
+    for i in 0..n { w.ties[i].solve(mut w.moves, w.rigids, h, firmly) }
+    for i in 0..n { w.ties[n - 1 - i].solve(mut w.moves, w.rigids, h, firmly) }
+}
+
+/// Gravity, and what spinning does by itself to something that isn't the same all around.
+priv fn Motion.pull(mut m: Motion, r: Rigid, gravity: math.Vec3, h: f32) {
+    m.vel = m.vel.add(gravity.scale(h))
+    // A breath of air.
+    m.spin = m.spin.scale(1.0 / (1.0 + h * 0.02))
+    if r.even || m.spin.length_sq() < 0.25 { return }
+    let back = m.turn.conjugate()
+    let w = back.mul_vec3(m.spin)
+    let l = r.heavy.mul_vec3(w)
+    let f = w.cross(l).scale(h)
+    // One step of Newton's method towards where the spin will be, which can't blow up.
+    let j = plus(r.heavy, times(plus(cross_of(w).mul(r.heavy), times(cross_of(l), -1.0)), h))
+    if j.try_inverse() is .Some(k) { m.spin = m.turn.mul_vec3(w.sub(k.mul_vec3(f))) }
+}
+
+/// The matrix that does what `a.cross` does.
+pub fn cross_of(a: math.Vec3) -> math.Mat3 { math.Mat3.from_cols(v3(0.0, a.z, -a.y), v3(-a.z, 0.0, a.x), v3(a.y, -a.x, 0.0)) }
+
+priv fn Pile.get_ready(mut w: Pile, i: u64) {
+    let c = w.bonds[i]
+    let (ma, mb) = (w.moves[c.a.to_u64()], w.moves[c.b.to_u64()])
+    let (a, b) = (w.rigids[c.a.to_u64()], w.rigids[c.b.to_u64()])
+    let far = std.f32.INFINITY
+    let sum: f32 = 0.0
+    let least_gap = std.f32.INFINITY
+    for k in 0..c.many.to_u64() {
+        sum += c.props[k].push
+        least_gap = std.f32.min(least_gap, c.props[k].gap)
+    }
+    let mid = math.Vec3.ZERO
+    let share: f32 = 0.0
+    for k in 0..c.many.to_u64() {
+        let g = c.props[k]
+        let (ra, rb) = (g.at.sub(ma.at), g.at.sub(mb.at))
+        g.xa = ra.cross(c.n)
+        g.xb = rb.cross(c.n)
+        g.ta = a.eased.mul_vec3(g.xa)
+        g.tb = b.eased.mul_vec3(g.xb)
+        g.k = 1.0 / std.f32.max(a.light + b.light + g.xa.dot(g.ta) + g.xb.dot(g.tb), 1.0e-20)
+        g.came = speed_at(mb, rb).sub(speed_at(ma, ra)).dot(c.n)
+        g.most = 0.0
+        // Before anything pushes, it is the lowest points that will.
+        let part: f32 = if sum > 0.0 { g.push } else if g.gap <= least_gap + 1.0e-4 { 1.0 } else { 0.0 }
+        mid = mid.add(g.at.scale(part))
+        share += part
+        c.props[k] = g
+        if b.free() { far = std.f32.min(far, rb.dot(c.n).abs()) }
+        if a.free() { far = std.f32.min(far, ra.dot(c.n).abs()) }
+    }
+    mid = mid.scale(1.0 / share)
+    if c.many > 1 {
+        let part = 1.0 / c.many.to_f32()
+        let g = Prop { at: mid }
+        for k in 0..c.many.to_u64() {
+            g.xa = g.xa.add(c.props[k].xa.scale(part))
+            g.xb = g.xb.add(c.props[k].xb.scale(part))
+            g.ta = g.ta.add(c.props[k].ta.scale(part))
+            g.tb = g.tb.add(c.props[k].tb.scale(part))
+        }
+        g.k = a.light + b.light + g.xa.dot(g.ta) + g.xb.dot(g.tb)
+        c.even = g
+    }
+    for k in 0..c.many.to_u64() { c.props[k].off = c.props[k].at.distance(mid) }
+    c.ra = mid.sub(ma.at)
+    c.rb = mid.sub(mb.at)
+    // The way that it would slide, or any if it doesn't.
+    let slide = speed_at(mb, c.rb).sub(speed_at(ma, c.ra))
+    let t = slide.sub(c.n.scale(slide.dot(c.n))).normalize_or_zero()
+    if t == math.Vec3.ZERO { t = square_to(c.n) }
+    c.kt = 1.0 / std.f32.max(std.f32.max(yields(a, c.ra, b, c.rb, t), yields(a, c.ra, b, c.rb, c.n.cross(t))), 1.0e-20)
+    c.na = a.eased.mul_vec3(c.n)
+    c.nb = b.eased.mul_vec3(c.n)
+    c.kw = 1.0 / std.f32.max(c.n.dot(c.na) + c.n.dot(c.nb), 1.0e-20)
+    // Only what stands on a point or a line can roll.
+    if c.many < 3 {
+        let all = plus(a.eased, b.eased)
+        c.roll_k = 1.0 / std.f32.max(all.x_axis.x + all.y_axis.y + all.z_axis.z, 1.0e-20)
+        c.roll_arm = 0.05 * std.f32.min(c.friction, 1.0) * far
+    }
+    w.bonds[i] = c
+}
+
+pub fn square_to(n: math.Vec3) -> math.Vec3 { (if n.x.abs() < 0.6 { math.Vec3.X } else { math.Vec3.Y }).cross(n).normalize_or_zero() }
+
+priv fn Bond.warm(c: Bond, mut m: [Motion], r: [Rigid]) {
+    let (i, j) = (c.a.to_u64(), c.b.to_u64())
+    let (a, b) = (m[i], m[j])
+    let sum: f32 = 0.0
+    for k in 0..c.many.to_u64() {
+        let x = c.props[k].push
+        sum += x
+        a.spin = a.spin.sub(c.props[k].ta.scale(x))
+        b.spin = b.spin.add(c.props[k].tb.scale(x))
+    }
+    a.vel = a.vel.sub(c.n.scale(sum * r[i].light))
+    b.vel = b.vel.add(c.n.scale(sum * r[j].light))
+    give(mut a, r[i], c.ra, c.drag.neg())
+    give(mut b, r[j], c.rb, c.drag)
+    a.spin = a.spin.sub(c.na.scale(c.wring))
+    b.spin = b.spin.add(c.nb.scale(c.wring))
+    if c.roll_arm > 0.0 {
+        a.spin = a.spin.sub(r[i].eased.mul_vec3(c.roll))
+        b.spin = b.spin.add(r[j].eased.mul_vec3(c.roll))
+    }
+    if r[i].free() { m[i] = a }
+    if r[j].free() { m[j] = b }
+}
+
+priv fn Bond.solve(mut c: Bond, mut m: [Motion], r: [Rigid], h: f32, s: Soft, firmly: bool) {
+    let (i, j) = (c.a.to_u64(), c.b.to_u64())
+    let (a, b) = (m[i], m[j])
+    let sum: f32 = 0.0
+    let wide: f32 = 0.0
+    for k in 0..c.many.to_u64() {
+        sum += c.props[k].push
+        wide += c.props[k].push * c.props[k].off
+    }
+    if c.roll_arm > 0.0 {
+        let was = c.roll
+        c.roll = c.roll.sub(b.spin.sub(a.spin).scale(c.roll_k))
+        let most = c.roll_arm * sum
+        let l = c.roll.length()
+        if l > most { c.roll = c.roll.scale(most / l) }
+        let by = c.roll.sub(was)
+        a.spin = a.spin.sub(r[i].eased.mul_vec3(by))
+        b.spin = b.spin.add(r[j].eased.mul_vec3(by))
+    }
+    if c.many > 1 {
+        let was = c.wring
+        let most = c.friction * wide
+        c.wring = std.f32.clamp(was - c.kw * c.n.dot(b.spin.sub(a.spin)), -most, most)
+        a.spin = a.spin.sub(c.na.scale(c.wring - was))
+        b.spin = b.spin.add(c.nb.scale(c.wring - was))
+    }
+    let slide = speed_at(b, c.rb).sub(speed_at(a, c.ra))
+    slide = slide.sub(c.n.scale(slide.dot(c.n)))
+    let next = c.drag.sub(slide.scale(c.kt))
+    let most = c.friction * sum
+    let l = next.length()
+    if l > most { next = next.scale(most / l) }
+    let by = next.sub(c.drag)
+    c.drag = next
+    give(mut a, r[i], c.ra, by.neg())
+    give(mut b, r[j], c.rb, by)
+
+    let apart = c.n.dot(b.slid.sub(a.slid))
+    let (la, lb) = (r[i].light, r[j].light)
+    if c.many > 1 {
+        // What all of them need alike comes first and at once. One after the other, something that lands flat would tip over.
+        let most = -std.f32.INFINITY
+        let least = std.f32.INFINITY
+        let spare = std.f32.INFINITY
+        let give_: f32 = 0.0
+        for k in 0..c.many.to_u64() {
+            let g = c.props[k]
+            let gap = g.gap + apart + b.swung.dot(g.xb) - a.swung.dot(g.xa)
+            let v = c.n.dot(b.vel.sub(a.vel)) + b.spin.dot(g.xb) - a.spin.dot(g.xa)
+            let need = if gap > 0.0 { v + gap / h } else if firmly {
+                let soft_ = s.slack / (s.mass * g.k)
+                give_ = std.f32.max(give_, soft_)
+                v + std.f32.max(s.rate * gap, -PUSH) + soft_ * g.push
+            } else { v }
+            most = std.f32.max(most, need)
+            least = std.f32.min(least, need)
+            spare = std.f32.min(spare, g.push)
+        }
+        let need = if most < 0.0 { most } else if least > 0.0 { least } else { 0.0 }
+        if need != 0.0 { c.push_all(mut a, mut b, la, lb, std.f32.max(-need / (c.even.k + give_ / c.many.to_f32()), -spare * c.many.to_f32())) }
+    }
+    for k in 0..c.many.to_u64() {
+        let g = c.props[k]
+        let gap = g.gap + apart + b.swung.dot(g.xb) - a.swung.dot(g.xa)
+        let (bias, mass, slack): (f32, f32, f32) = if gap > 0.0 { (gap / h, 1.0, 0.0) } else if firmly { (std.f32.max(s.rate * gap, -PUSH), s.mass, s.slack) } else { (0.0, 1.0, 0.0) }
+        let v = c.n.dot(b.vel.sub(a.vel)) + b.spin.dot(g.xb) - a.spin.dot(g.xa)
+        let next = std.f32.max(g.push - g.k * mass * (v + bias) - slack * g.push, 0.0)
+        c.props[k].push = next
+        c.props[k].most = std.f32.max(g.most, next)
+        c.nudge(mut a, mut b, g, la, lb, next - g.push)
+    }
+    if r[i].free() { m[i] = a }
+    if r[j].free() { m[j] = b }
+}
+
+/// A push of `by` in all, the same in every place where they touch.
+@inline(always)
+priv fn Bond.push_all(mut c: Bond, mut a: Motion, mut b: Motion, la: f32, lb: f32, by: f32) {
+    let part = by / c.many.to_f32()
+    for k in 0..c.many.to_u64() {
+        c.props[k].push += part
+        c.props[k].most = std.f32.max(c.props[k].most, c.props[k].push)
+    }
+    c.nudge(mut a, mut b, c.even, la, lb, by)
+}
+
+/// A push of `by` in one of the places where they touch.
+@inline(always)
+priv fn Bond.nudge(c: Bond, mut a: Motion, mut b: Motion, g: Prop, la: f32, lb: f32, by: f32) {
+    a.vel = a.vel.sub(c.n.scale(by * la))
+    a.spin = a.spin.sub(g.ta.scale(by))
+    b.vel = b.vel.add(c.n.scale(by * lb))
+    b.spin = b.spin.add(g.tb.scale(by))
+}
+
+priv fn Bond.bounce_off(mut c: Bond, mut m: [Motion], r: [Rigid]) {
+    if c.bounce <= 0.0 { return }
+    let (i, j) = (c.a.to_u64(), c.b.to_u64())
+    let (a, b) = (m[i], m[j])
+    if c.many > 1 {
+        let need = -std.f32.INFINITY
+        for k in 0..c.many.to_u64() {
+            let g = c.props[k]
+            let v = c.n.dot(b.vel.sub(a.vel)) + b.spin.dot(g.xb) - a.spin.dot(g.xa)
+            need = if g.came > -SOFTLY || g.most <= 0.0 { 0.0 } else { std.f32.max(need, v + c.bounce * g.came) }
+            if need >= 0.0 { break }
+        }
+        if need < 0.0 { c.push_all(mut a, mut b, r[i].light, r[j].light, -need / c.even.k) }
+    }
+    for k in 0..c.many.to_u64() {
+        let g = c.props[k]
+        if g.came > -SOFTLY || g.most <= 0.0 { continue }
+        let v = c.n.dot(b.vel.sub(a.vel)) + b.spin.dot(g.xb) - a.spin.dot(g.xa)
+        let next = std.f32.max(g.push - g.k * (v + c.bounce * g.came), 0.0)
+        c.props[k].push = next
+        c.nudge(mut a, mut b, g, r[i].light, r[j].light, next - g.push)
+    }
+    if r[i].free() { m[i] = a }
+    if r[j].free() { m[j] = b }
+}
+
+priv fn Pile.note_hits(mut w: Pile) {
+    for i in 0..w.bonds.len() {
+        let c = w.bonds[i]
+        if c.idle { continue }
+        let speed: f32 = 0.0
+        let at = c.props[0].at
+        let any = false
+        for k in 0..c.many.to_u64() { if c.props[k].most > 0.0 {
+            any = true
+            if -c.props[k].came > speed {
+                speed = -c.props[k].came
+                at = c.props[k].at
+            }
+        } }
+        if !any { continue }
+        let key = two_key(c.a, c.b)
+        let before = w.met.lookup(key)
+        w.met.insert(key, w.step)
+        let fresh = if before is .Some(s) { w.step > s + BEATS.to_u32() / 20 } else { true }
+        if fresh && speed > SOFTLY { w.hits.push(Hit { step: w.step, a: c.a, b: c.b, speed, at }) }
+    }
+}
+
+/// Lets those rest that have been calm for a while, all that hang together at once.
+priv fn Pile.settle(mut w: Pile, step: f32) {
+    for i in 0..w.rigids.len() {
+        if !awake_at(w.rigids, i.to_u32()) { continue }
+        let m = w.moves[i]
+        // Not something at the top of its flight.
+        let calm = m.vel.length() + m.spin.length() * w.rigids[i].long < CALM * 2.0
+        w.rigids[i].calm = if calm { w.rigids[i].calm + step } else { 0.0 }
+    }
+    let groups = w.clusters()
+    let restless: Vec<bool> = Vec.filled(w.rigids.len(), false)
+    for i in 0..w.rigids.len() { if w.rigids[i].free() && w.rigids[i].calm < CALM_FOR { restless[groups[i]] = true } }
+    for i in 0..w.rigids.len() { if awake_at(w.rigids, i.to_u32()) && !restless[groups[i]] {
+        w.rigids[i].asleep = true
+        w.moves[i].vel = math.Vec3.ZERO
+        w.moves[i].spin = math.Vec3.ZERO
+    } }
+}
+
+/// Whether nothing moves any more by itself.
+pub fn Pile.rests(w: Pile) -> bool {
+    for i in 0..w.rigids.len() { if awake_at(w.rigids, i.to_u32()) { return false } }
+    true
+}
+
+// ---- Putting things in.
+
+/// Something that nothing can move. It goes where it is told.
+pub fn Pile.add_still(mut w: Pile, family: u32, s: Stand, friction: f32, bounce: f32) -> u32 {
+    w.moves.push(Motion { at: s.at, turn: s.turn })
+    w.rigids.push(Rigid { family, friction, bounce })
+    (w.rigids.len() - 1).to_u32()
+}
+
+/// Gives a body its weight. Its shells have to be around its middle already.
+pub fn Rigid.weigh(mut r: Rigid, t: Heft, mass: f32) {
+    let k = mass / std.f32.max(t.volume, 1.0e-30)
+    r.light = 1.0 / mass
+    r.heavy = times(t.turn, k)
+    let d = (r.heavy.x_axis.x + r.heavy.y_axis.y + r.heavy.z_axis.z) / 3.0
+    // Something long and thin would twirl about itself too easily.
+    r.heavy = plus(r.heavy, math.Mat3.from_diagonal(math.Vec3.splat(d * 0.02)))
+    r.ease = inverse_of(r.heavy)
+    let off = plus(r.heavy, math.Mat3.from_diagonal(math.Vec3.splat(-d * 1.02)))
+    r.even = off.x_axis.length() + off.y_axis.length() + off.z_axis.length() < d * 0.03
+}
+
+/// Of numbers that may be very small.
+priv fn inverse_of(m: math.Mat3) -> math.Mat3 {
+    let d = (m.x_axis.x + m.y_axis.y + m.z_axis.z) / 3.0
+    if d <= 0.0 { return math.Mat3.ZERO }
+    times(times(m, 1.0 / d).try_inverse() ?? math.Mat3.IDENTITY, 1.0 / d)
+}
+
+pub fn Pile.add_shell(mut w: Pile, body: u32, form: Form) {
+    let bounds = match form {
+        .Solid { hull } => w.hulls[hull.to_u64()].bounds()
+        .Surface { ground } => {
+            let b = Box3 {}
+            for t in w.grounds[ground.to_u64()].tiles { for p in t.points { b = b.add(p) } }
+            b
+        }
+    }
+    w.shells.push(Shell { body, form, bounds })
+    for i in 0u64..8 { w.rigids[body.to_u64()].long = std.f32.max(w.rigids[body.to_u64()].long, bounds.corner(i).length()) }
+}

@@ -1,0 +1,119 @@
+/// The background Kiln, without starting one: what goes over the wire, and who is told what.
+namespace kiln
+
+test "background: messages arrive whole, however they are cut up" {
+    let out = std.bytes.Bytes.new()
+    pack(mut out, "{\"put\": \"ä\"}", [1, 2, 3])
+    pack(mut out, "{\"go\": \"x\"}", [])
+    let all = out.view_range(0, out.len()).to_vec()
+    let in_ = std.bytes.Bytes.new()
+    let got: Vec<Word> = []
+    for b in all {
+        in_.push_bytes([b])
+        if unpack(mut in_)? is .Some(w) { got.push(move w) }
+    }
+    assert got.len() == 2 && in_.len() == 0
+    assert child(got[0].head, "put").as_str() == .Some("ä") && got[0].body == [1u8, 2, 3]
+    assert child(got[1].head, "go").as_str() == .Some("x") && got[1].body.is_empty()
+}
+
+test "background: whoever isn't Kiln is hung up on" {
+    for bad in ["GET / HTTP/1.1\r\n\r\n", "\u{3}\u{0}\u{0}\u{0}\u{0}\u{0}\u{0}\u{0}{x}"] {
+        let l = Line {}
+        l.inbox.push_str(bad)
+        assert l.next() is .None && !l.open
+    }
+}
+
+priv fn order(id: str, kind: str) -> Order { Order { card: Card { id: id.clone(), kind: kind.clone(), name: id.clone() } } }
+priv fn ids(k: Known) -> Vec<str> { [c.id.clone() for c in k.cards] }
+
+test "background: everyone is told what changed, and nothing twice" {
+    let b = Board { era: "one" }
+    for x in [("film", "film"), ("mate", "agent")] {
+        b.orders.push(order(x.0, x.1))
+        b.touch(b.orders.len() - 1)
+    }
+    let k = Known { heard: [("mate", 0)] }
+    b.orders[1].lines.push("hello")
+    assert (k.learn(parse(b.news(k.era, k.now, k.heard))?) ?? []) == [("mate", "hello")]
+    assert ids(k) == ["film", "mate"] && k.now == b.now
+
+    // Only one of them changed since.
+    b.orders[0].card.done = 5
+    b.touch(0)
+    let news = parse(b.news(k.era, k.now, k.heard))?
+    assert child(news, "jobs").len() == 1 && child(news, "whole").as_bool() == .Some(false)
+    assert (k.learn(news) ?? []).is_empty()
+    assert (k.card("film") ?? Card { id: "", kind: "", name: "" }).done == 5 && k.cards.len() == 2
+
+    // The same lines may come again after a break.
+    b.orders[1].lines.push("bye")
+    b.touch(1)
+    assert (k.learn(parse(b.news(k.era, 0, [("mate", 0)]))?) ?? []) == [("mate", "bye")]
+
+    b.forget(0)
+    let _ = k.learn(parse(b.news(k.era, k.now, k.heard))?)
+    assert ids(k) == ["mate"]
+
+    // After a new start the numbers mean something else.
+    let other = Board { era: "two", now: 90, orders: [order("late", "film")] }
+    let _ = k.learn(parse(other.news(k.era, k.now, k.heard))?)
+    assert ids(k) == ["late"] && k.era == "two" && k.now == 90
+    assert k.learn(parse("{\"job\": \"x\"}")?) is .None
+}
+
+test "background: one film at a time, pictures first, agents beside them" {
+    let b = Board {}
+    for x in [("f1", "film"), ("f2", "film"), ("p", "picture"), ("a", "agent")] { b.orders.push(order(x.0, x.1)) }
+    let came: Vec<str> = []
+    while b.next() is .Some(i) {
+        came.push(b.orders[i].card.id.clone())
+        b.set_state(i, "working", "")
+    }
+    assert came == ["a", "p"] && !b.is_idle()
+    b.set_state(2, "done", "")
+    assert b.next() == .Some(0)
+    b.orders[0].lacks.push("a file")
+    assert b.next() == .Some(1)
+}
+
+test "background: files go by what is in them" {
+    let n = stored_name("Models/My cup.glb", [1, 2, 3])
+    assert n.ends_with(".glb") && is_stored_name(n) && n == stored_name("elsewhere/cup.glb", [1, 2, 3]) && n != stored_name("cup.glb", [1, 2, 4])
+    for bad in ["", "../../x", "/etc/passwd", "${n[..30]}/../a", "$n/x"] { assert !is_stored_name(bad) }
+    let doc = parse("{\"meshes\": {\"a.glb\": {\"file\": \"a.glb\"}}, \"n\": [1, true, \"a.glbx\"]}")?
+    assert parse(renamed(doc, [("a.glb", "/f/b.glb")]))? == parse("{\"meshes\": {\"a.glb\": {\"file\": \"/f/b.glb\"}}, \"n\": [1, true, \"a.glbx\"]}")?
+}
+
+test "background: a film goes beside its scene, and only a new one gets a new name" {
+    provide { std.sys.Host } {
+        let folder = "/tmp/kiln-place-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(folder)?
+        defer std.sys.Fs.remove_tree(folder)?
+        let r = recipe_of("film", "$folder/Mill.json", ["--draft"], parse("{\"a\": 1}")?, folder)?
+        let k = Known {}
+        let out = k.place_for(r)
+        assert out == "$folder/Mill.mp4"
+        std.sys.Fs.write(out, [1])?
+        k.cards.push(Card { id: job_of(r.text(out)), kind: "film", name: "Mill.mp4", scene: r.scene.clone(), out: out.clone(), state: "done" })
+        assert k.place_for(r) == out
+        let other = recipe_of("film", "$folder/Mill.json", ["--draft"], parse("{\"a\": 2}")?, folder)?
+        assert k.place_for(other) == "$folder/Mill 2.mp4"
+    }
+}
+
+test "background: the card says how far a film is" {
+    let c = Card { id: "x", kind: "film", name: "Mill.mp4", state: "working", done: 41, of: 96, left: .Some(38) }
+    assert c.line() == "41 of 96, 40 seconds left"
+    c.held = true
+    assert c.line() == "41 of 96, waits for you"
+    c.state = "stopped"
+    assert c.line() == "Stopped at 41 of 96"
+    assert time_said(3) == "a few seconds" && time_said(600) == "10 minutes" && time_said(5400) == "1½ hours" && time_said(7200) == "2 hours"
+}
+
+test "background: conversations from before there was one are still read" {
+    let t: Talk = std.json.decode("{\"who\": 1, \"sessions\": [\"a\", \"b\"], \"rows\": [{\"who\": \"you\", \"text\": \"hi\"}]}")?
+    assert t.job.is_empty() && t.heard == 0 && t.rows.len() == 1
+}

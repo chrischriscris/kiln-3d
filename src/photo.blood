@@ -1,0 +1,619 @@
+/// `kiln compare PHOTO SCENE`: how a model differs from the real thing, by their outlines. Colours and light of a photo are never those
+/// of a render, but an outline can be measured. Where the photo was taken from is found by trying, as nobody writes that down.
+namespace kiln
+
+/// What a Mac can do with a photo.
+pub extern service Scissors {
+    /// Finds what the photo is of: 255 in `mask` where that is, and 0 for what is behind it. The pixels are as they are in the file.
+    fn cut(path: [u8], width: u32, height: u32, mut mask: [u8], mut err: [u8]) -> i32 = "kiln_photo_cut"
+}
+
+/// Outlines are laid over each other on a square of this many cells.
+const GRID: f32 = 160.0
+/// Pixels along a side of the looks that find the camera.
+const GLANCE: u32 = 160
+/// And of each of the three pictures that come out.
+const SHOWN_SIDE: u64 = 480
+/// A photo is made this small first. Phones take far larger ones, and an outline needs no more.
+const MOST_PHOTO: u32 = 1200
+/// How much of the best match another camera may lack and still be worth telling.
+const NEARLY: f32 = 0.04
+/// Into how many cells across a picture is divided to compare colours. They are big because what is inside is rarely where it is in the photo.
+const PATCHES: u64 = 16
+/// How much colours count against the outline.
+const COLORS_COUNT: f32 = 0.3
+/// Below this the shape is too wrong to tell where the photo was taken from.
+const SURE: f64 = 0.88
+const PHOTO_SIDES: [str; 4] = ["left", "top", "right", "bottom"]
+
+// ---- Outlines.
+
+/// What is covered in a picture, without holes: whether one can see through a handle depends on who cut the photo out.
+pub struct Outline {
+    on: Vec<bool>, w: u64, h: u64
+    /// Left, top, right and bottom, and the latter two are just past it.
+    box: (u64, u64, u64, u64)
+    area: u64
+}
+
+/// What can be reached from the edge of a picture without crossing what is `solid`.
+priv fn outside(solid: [bool], w: u64, h: u64) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(w * h, false)
+    let todo: Vec<u64> = []
+    for i in 0..w * h {
+        let (x, y) = (i % w, i / w)
+        if (x == 0 || y == 0 || x == w - 1 || y == h - 1) && !solid[i] {
+            out[i] = true
+            todo.push(i)
+        }
+    }
+    let at: u64 = 0
+    while at < todo.len() {
+        let i = todo[at]
+        at += 1
+        let (x, y) = (i % w, i / w)
+        for n in [(x > 0, i - std.num.min(i, 1)), (x + 1 < w, i + 1), (y > 0, i - std.num.min(i, w)), (y + 1 < h, i + w)] {
+            if n.0 && !solid[n.1] && !out[n.1] {
+                out[n.1] = true
+                todo.push(n.1)
+            }
+        }
+    }
+    move out
+}
+
+/// The same for a list that nobody needs after it.
+priv fn outline_from(move solid: Vec<bool>, w: u64, h: u64) -> Outline { outlined(solid, w, h) }
+
+pub fn outlined(solid: [bool], w: u64, h: u64) -> Outline {
+    let on: Vec<bool> = [!x for x in outside(solid, w, h)]
+    let box = (w, h, 0u64, 0u64)
+    let area: u64 = 0
+    for i in 0..w * h {
+        if !on[i] { continue }
+        area += 1
+        box = (std.num.min(box.0, i % w), std.num.min(box.1, i / w), std.num.max(box.2, i % w + 1), std.num.max(box.3, i / w + 1))
+    }
+    Outline { on: move on, w, h, box, area }
+}
+
+/// Which sides of its picture cut it off: left, top, right and bottom.
+pub fn Outline.cut_off(o: Outline) -> [bool; 4] {
+    let n: [u64; 4] = [0, 0, 0, 0]
+    for y in 0..o.h {
+        if o.on[y * o.w] { n[0] += 1 }
+        if o.on[y * o.w + o.w - 1] { n[2] += 1 }
+    }
+    for x in 0..o.w {
+        if o.on[x] { n[1] += 1 }
+        if o.on[(o.h - 1) * o.w + x] { n[3] += 1 }
+    }
+    let few = std.num.max(o.w, o.h) / 50
+    [n[0] > few, n[1] > few, n[2] > few, n[3] > few]
+}
+
+/// Where a picture lies on the grid: how many cells one of its pixels is, and where its corner is.
+@derive(Copy)
+pub struct Laid { k: f32, x: f32, y: f32 }
+
+/// In the middle, with some room around it.
+priv fn Outline.centred(o: Outline) -> Laid {
+    let (x0, y0, x1, y1) = (o.box.0.to_f32(), o.box.1.to_f32(), o.box.2.to_f32(), o.box.3.to_f32())
+    let k = GRID * 0.8 / std.f32.max(std.f32.max(x1 - x0, y1 - y0), 1.0)
+    Laid { k, x: (GRID - k * (x0 + x1)) * 0.5, y: (GRID - k * (y0 + y1)) * 0.5 }
+}
+
+/// The pixel of it at a point of the grid, if it covers that.
+priv fn Outline.pixel_at(o: Outline, l: Laid, u: f32, v: f32) -> Option<u64> {
+    let (x, y) = ((u - l.x) / l.k, (v - l.y) / l.k)
+    if x < 0.0 || y < 0.0 || x >= o.w.to_f32() || y >= o.h.to_f32() { return .None }
+    let i = std.num.min(y.to_u64(), o.h - 1) * o.w + std.num.min(x.to_u64(), o.w - 1)
+    if o.on[i] { .Some(i) } else { .None }
+}
+priv fn Outline.covers(o: Outline, l: Laid, u: f32, v: f32) -> bool { o.pixel_at(l, u, v) is .Some(_) }
+
+/// The outline from the photo, as cells of the grid.
+pub struct Goal {
+    outline: Outline, laid: Laid, on: Vec<bool>, area: f32
+    /// Left, top, right and bottom of what can be known. Past a side that cuts the thing off, nobody can say what is there.
+    known: (f32, f32, f32, f32)
+    cut: [bool; 4]
+}
+
+pub fn goal_of(move o: Outline) -> Goal {
+    let l = o.centred()
+    let n = GRID.to_u64()
+    let on: Vec<bool> = [o.covers(l, (i % n).to_f32() + 0.5, (i / n).to_f32() + 0.5) for i in 0..n * n]
+    let area: u64 = 0
+    for x in on { if x { area += 1 } }
+    let cut = o.cut_off()
+    let far: f32 = 1.0e9
+    let known = (if cut[0] { l.x } else { -far }, if cut[1] { l.y } else { -far }, if cut[2] { l.x + l.k * o.w.to_f32() } else { far }, if cut[3] { l.y + l.k * o.h.to_f32() } else { far })
+    Goal { outline: move o, laid: l, on: move on, area: area.to_f32(), known, cut }
+}
+
+/// The share of what either of them covers that both do.
+pub fn Goal.match_of(g: Goal, o: Outline, l: Laid) -> f32 {
+    let n = GRID.to_i64()
+    let left = std.f32.floor(std.f32.max(l.x + l.k * o.box.0.to_f32(), g.known.0)).to_i64()
+    let top = std.f32.floor(std.f32.max(l.y + l.k * o.box.1.to_f32(), g.known.1)).to_i64()
+    let right = std.f32.ceil(std.f32.min(l.x + l.k * o.box.2.to_f32(), g.known.2)).to_i64()
+    let bottom = std.f32.ceil(std.f32.min(l.y + l.k * o.box.3.to_f32(), g.known.3)).to_i64()
+    let (own, both): (u64, u64) = (0, 0)
+    for y in top..std.num.max(bottom, top) { for x in left..std.num.max(right, left) {
+        if !o.covers(l, x.to_f32() + 0.5, y.to_f32() + 0.5) { continue }
+        // What lies beside the grid counts as well, or sliding out of it would pay.
+        own += 1
+        if x >= 0 && y >= 0 && x < n && y < n && g.on[(y * n + x).to_u64()] { both += 1 }
+    } }
+    both.to_f32() / std.f32.max(g.area + own.to_f32() - both.to_f32(), 1.0)
+}
+
+/// Moves and scales it, but never stretches or turns it, until it can't lie any better.
+priv fn Goal.settle(g: Goal, o: Outline, from_: Laid, first: f32) -> (f32, Laid) {
+    let best = (g.match_of(o, from_), from_)
+    let (cx, cy) = ((o.box.0 + o.box.2).to_f32() * 0.5, (o.box.1 + o.box.3).to_f32() * 0.5)
+    let step = first
+    while step >= 0.25 {
+        let l = best.1
+        let tries: Vec<Laid> = [Laid { k: l.k, x: l.x + step, y: l.y }, Laid { k: l.k, x: l.x - step, y: l.y }, Laid { k: l.k, x: l.x, y: l.y + step }, Laid { k: l.k, x: l.x, y: l.y - step }]
+        for by in [1.0f32 + step / 100.0, 1.0 - step / 100.0] { tries.push(Laid { k: l.k * by, x: l.x + l.k * (1.0 - by) * cx, y: l.y + l.k * (1.0 - by) * cy }) }
+        let better = false
+        for t in tries {
+            let m = g.match_of(o, t)
+            if m > best.0 {
+                best = (m, t)
+                better = true
+            }
+        }
+        if !better { step *= 0.5 }
+    }
+    best
+}
+
+/// The best way to lay `o` over the photo, and how well it matches then.
+pub fn Goal.fit(g: Goal, o: Outline) -> (f32, Laid) {
+    if o.area == 0 { return (0.0, g.laid) }
+    let a = (o.box.0.to_f32(), o.box.1.to_f32(), o.box.2.to_f32(), o.box.3.to_f32())
+    let q = g.outline.box
+    let b = (g.laid.x + g.laid.k * q.0.to_f32(), g.laid.y + g.laid.k * q.1.to_f32(), g.laid.x + g.laid.k * q.2.to_f32(), g.laid.y + g.laid.k * q.3.to_f32())
+    let cut = g.cut[0] || g.cut[1] || g.cut[2] || g.cut[3]
+    let sizes: Vec<f32> = if cut { [0.8, 1.0, 1.25] } else { [1.0] }
+    let starts: Vec<(f32, Laid)> = []
+    for base in [(b.2 - b.0) / (a.2 - a.0), (b.3 - b.1) / (a.3 - a.1)] { for s in sizes { for i in 0u64..9 {
+        let k = base * s
+        let (x, y) = ((i % 3).to_f32() * 0.5, (i / 3).to_f32() * 0.5)
+        let l = Laid { k, x: b.0 + x * (b.2 - b.0) - k * (a.0 + x * (a.2 - a.0)), y: b.1 + y * (b.3 - b.1) - k * (a.1 + y * (a.3 - a.1)) }
+        starts.push((g.match_of(o, l), l))
+    } } }
+    starts.sort_by() { x, y => if x.0 > y.0 { .Less } else if x.0 < y.0 { .Greater } else { .Equal } }
+    let best = g.settle(o, starts[0].1, 6.0)
+    let other = g.settle(o, starts[1].1, 6.0)
+    if other.0 > best.0 { other } else { best }
+}
+
+// ---- The photo.
+
+/// A number of two bytes, whichever way round they are.
+priv fn two_bytes(d: [u8], i: u64, little: bool) -> u32 { if i + 2 > d.len() { 0 } else if little { d[i].to_u32() + d[i + 1].to_u32() * 256 } else { d[i].to_u32() * 256 + d[i + 1].to_u32() } }
+
+/// How a photo has to be turned, from 1 to 8 as cameras write it into their .jpg. 1 is not at all.
+pub fn photo_turn(d: [u8]) -> u32 {
+    if two_bytes(d, 0, false) != 0xffd8 { return 1 }
+    let at: u64 = 2
+    while at + 4 <= d.len() && d[at] == 0xff && d[at + 1] != 0xda {
+        // "Exif", two zeros, and then a small .tiff, which counts from its own start.
+        if d[at + 1] == 0xe1 && two_bytes(d, at + 4, false) == 0x4578 && two_bytes(d, at + 6, false) == 0x6966 {
+            let t = at + 10
+            let little = two_bytes(d, t, false) == 0x4949
+            // The offset has four bytes, but this table is always near the start.
+            let list = t + two_bytes(d, if little { t + 4 } else { t + 6 }, little).to_u64()
+            for i in 0..two_bytes(d, list, little).to_u64() {
+                let e = list + 2 + i * 12
+                if two_bytes(d, e, little) != 0x112 { continue }
+                let n = two_bytes(d, e + 8, little)
+                return if n >= 1 && n <= 8 { n } else { 1 }
+            }
+        }
+        at += 2 + two_bytes(d, at + 2, false).to_u64()
+    }
+    1
+}
+
+/// The pixels as they are meant to be seen.
+pub fn turned_right(px: [u8], w: u32, h: u32, turn: u32) -> Sided {
+    let (a, b) = (w.to_u64(), h.to_u64())
+    let (wide, tall) = if turn >= 5 { (b, a) } else { (a, b) }
+    let out: Vec<u8> = Vec.with_capacity(a * b * 4)
+    for y in 0..tall { for x in 0..wide {
+        let (u, v) = match turn {
+            2 => (a - 1 - x, y)
+            3 => (a - 1 - x, b - 1 - y)
+            4 => (x, b - 1 - y)
+            5 => (y, x)
+            6 => (y, b - 1 - x)
+            7 => (a - 1 - y, b - 1 - x)
+            8 => (a - 1 - y, x)
+            _ => (x, y)
+        }
+        for k in 0u64..4 { out.push(px[(v * a + u) * 4 + k]) }
+    } }
+    Sided { px: move out, w: wide.to_u32(), h: tall.to_u32() }
+}
+
+/// Smaller by a whole number, if it is larger than `most`.
+priv fn Sided.shrunk(s: Sided, most: u32) -> Sided {
+    let n = std.num.max((std.num.max(s.w, s.h) + most - 1) / most, 1).to_u64()
+    if n == 1 { return Sided { px: s.px.clone(), w: s.w, h: s.h } }
+    let (across, w, h) = (s.w.to_u64(), std.num.max(s.w.to_u64() / n, 1), std.num.max(s.h.to_u64() / n, 1))
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..h { for x in 0..w { for k in 0u64..4 {
+        let sum: u64 = 0
+        for j in 0..n { for i in 0..n { sum += s.px[std.num.min(((y * n + j) * across + x * n + i) * 4 + k, s.px.len() - 1)].to_u64() } }
+        out.push((sum / (n * n)).to_u8())
+    } } }
+    Sided { px: move out, w: w.to_u32(), h: h.to_u32() }
+}
+
+/// What a photo shows, if one can tell without knowing what things look like: it is cut out already, or in front of one plain colour.
+pub fn plainly_cut(px: [u8], w: u64, h: u64) -> Option<Outline> {
+    let clear: u64 = 0
+    for i in 0..w * h { if px[i * 4 + 3] < 40 { clear += 1 } }
+    if clear * 50 > w * h {
+        let o = outline_from([px[i * 4 + 3] >= 40 for i in 0..w * h], w, h)
+        return if o.area > 0 { .Some(move o) } else { .None }
+    }
+    let edge: Vec<u64> = [i for i in 0..w * h if i % w == 0 || i % w == w - 1 || i / w == 0 || i / w == h - 1]
+    let back: [i32; 3] = [0, 0, 0]
+    for k in 0u64..3 {
+        let all: Vec<u8> = [px[i * 4 + k] for i in edge]
+        all.sort()
+        back[k] = all[all.len() / 2].to_i32()
+    }
+    let solid: Vec<bool> = [(px[i * 4].to_i32() - back[0]).abs() >= 14 || (px[i * 4 + 1].to_i32() - back[1]).abs() >= 14 || (px[i * 4 + 2].to_i32() - back[2]).abs() >= 14 for i in 0..w * h]
+    let odd: u64 = 0
+    for i in edge { if solid[i] { odd += 1 } }
+    if odd * 33 > edge.len() { return .None }
+    let o = outlined(solid, w, h)
+    // A speck is dust, and nearly everything is no background.
+    if o.area * 100 < w * h || o.area * 50 > w * h * 49 { .None } else { .Some(move o) }
+}
+
+/// A photo and what it is of.
+priv fn photo_at(path: str) -> (Sided, Outline) needs { Scissors, std.sys.Fs } fails { Usage, std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    let p = image.decode(data, image.Caps { max_pixels: 1 << 28 }) catch { _ => fail Usage { message: "$path can't be read; use a .png or .jpg" } }
+    let turn = photo_turn(data)
+    let s = turned_right(p.pixels, p.w, p.h, turn).shrunk(MOST_PHOTO)
+    let (w, h) = (s.w.to_u64(), s.h.to_u64())
+    if plainly_cut(s.px, w, h) is .Some(o) { return (move s, move o) }
+    let mask: Vec<u8> = Vec.filled(p.w.to_u64() * p.h.to_u64(), 0)
+    let err: [u8; 512] = [0; 512]
+    if Scissors.cut(std.bytes.of_str(path), p.w, p.h, mut mask, mut err) != 0 { fail Usage { message: "$path: ${message(err)}. Give it a plain background, or cut it out and save it as a see-through .png" } }
+    let grey: Vec<u8> = []
+    for m in mask { for _ in 0u64..4 { grey.push(m) } }
+    let m = turned_right(grey, p.w, p.h, turn).shrunk(MOST_PHOTO)
+    let o = outline_from([m.px[i * 4] >= 128 for i in 0..w * h], w, h)
+    if o.area == 0 { fail Usage { message: "$path: nothing stands out from what is behind it. Cut it out and save it as a see-through .png" } }
+    (move s, move o)
+}
+
+// ---- Where it was taken from.
+
+/// Degrees: around it, where 0 is its front and 90 its left, which is +x, and above it. And how wide the lens is.
+@derive(Copy)
+pub struct Angle { around: f32, above: f32, fov: f32 }
+
+/// From the thing to the camera.
+pub fn Angle.from_(a: Angle) -> math.Vec3 {
+    let (r, e) = (a.around * std.f32.PI / 180.0, a.above * std.f32.PI / 180.0)
+    v3(std.f32.sin(r) * std.f32.cos(e), -std.f32.cos(r) * std.f32.cos(e), std.f32.sin(e))
+}
+
+/// How many degrees lie between two.
+fn Angle.apart(a: Angle, b: Angle) -> f32 { std.f32.acos(std.f32.clamp(a.from_().dot(b.from_()), -1.0, 1.0)) * 180.0 / std.f32.PI }
+
+/// The same as someone would write it.
+priv fn Angle.tidy(a: Angle) -> Angle {
+    let around = a.around
+    while around > 180.0 { around -= 360.0 }
+    while around <= -180.0 { around += 360.0 }
+    Angle { around: std.f32.round(around * 10.0) / 10.0, above: std.f32.round(a.above * 10.0) / 10.0, fov: std.f32.round(a.fov * 10.0) / 10.0 }
+}
+
+/// What `--shot` takes to look from there. It fits the thing in by itself, so it also does for one that has grown.
+pub fn Angle.shot(a: Angle) -> str {
+    let f = a.from_()
+    "from=[${number(short(f.x))},${number(short(f.y))},${number(short(f.z))}] fov=${number(short(a.fov))}"
+}
+
+/// The camera there. The same numbers as `shot` has, so that both see the same.
+fn World.seen_from(w: World, c: CameraOptions, a: Angle) -> View {
+    let own = c.clone()
+    let f = point(a.from_())
+    own.from_ = v3(f[0].to_f32(), f[1].to_f32(), f[2].to_f32()).normalize_or_zero()
+    own.fov = a.fov
+    w.view(own, 1.0, .None)
+}
+
+priv fn drawn_outline(w: World, s: Scene, v: View, side: u32) -> Outline needs { Gpu } fails { GpuError } {
+    let seen = look(w.params(s, v, side, side))?
+    outline_from([x.object != NOTHING for x in seen], side.to_u64(), side.to_u64())
+}
+
+/// One camera that was tried, how well the outline matches, and how it lies on the photo then. `good` also counts the colours, and how usual the camera is.
+@derive(Copy)
+priv struct Try { at: Angle, match_: f32, good: f32, laid: Laid }
+
+priv fn better_first(mut all: Vec<Try>) { all.sort_by() { x, y => if x.good > y.good { .Less } else if x.good < y.good { .Greater } else { .Equal } } }
+
+/// What an unusual camera costs. Most photos are taken from about as high as the thing is or a little above, and a model whose shape is wrong can
+/// match better from some strange place where the mistakes hide each other.
+priv fn Angle.odd(a: Angle) -> f32 {
+    let high = std.f32.max(a.above - 35.0, 0.0) + std.f32.max(-5.0 - a.above, 0.0)
+    let lens = std.f32.max(a.fov - 50.0, 0.0) + std.f32.max(18.0 - a.fov, 0.0)
+    0.0015 * high + 0.001 * lens
+}
+
+/// The best of them that aren't close to each other.
+priv fn spread(all: [Try], degrees: f32, most: u64) -> Vec<Try> {
+    let out: Vec<Try> = []
+    for t in all {
+        let new = true
+        for o in out { if t.at.apart(o.at) < degrees { new = false } }
+        if new { out.push(t) }
+        if out.len() == most { break }
+    }
+    move out
+}
+
+/// The cameras that match best, the best first: from all around, and then ever finer around the best of those. `w` has to be with the GPU, and `j`
+/// is how to draw it.
+pub fn Goal.cameras(g: Goal, photo: Sided, mut st: Stage, w: World, s: Scene, j: Job, time: f64) -> Vec<Try> needs { std.sys.Fs, std.sys.Clock, Gpu, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    let angles: Vec<Angle> = []
+    for above in [-20.0f32, 0.0, 20.0, 45.0, 70.0] { for i in 0u64..24 { angles.push(Angle { around: i.to_f32() * 15.0, above, fov: 35.0 }) } }
+    let all = g.tries(photo, mut st, w, s, j, time, angles)?
+    better_first(mut all)
+    let out: Vec<Angle> = []
+    for t in spread(all, 25.0, 8) {
+        // Moving it a little hardly changes the colours, so from here on it's the outline.
+        let best = Try { at: t.at, match_: t.match_, good: t.match_ - t.at.odd(), laid: t.laid }
+        let step: f32 = 8.0
+        while step >= 0.5 {
+            let a = best.at
+            let near: Vec<(Angle, Outline)> = []
+            for x in [Angle { around: a.around + step, above: a.above, fov: a.fov }, Angle { around: a.around - step, above: a.above, fov: a.fov }, Angle { around: a.around, above: std.f32.min(a.above + step, 89.0), fov: a.fov }, Angle { around: a.around, above: std.f32.max(a.above - step, -89.0), fov: a.fov }, Angle { around: a.around, above: a.above, fov: std.f32.min(a.fov * (1.0 + step / 20.0), 80.0) }, Angle { around: a.around, above: a.above, fov: std.f32.max(a.fov / (1.0 + step / 20.0), 10.0) }] {
+                near.push((x, drawn_outline(w, s, w.seen_from(s.camera, x), GLANCE)?))
+            }
+            let from_ = best.laid
+            let tried = std.tasks.par_map_dynamic(near, 1) { v =>
+                let f = g.settle(v.1, from_, 2.0)
+                Try { at: v.0, match_: f.0, good: f.0 - v.0.odd(), laid: f.1 }
+            }
+            let better = false
+            for x in tried { if x.good > best.good + 1.0e-4 {
+                best = x
+                better = true
+            } }
+            if !better { step *= 0.5 }
+        }
+        out.push(best.at.tidy())
+    }
+    let last = g.tries(photo, mut st, w, s, j, time, out)?
+    better_first(mut last)
+    spread(last, 20.0, 8)
+}
+
+/// How well it matches from each of these.
+priv fn Goal.tries(g: Goal, photo: Sided, mut st: Stage, w: World, s: Scene, j: Job, time: f64, angles: [Angle]) -> Vec<Try> needs { std.sys.Fs, std.sys.Clock, Gpu, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    let j = j.clone()
+    j.width = GLANCE
+    j.height = GLANCE
+    let views: Vec<(Angle, Outline, Vec<u8>)> = []
+    for a in angles {
+        j.view = .Some(w.seen_from(s.camera, a))
+        let p = st.take(j, time)?
+        let o = outline_from([x.object != NOTHING for x in p.first], GLANCE.to_u64(), GLANCE.to_u64())
+        views.push((a, move o, move p.pixels))
+    }
+    std.tasks.par_map_dynamic(views, 4) { v =>
+        let f = g.fit(v.1)
+        Try { at: v.0, match_: f.0, good: f.0 + COLORS_COUNT * g.likeness(photo, v.1, f.1, v.2) - v.0.odd(), laid: f.1 }
+    }
+}
+
+/// How alike two pictures are inside of what both cover, from -1 to 1. It goes by where it is lighter and darker, and by colours, but not by how
+/// bright or colourful all of it is.
+pub fn Goal.likeness(g: Goal, photo: Sided, o: Outline, l: Laid, px: [u8]) -> f32 {
+    let light: Vec<f32> = [from_srgb(i.to_u32()) for i in 0u64..256]
+    let a: Vec<math.Vec3> = []
+    let b: Vec<math.Vec3> = []
+    for v in 0u64..PATCHES { for u in 0u64..PATCHES {
+        let (p, q, n) = (math.Vec3.ZERO, math.Vec3.ZERO, 0.0f32)
+        for k in 0u64..16 {
+            let (x, y) = ((u.to_f32() + ((k % 4).to_f32() + 0.5) / 4.0) * GRID / PATCHES.to_f32(), (v.to_f32() + ((k / 4).to_f32() + 0.5) / 4.0) * GRID / PATCHES.to_f32())
+            let .Some(i) = g.outline.pixel_at(g.laid, x, y) else { continue }
+            let .Some(o_at) = o.pixel_at(l, x, y) else { continue }
+            p = p.add(lab_at(photo.px, i * 4, light))
+            q = q.add(lab_at(px, o_at * 4, light))
+            n += 1.0
+        }
+        if n < 6.0 { continue }
+        a.push(p.scale(1.0 / n))
+        b.push(q.scale(1.0 / n))
+    } }
+    if a.len() < 6 { return 0.0 }
+    let (ma, mb) = (math.Vec3.ZERO, math.Vec3.ZERO)
+    for i in 0..a.len() {
+        ma = ma.add(a[i].scale(1.0 / a.len().to_f32()))
+        mb = mb.add(b[i].scale(1.0 / a.len().to_f32()))
+    }
+    let (aa, bb, ab): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    for i in 0..a.len() {
+        let (p, q) = (a[i].sub(ma), b[i].sub(mb))
+        aa += p.dot(p)
+        bb += q.dot(q)
+        ab += p.dot(q)
+    }
+    ab / std.f32.max(std.f32.sqrt(aa * bb), 1.0e-6)
+}
+
+// ---- What comes out.
+
+@derive(std.Json)
+pub struct AngleReport {
+    match_: f64, around: f64, above: f64, fov: f64
+    /// For `--shot`, to look from there again.
+    shot: str
+}
+
+@derive(std.Json)
+pub struct PhotoReport {
+    ok: bool = true
+    /// The share of what either outline covers that both do. 1 is the same outline.
+    match_: f64
+    /// What only the photo has, and only the model, as shares of what the photo has.
+    missing: f64
+    extra: f64
+    /// How much wider it is for its height than the real one, or narrower if below 0. None if the photo doesn't show all of it.
+    @std.Json(omit_empty: true)
+    wider: Option<f64>
+    /// The camera that was found.
+    @std.Json(omit_empty: true)
+    camera: Option<AngleReport>
+    /// Others from which it matches nearly as well.
+    @std.Json(omit_empty: true)
+    others: Vec<AngleReport>
+    @std.Json(omit_empty: true)
+    warnings: Vec<str>
+    @std.Json(omit_empty: true)
+    image: Option<str> = .None
+    width: u32 = 0
+    height: u32 = 0
+    seconds: f64 = 0.0
+}
+
+priv fn Try.report(t: Try) -> AngleReport { AngleReport { match_: precise(t.match_.to_f64()), around: short(t.at.around), above: short(t.at.above), fov: short(t.at.fov), shot: t.at.shot() } }
+
+/// How much wider `o` is for its height than what the photo shows.
+pub fn Goal.wider(g: Goal, o: Outline) -> f64 {
+    let ratio = shape_ratio(o.box) / shape_ratio(g.outline.box)
+    precise((ratio - 1.0).to_f64())
+}
+priv fn shape_ratio(b: (u64, u64, u64, u64)) -> f32 { (b.2 - b.0).to_f32() / std.f32.max((b.3 - b.1).to_f32(), 1.0) }
+
+/// The photo, the model, and both outlines over each other: grey is in both, red is missing and blue is too much. Also how many pixels of each.
+pub fn Goal.shown(g: Goal, photo: Sided, o: Outline, l: Laid, px: [u8]) -> (Vec<u8>, u64, u64, u64) {
+    let wide = SHOWN_SIDE * 3
+    let out: Vec<u8> = Vec.filled(wide * SHOWN_SIDE * 4, 255)
+    let (both, less, more): (u64, u64, u64) = (0, 0, 0)
+    let to_grid = GRID / SHOWN_SIDE.to_f32()
+    for y in 0..SHOWN_SIDE { for x in 0..SHOWN_SIDE {
+        let (u, v) = ((x.to_f32() + 0.5) * to_grid, (y.to_f32() + 0.5) * to_grid)
+        let sums: [[u32; 3]; 2] = [[0, 0, 0], [0, 0, 0]]
+        for j in 0u64..3 { for i in 0u64..3 {
+            let (a, b) = (u + (i.to_f32() - 1.0) * to_grid / 3.0, v + (j.to_f32() - 1.0) * to_grid / 3.0)
+            if g.outline.pixel_at(g.laid, a, b) is .Some(q) { for k in 0u64..3 { sums[0][k] += photo.px[q * 4 + k].to_u32() } } else { for k in 0u64..3 { sums[0][k] += 226 } }
+            if o.pixel_at(l, a, b) is .Some(q) { for k in 0u64..3 { sums[1][k] += px[q * 4 + k].to_u32() } } else { for k in 0u64..3 { sums[1][k] += 226 } }
+        } }
+        let real = g.outline.covers(g.laid, u, v)
+        let own = o.covers(l, u, v) && u >= g.known.0 && v >= g.known.1 && u < g.known.2 && v < g.known.3
+        let c: [u8; 3] = if real && own { [168, 174, 184] } else if real { [220, 38, 38] } else if own { [37, 99, 235] } else { [240, 240, 240] }
+        if real && own { both += 1 } else if real { less += 1 } else if own { more += 1 }
+        let at = (y * wide + x) * 4
+        for k in 0u64..3 {
+            out[at + k] = (sums[0][k] / 9).to_u8()
+            out[at + SHOWN_SIDE * 4 + k] = (sums[1][k] / 9).to_u8()
+            out[at + SHOWN_SIDE * 8 + k] = c[k]
+        }
+    } }
+    (move out, both, less, more)
+}
+
+/// `kiln compare PHOTO SCENE`.
+priv fn with_photo(a: Args, picture: str, scene: str) -> (PhotoReport, Vec<u8>) needs { std.sys.Host, Gpu, Scissors, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, GpuError, std.sys.IoError } {
+    if a.crop is .Some(_) || a.beside { fail Usage { message: "--crop and --beside don't go with a photo; to compare one object, name it with --only" } }
+    let (photo, outline) = photo_at(picture)?
+    let ends: u64 = 0
+    for c in outline.cut_off() { if c { ends += 1 } }
+    if ends > 2 { fail Usage { message: "$picture shows hardly any of its outline: what is in front goes past the edge on $ends sides. Use a photo that shows more of it, or cut it out and save it as a see-through .png" } }
+    let own = a.clone()
+    own.words = ["compare", scene.clone()]
+    own.only = ""
+    let (text_, dir) = read_text(own)?
+    let doc = doc_of(text_, own)?
+    let name: Option<str> = if a.only.is_empty() { only_one(doc) } else { .Some(a.only.clone()) }
+    if name is .Some(n) {
+        let objects = child(doc, "objects")
+        let names: Vec<str> = [if objects.at_view(i) is .Some(o) { text(o, .Null, "name") } else { "" } for i in 0..objects.len()]
+        if position_of(names, n) is .None { fail Issue { path: "--only $n", message: "there is no object called ${quote(n)}", suggestion: suggest(n, names) } }
+    }
+    let (cast, _) = cast_of(doc, name)?
+    // Whatever light there was, one has to see it.
+    cast = assign(cast, "render.exposure=auto")?
+    for s in first_sets(a) { cast = assign(cast, s)? }
+    let time = a.time ?? 0.0
+    if a.shots.len() > 0 && a.shots[0].time >= 0.0 { time = a.shots[0].time }
+
+    let st = Stage {}
+    let script = open_script(cast, dir, mut st.library)?
+    let s = script.at(time)
+    open_device(a.without)?
+    let w = st.pose(s)?
+    st.send(w)?
+    let g = goal_of(move outline)
+    let j = Job { script: move script, framing: .None, width: GLANCE, height: GLANCE, quality: if a.quality == .Final { .Draft } else { a.quality }, raw: false, colors: .Some([]) }
+
+    let found: Vec<Try> = []
+    let view = w.view(s.camera, 1.0, .None)
+    if a.shots.len() == 0 {
+        let all = g.cameras(photo, mut st, w, s, j, time)?
+        found = [t for t in all if t.good > all[0].good - NEARLY]
+        view = w.seen_from(s.camera, found[0].at)
+    }
+    let side = SHOWN_SIDE.to_u32()
+    j.width = side
+    j.height = side
+    j.view = .Some(view)
+    let p = st.take(j, time)?
+    let o = outline_from([x.object != NOTHING for x in p.first], SHOWN_SIDE, SHOWN_SIDE)
+    if o.area == 0 { fail Usage { message: "there is nothing to see${if name is .Some(n) { " of ${quote(n)}" } else { "" }} from there" } }
+    let (_, laid) = g.fit(o)
+    let (px, both, less, more) = g.shown(photo, o, laid, p.pixels)
+    let share = both.to_f64() / std.num.max(both + less + more, 1).to_f64()
+    let real = std.num.max(both + less, 1).to_f64()
+    let sides: Vec<str> = [PHOTO_SIDES[i].clone() for i in 0u64..4 if g.cut[i]]
+    let r = PhotoReport { match_: precise(share), missing: precise(less.to_f64() / real), extra: precise(more.to_f64() / real), wider: if sides.is_empty() { .Some(g.wider(o)) } else { .None }, camera: .None, others: [], warnings: [] }
+    if found.len() > 0 {
+        let all: Vec<AngleReport> = [t.report() for t in found]
+        all[0].match_ = r.match_
+        r.others = [x.clone() for x in all[1..]]
+        r.camera = .Some(all[0].clone())
+    }
+    if !sides.is_empty() { r.warnings.push("the photo cuts it off at the ${std.text.join(sides, " and the ")}, so only the part that it shows counts, and not how wide it is") }
+    if r.others.len() > 0 { r.warnings.push("from another side it matches about as well. If the picture shows the wrong side, give it the `shot` of one of the `others`") }
+    if found.len() > 0 && share < SURE { r.warnings.push("the shape is too different to be sure where the photo was taken from. If the picture shows another side than the photo, say where from with --shot \"from=[x,y,z]\", and keep that until the shape is closer") }
+    if share < 0.5 { r.warnings.push("hardly anything matches. Is it the right object, and does the photo show that and nothing else?") }
+    let dot: u64 = 3
+    label(mut px, SHOWN_SIDE * 3, SHOWN_SIDE, 0, 0, "photo", dot)
+    label(mut px, SHOWN_SIDE * 3, SHOWN_SIDE, SHOWN_SIDE, 0, "model", dot)
+    label(mut px, SHOWN_SIDE * 3, SHOWN_SIDE, SHOWN_SIDE * 2, 0, "red missing - blue too much", dot)
+    r.width = side * 3
+    r.height = side
+    (move r, move px)
+}
+
+priv fn cmd_photo(a: Args, t0: u64, person: bool) needs { std.sys.Host, Gpu, Scissors, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, GpuError, image.Error, std.sys.IoError } {
+    let first = is_photo(a.words[1])
+    let (r, px) = with_photo(a, a.words[if first { 1u64 } else { 2u64 }], a.words[if first { 2u64 } else { 1u64 }])?
+    if a.out is .Some(o) {
+        save(o, move px, [], r.width, r.height)?
+        r.image = .Some(o.clone())
+    }
+    r.seconds = seconds(t0, std.sys.Clock.now())
+    if !person { return say("${std.json.encode(r).replace("\"match_\"", "\"match\"")}\n")? }
+    say("the outline matches ${percent(r.match_)}\n")?
+    if r.wider is .Some(x) { say(if x.abs() < 0.02 { "  as wide for its height as the real one\n" } else { "  ${percent(x.abs())} ${if x > 0.0 { "wider" } else { "narrower" }} for its height than the real one\n" })? }
+    if r.camera is .Some(c) { say("  seen from ${number(c.around)} degrees around and ${number(c.above)} above; to look from there again: --shot ${quote(c.shot)}\n")? }
+    for w in r.warnings { say("warning: $w\n")? }
+}

@@ -1,0 +1,143 @@
+/// `kiln denoiser`: gets Intel's Open Image Denoise and puts it where Kiln finds it. It makes much cleaner pictures of the same
+/// light, but takes more room than all of Kiln, so only those who want it have it.
+namespace kiln
+
+/// A build of it that its makers put out, and what `uname` says where it runs.
+pub struct Sieve { system: str, file: str, megabytes: u32, sha256: str, lib: str }
+
+const OIDN_VERSION: str = "2.5.1"
+const SIEVES: [Sieve; 2] = [
+    Sieve { system: "Darwin arm64", file: "arm64.macos", megabytes: 51, sha256: "98e0aca8e7ab69e9f4f0191582a500fd8b0d9085d68662f18ab6469e934a6efd", lib: "libOpenImageDenoise.dylib" }
+    Sieve { system: "Linux x86_64", file: "x86_64.linux", megabytes: 67, sha256: "743c3e2aff8c220d5d70fe6cb970fb3d36f2702d2693c61d1d148e404cf37cd6", lib: "libOpenImageDenoise.so.2" }
+]
+
+pub fn Sieve.url(b: Sieve) -> str { "https://github.com/RenderKit/oidn/releases/download/v$OIDN_VERSION/oidn-$OIDN_VERSION.${b.file}.tar.gz" }
+
+priv fn denoiser_folder(memory: str) -> str { std.path.join(memory, "Denoiser") }
+
+/// Where its library is, or nothing if it isn't here.
+pub fn denoiser_library(memory: str) -> str needs { std.sys.Fs } {
+    for b in SIEVES {
+        let path = std.path.join(denoiser_folder(memory), "$OIDN_VERSION/lib/${b.lib}")
+        if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } { return path }
+    }
+    ""
+}
+
+/// Opens the device with all that this computer has, but without these shortcuts.
+pub fn open_device(without: [str]) needs { Gpu, std.sys.Fs, std.sys.Env } fails { GpuError } {
+    open_with_denoiser(memory_folder(), without)?
+}
+
+priv fn open_with_denoiser(memory: str, without: [str]) needs { Gpu, std.sys.Fs } fails { GpuError } {
+    Gpu.denoiser(std.bytes.of_str(denoiser_library(memory)))
+    open_gpu_without(without)?
+}
+
+/// Runs a program, and gives why it failed, or nothing.
+priv fn trouble_with(program: str, args: [str]) -> str needs { std.sys.Process } {
+    let c = std.sys.command(program)
+    for x in args { std.sys.arg(mut c, x) }
+    c.timeout_ns = 3_600_000_000_000
+    let o = std.sys.Process.run_status(c) catch { std.sys.IoError { .. } => return "there is no `$program` here" }
+    if o.status is .Code(0) { return "" }
+    let said = o.stderr.trim()
+    if said.is_empty() { "`$program` failed" } else { said }
+}
+
+/// Puts this archive where Kiln finds it, and gives why it couldn't, or nothing. Only the very one that Kiln was tried with
+/// will do, wherever it is from.
+priv fn place_denoiser(b: Sieve, archive: str, memory: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(archive)?)) != b.sha256 { return "${quote(archive)} isn't the file that ${b.url()} should give, so nothing was done with it" }
+    let folder = denoiser_folder(memory)
+    let next = "$folder.new"
+    if std.sys.Fs.exists(next)? { std.sys.Fs.remove_tree(next)? }
+    let inside = std.path.join(next, OIDN_VERSION)
+    std.sys.Fs.make_dir_all(inside)?
+    let why = trouble_with("tar", ["-xzf", archive.clone(), "-C", inside.clone(), "--strip-components", "1"])
+    if !why.is_empty() {
+        std.sys.Fs.remove_tree(next)?
+        return "it couldn't be unpacked: $why"
+    }
+    // Neither its tools nor what programs are built with.
+    for x in ["bin", "include", "lib/cmake", "doc/readme.pdf", "doc/README.md", "doc/CHANGELOG.md"] {
+        let path = std.path.join(inside, x)
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove_tree(path)? }
+    }
+    if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? }
+    std.sys.Fs.rename(next, folder)?
+    ""
+}
+
+@derive(std.Json)
+pub struct DenoiserReport {
+    ok: bool = true
+    /// `oidn` or `own`: what smooths pictures from now on.
+    denoiser: str
+    /// Where the other one is.
+    @std.Json(omit_empty: true)
+    folder: str
+}
+
+priv fn cmd_denoiser(a: Args, person: bool) needs { std.sys.Host } fails { Usage, std.sys.IoError } {
+    let memory = memory_folder()
+    let word = if a.words.len() > 1 { a.words[1].clone() } else { "" }
+    if a.words.len() > 3 || word != "add" && (a.words.len() == 3 || !word.is_empty() && word != "remove") { fail Usage { message: "denoiser takes nothing, add or remove, and add also takes the file if you have it already" } }
+    if word == "add" && (a.words.len() == 3 || denoiser_library(memory).is_empty()) {
+        let c = std.sys.command("uname")
+        std.sys.arg(mut c, "-sm")
+        let system = (std.sys.Process.run_status(c)?).stdout.trim()
+        let found: Option<Sieve> = .None
+        for b in SIEVES { if b.system == system { found = .Some(b.clone()) } }
+        let .Some(b) = found else { fail Usage { message: "Intel has no denoiser for this kind of computer (${system}), so Kiln goes on with its own" } }
+        let why = ""
+        if a.words.len() == 3 { why = place_denoiser(b, a.words[2], memory)? } else {
+            if person { std.sys.Stdio.eprintln("getting ${b.megabytes} MB from ${b.url()}") }
+            std.sys.Fs.make_dir_all(memory)?
+            let archive = std.path.join(memory, "Denoiser.part")
+            why = trouble_with("curl", ["-fsSL", "--connect-timeout", "20", "--speed-limit", "1000", "--speed-time", "60", "-o", archive.clone(), b.url()])
+            why = if why.is_empty() { place_denoiser(b, archive, memory)? } else { "it couldn't be fetched: $why. If you can get ${b.url()} another way, name the file: kiln denoiser add FILE" }
+            if std.sys.Fs.exists(archive)? { std.sys.Fs.remove(archive)? }
+        }
+        if !why.is_empty() { fail Usage { message: why } }
+    } else if word == "remove" && std.sys.Fs.exists(denoiser_folder(memory))? { std.sys.Fs.remove_tree(denoiser_folder(memory))? }
+    let has = !denoiser_library(memory).is_empty()
+    if !person { return say("${std.json.encode(DenoiserReport { denoiser: if has { "oidn" } else { "own" }, folder: if has { denoiser_folder(memory) } else { "" } })}\n")? }
+    say(if has { "Intel's denoiser smooths pictures. It is in ${denoiser_folder(memory)}, and `kiln denoiser remove` takes it away.\n" } else { "Kiln's own denoiser smooths pictures. `kiln denoiser add` gets Intel's, which is better.\n" })?
+}
+
+priv fn news_file(memory: str) -> str { std.path.join(memory, "Denoiser.json") }
+
+/// Gets it if it isn't here, and takes it away if it is. Another Kiln does that, as it takes a while.
+pub fn Home.swap_denoiser(mut d: Home) needs { Window, std.sys.Process, std.sys.Fs } {
+    if d.fetching { return Window.note(std.bytes.of_str("Intel's denoiser is on its way")) }
+    let c = std.sys.command(d.me)
+    for x in ["denoiser", if d.sieve.is_empty() { "add" } else { "remove" }] { std.sys.arg(mut c, x) }
+    let ok = try {
+        std.sys.Fs.write(news_file(d.memory), [])?
+        send_off_to(c, move .File { path: news_file(d.memory) }, move .Null)? != 0
+    } catch { std.sys.IoError { .. } => false }
+    d.fetching = ok
+    if !ok { Window.note(std.bytes.of_str("Intel's denoiser can't be fetched")) } else if d.sieve.is_empty() { Window.note(std.bytes.of_str("Getting Intel's denoiser from github.com")) }
+}
+
+/// Uses it as soon as it is here, whoever got it, and hears what came of getting it.
+pub fn Home.look_for_denoiser(mut d: Home, mut s: Showing, a: Args) needs { Gpu, Window, std.sys.Fs } {
+    if d.fetching {
+        let news = std.sys.Fs.read_text(news_file(d.memory)) catch { _ => "" }
+        if !news.ends_with("\n") { return }
+        d.fetching = false
+        std.sys.Fs.remove(news_file(d.memory)) catch { std.sys.IoError { .. } => {} }
+        let j: std.json.Value = std.json.decode(news) catch { _ => .Null }
+        if child(j, "ok").as_bool() != .Some(true) { Window.note(std.bytes.of_str(if child(j, "errors").at_view(0) is .Some(e) { words_in(child(e.to_owned(), "message")) } else { "Intel's denoiser can't be fetched" })) }
+    }
+    let now_at = denoiser_library(d.memory)
+    if now_at == d.sieve { return }
+    d.sieve = now_at
+    Gpu.denoiser(std.bytes.of_str(d.sieve))
+    let here = !d.sieve.is_empty()
+    open_gpu_without(a.without) catch { GpuError { .. } => return }
+    Window.denoiser(if here { 1 } else { 0 })
+    Window.note(std.bytes.of_str(if here { "Intel's denoiser smooths the picture now" } else { "Kiln's own denoiser smooths the picture now" }))
+    s.disturb()
+}

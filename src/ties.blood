@@ -1,0 +1,197 @@
+/// What holds two bodies together: a point they share, a hinge, a rope or a spring.
+namespace kiln
+
+@derive(Copy)
+pub enum Joining { Ball, Hinge, Fixed, Rope, Spring }
+
+@derive(Copy)
+pub struct Tie {
+    a: u32, b: u32, how: Joining
+    /// The point on each, and the way of the hinge, in their own directions from their middle.
+    on_a: math.Vec3, on_b: math.Vec3
+    way_a: math.Vec3 = math.Vec3.Z, way_b: math.Vec3 = math.Vec3.Z
+    /// How they are turned to each other at first.
+    first: math.Quat = math.Quat.IDENTITY
+    /// Of a rope or spring.
+    long: f32 = 0.0
+    /// How often a spring swings in a second, and how soon that dies down.
+    hertz: f32 = 2.0, damping: f32 = 0.2
+    /// How hard it is to turn, as a part of the weight that hangs on it.
+    stiff: f32 = 0.0
+    /// How far a hinge opens, in radians.
+    least: f32 = -1.0e9, most: f32 = 1.0e9
+    /// Where the points are from each middle, now and when the step began.
+    ra: math.Vec3 = math.Vec3.ZERO, rb: math.Vec3 = math.Vec3.ZERO, ra_first: math.Vec3 = math.Vec3.ZERO, rb_first: math.Vec3 = math.Vec3.ZERO
+    /// From one point to the other, when the step began and now.
+    apart: math.Vec3 = math.Vec3.ZERO, gap: math.Vec3 = math.Vec3.ZERO
+    pull: math.Vec3 = math.Vec3.ZERO, twist: math.Vec3 = math.Vec3.ZERO
+    /// Along a rope or spring, and at the end of a hinge.
+    along: f32 = 0.0, stop: f32 = 0.0, brake: f32 = 0.0
+    off: math.Vec3 = math.Vec3.ZERO, way: math.Vec3 = math.Vec3.Z, open: f32 = 0.0
+    k: math.Mat3 = math.Mat3.IDENTITY, kt: math.Mat3 = math.Mat3.IDENTITY
+}
+
+/// How the turning of `b` differs from what it should be, as a turn about each axis.
+priv fn turn_off(q: math.Quat) -> math.Vec3 {
+    let k: f32 = if q.w < 0.0 { -2.0 } else { 2.0 }
+    v3(q.x * k, q.y * k, q.z * k)
+}
+
+/// How a push at two arms moves the point apart, in every direction.
+priv fn yield_all(a: Rigid, ra: math.Vec3, b: Rigid, rb: math.Vec3) -> math.Mat3 {
+    let (x, y) = (cross_of(ra), cross_of(rb))
+    plus(math.Mat3.from_diagonal(math.Vec3.splat(a.light + b.light)), times(plus(x.mul(a.eased).mul(x), y.mul(b.eased).mul(y)), -1.0))
+}
+
+pub fn Tie.get_ready(mut t: Tie, m: [Motion], r: [Rigid], h: f32) {
+    let (a, b) = (m[t.a.to_u64()], m[t.b.to_u64()])
+    let (x, y) = (r[t.a.to_u64()], r[t.b.to_u64()])
+    t.ra = a.turn.mul_vec3(t.on_a)
+    t.rb = b.turn.mul_vec3(t.on_b)
+    t.ra_first = t.ra
+    t.rb_first = t.rb
+    t.apart = b.at.add(t.rb).sub(a.at.add(t.ra))
+    t.kt = inverse_of(plus(x.eased, y.eased))
+    if t.how is .Fixed { t.off = turn_off(b.turn.mul(t.first.conjugate()).mul(a.turn.conjugate())) }
+    if t.how is .Hinge {
+        t.way = a.turn.mul_vec3(t.way_a)
+        t.off = b.turn.mul_vec3(t.way_b).cross(t.way).neg()
+        // The angle, from half its sine and cosine. Near enough for a stop, and the same on every computer.
+        let q = a.turn.conjugate().mul(b.turn).mul(t.first.conjugate())
+        let s = v3(q.x, q.y, q.z).dot(t.way_a)
+        t.open = 2.0 * angle_of(s, q.w)
+    }
+}
+
+/// The angle whose sine and cosine are like these, from -π/2 to π/2 once both signs are turned so that `c` isn't negative.
+pub fn angle_of(s: f32, c: f32) -> f32 {
+    let (s, c) = if c < 0.0 { (-s, -c) } else { (s, c) }
+    let (lo, hi) = (std.f32.min(s.abs(), c), std.f32.max(s.abs(), c))
+    if hi <= 0.0 { return 0.0 }
+    let x = lo / hi
+    let z = x * x
+    // Good to a hundredth of a degree.
+    let a = x * (0.99997726 + z * (-0.33262347 + z * (0.19354346 + z * (-0.11643287 + z * (0.05265332 - z * 0.01172120)))))
+    if s.abs() > c { a = 1.5707964 - a }
+    if s < 0.0 { -a } else { a }
+}
+
+/// Takes the points along with their bodies, in every small step. A pull towards where they were a moment ago comes late, and
+/// that makes the links of a tight chain shake more and more.
+priv fn Tie.follow(mut t: Tie, a: Motion, b: Motion) {
+    t.ra = a.turn.mul_vec3(t.on_a)
+    t.rb = b.turn.mul_vec3(t.on_b)
+    t.gap = t.apart.add(b.slid.add(t.rb.sub(t.rb_first))).sub(a.slid.add(t.ra.sub(t.ra_first)))
+}
+
+pub fn Tie.warm(mut t: Tie, mut m: [Motion], r: [Rigid]) {
+    let (i, j) = (t.a.to_u64(), t.b.to_u64())
+    if r[i].asleep || r[j].asleep { return }
+    let (a, b) = (m[i], m[j])
+    t.follow(a, b)
+    t.k = inverse_of(yield_all(r[i], t.ra, r[j], t.rb))
+    let turn = t.twist.add(t.way.scale(t.stop + t.brake))
+    if t.how is .Rope || t.how is .Spring {
+        let n = t.gap.normalize_or_zero()
+        give(mut a, r[i], t.ra, n.scale(-t.along))
+        give(mut b, r[j], t.rb, n.scale(t.along))
+    } else {
+        give(mut a, r[i], t.ra, t.pull.neg())
+        give(mut b, r[j], t.rb, t.pull)
+    }
+    a.spin = a.spin.sub(r[i].eased.mul_vec3(turn))
+    b.spin = b.spin.add(r[j].eased.mul_vec3(turn))
+    if r[i].free() { m[i] = a }
+    if r[j].free() { m[j] = b }
+}
+
+pub fn Tie.solve(mut t: Tie, mut m: [Motion], r: [Rigid], h: f32, firmly: bool) {
+    let (i, j) = (t.a.to_u64(), t.b.to_u64())
+    if r[i].asleep || r[j].asleep || !r[i].free() && !r[j].free() { return }
+    let (a, b) = (m[i], m[j])
+    let (x, y) = (r[i], r[j])
+    t.follow(a, b)
+    // Joints are stiffer than contacts, so that chains don't stretch.
+    let s = soft(0.25 / h, 5.0, h)
+    let (rate, mass, slack): (f32, f32, f32) = if firmly { (s.rate, s.mass, s.slack) } else { (0.0, 1.0, 0.0) }
+    if t.how is .Rope || t.how is .Spring {
+        let n = t.gap.normalize_or_zero()
+        if n != math.Vec3.ZERO {
+            let far = t.gap.length() - t.long
+            let v = n.dot(speed_at(b, t.rb).sub(speed_at(a, t.ra)))
+            let k = 1.0 / std.f32.max(yields(x, t.ra, y, t.rb, n), 1.0e-20)
+            let was = t.along
+            if t.how is .Spring {
+                let e = soft(t.hertz, t.damping, h)
+                // It is as soft the second time round.
+                if firmly { t.along = was - k * e.mass * (v + e.rate * far) - e.slack * was }
+            } else if far < 0.0 { t.along = std.f32.min(was - k * (v + far / h), 0.0) } else { t.along = std.f32.min(was - k * mass * (v + rate * far) - slack * was, 0.0) }
+            let by = n.scale(t.along - was)
+            give(mut a, x, t.ra, by.neg())
+            give(mut b, y, t.rb, by)
+        }
+    } else {
+        if t.how is .Fixed {
+            let off = t.off.add(b.swung).sub(a.swung)
+            let by = t.kt.mul_vec3(b.spin.sub(a.spin).add(off.scale(rate))).scale(-mass).sub(t.twist.scale(slack))
+            t.twist = t.twist.add(by)
+            a.spin = a.spin.sub(x.eased.mul_vec3(by))
+            b.spin = b.spin.add(y.eased.mul_vec3(by))
+        }
+        if t.how is .Hinge {
+            // The two ways of turning that a hinge doesn't have.
+            let off = t.off.add(b.swung).sub(a.swung)
+            let w = b.spin.sub(a.spin).add(off.scale(rate))
+            for n in [square_to(t.way), t.way.cross(square_to(t.way))] {
+                let k = 1.0 / std.f32.max(n.dot(plus(x.eased, y.eased).mul_vec3(n)), 1.0e-20)
+                let now = n.dot(b.spin.sub(a.spin).add(off.scale(rate)))
+                let by = n.scale(-k * mass * now - slack * t.twist.dot(n))
+                t.twist = t.twist.add(by)
+                a.spin = a.spin.sub(x.eased.mul_vec3(by))
+                b.spin = b.spin.add(y.eased.mul_vec3(by))
+            }
+            let k = 1.0 / std.f32.max(t.way.dot(plus(x.eased, y.eased).mul_vec3(t.way)), 1.0e-20)
+            let open = t.open + t.way.dot(b.swung.sub(a.swung))
+            // Where it can't open any further.
+            for low in [true, false] {
+                let room = if low { open - t.least } else { t.most - open }
+                if room > 1.0 { continue }
+                let sign: f32 = if low { 1.0 } else { -1.0 }
+                if t.stop * sign < 0.0 { continue }
+                let v = sign * t.way.dot(b.spin.sub(a.spin))
+                let was = t.stop * sign
+                let next = std.f32.max(if room > 0.0 { was - k * (v + room / h) } else { was - k * mass * (v + rate * room) - slack * was }, 0.0)
+                t.stop = next * sign
+                a.spin = a.spin.sub(x.eased.mul_vec3(t.way.scale((next - was) * sign)))
+                b.spin = b.spin.add(y.eased.mul_vec3(t.way.scale((next - was) * sign)))
+            }
+        }
+        if t.stiff > 0.0 && !(t.how is .Fixed) {
+            // Friction in the joint, about the hinge or about all axes.
+            let most = t.stiff * t.pull.length()
+            if t.how is .Hinge {
+                let k = 1.0 / std.f32.max(t.way.dot(plus(x.eased, y.eased).mul_vec3(t.way)), 1.0e-20)
+                let next = std.f32.clamp(t.brake - k * t.way.dot(b.spin.sub(a.spin)), -most, most)
+                let by = t.way.scale(next - t.brake)
+                t.brake = next
+                a.spin = a.spin.sub(x.eased.mul_vec3(by))
+                b.spin = b.spin.add(y.eased.mul_vec3(by))
+            } else {
+                let next = t.twist.sub(t.kt.mul_vec3(b.spin.sub(a.spin)))
+                let l = next.length()
+                if l > most { next = next.scale(most / l) }
+                let by = next.sub(t.twist)
+                t.twist = next
+                a.spin = a.spin.sub(x.eased.mul_vec3(by))
+                b.spin = b.spin.add(y.eased.mul_vec3(by))
+            }
+        }
+        let v = speed_at(b, t.rb).sub(speed_at(a, t.ra))
+        let by = t.k.mul_vec3(v.add(t.gap.scale(rate))).scale(-mass).sub(t.pull.scale(slack))
+        t.pull = t.pull.add(by)
+        give(mut a, x, t.ra, by.neg())
+        give(mut b, y, t.rb, by)
+    }
+    if x.free() { m[i] = a }
+    if y.free() { m[j] = b }
+}

@@ -1,0 +1,99 @@
+/// The app without its window: scenes are made, changed, found again and renamed in a folder of their own.
+namespace kiln
+
+test "home: lengths are round, and models that were meant in centimetres are found out" {
+    assert round_length(0.34) == 0.2 && (round_length(7.0) - 5.0).abs() < 1.0e-4 && (round_length(1.0) - 1.0).abs() < 1.0e-4
+    // A chair of 90 cm, written in millimetres, centimetres and metres.
+    assert right_units(900.0) == 0.001 && right_units(90.0) == 0.01 && right_units(0.9) == 1.0
+    assert right_units(3000.0) == 0.001 && right_units(0.0) == 1.0 && right_units(0.0009) == 100.0
+}
+
+priv fn deed(kind: u32, held: u32, x: f32, y: f32, exactly: bool) -> Deed { Deed { kind, held, x, y, dy: if exactly { 1.0 } else { 0.0 } } }
+
+test "home: an empty scene fills with things, and becomes a file with the first of them" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-home-${std.sys.Clock.now()}"
+        defer std.sys.Fs.remove_tree(folder)?
+        std.sys.Fs.make_dir_all("$folder/memory/Pictures")?
+        std.sys.Fs.make_dir_all("$folder/examples")?
+        std.sys.Fs.write("$folder/examples/Ball.json", std.bytes.of_str(TABLE))?
+        let d = Home { scenes: "$folder/Kiln", memory: "$folder/memory", examples: "$folder/examples", path: "$folder/Kiln/Untitled.json" }
+        let (n, b) = d.load(d.path, BARE)?
+        let s = move n
+        let a = move b
+        open_gpu()?
+        s.act(Deed { kind: SIZE, x: 300.0, y: 200.0 }, 0)?
+        let _ = s.step(1)?
+        assert !std.sys.Fs.exists("$folder/Kiln")? && d.list().len() == 1
+
+        // Things get their own names and places, in whole halves, and stand on the floor.
+        for k in 0u32..6 { d.handle(mut s, mut a, deed(PUT, k, 0.5, 0.55, false), (k.to_u64() + 1) * SECOND)? }
+        d.handle(mut s, mut a, deed(PUT, 0, 0.5, 0.55, false), 8 * SECOND)?
+        let doc = parse(std.sys.Fs.read_text(d.path)?)?
+        assert names_of(doc) == ["floor", "box", "ball", "cylinder", "cone", "ring", "light", "box 2"]
+        assert keys_of(child(doc, "materials")) == ["grid", "clay", "lamp"]
+        for i in 1..s.world.things.len() {
+            let b = s.world.things[i].bounds
+            if i != 6 { assert b.min.z.abs() < 1.0e-3 }
+            for j in 1..i {
+                let c = s.world.things[j].bounds
+                assert b.min.x > c.max.x - 1.0e-3 || b.max.x < c.min.x + 1.0e-3 || b.min.y > c.max.y - 1.0e-3 || b.max.y < c.min.y + 1.0e-3 || b.min.z > c.max.z || b.max.z < c.min.z
+            }
+        }
+        assert s.touched() == .Some(7) && s.steps.len() == 7
+
+        // One that comes along with the hand lies where the hand is.
+        let (x, y) = place_of(s.params(s.view(1 << 40), s.width, s.height), v3(0.3, -2.0, 0.0)) ?? (0.0, 0.0)
+        d.handle(mut s, mut a, deed(PUT, 1, x, y, true), 9 * SECOND)?
+        assert near_to(vec(object_of(parse(std.sys.Fs.read_text(d.path)?)?, "ball 2"), .Null, "position") ?? math.Vec3.ZERO, v3(0.3, -2.0, 0.0), 0.01)
+
+        // Another scene, and back to the first by its new name.
+        d.rename(mut s, mut a, " Shelf/top ")
+        assert d.path == "$folder/Kiln/Shelf-top.json" && std.sys.Fs.exists(d.path)? && !std.sys.Fs.exists("$folder/Kiln/Untitled.json")?
+        let first = d.path.clone()
+        d.handle(mut s, mut a, deed(NEW, 0, 0.0, 0.0, false), 10 * SECOND)?
+        assert d.path == "$folder/Kiln/Untitled.json" && s.world.things.len() == 1 && s.steps.is_empty()
+        d.rename(mut s, mut a, "Shelf-top")
+        assert d.path == "$folder/Kiln/Untitled.json"
+        d.rename(mut s, mut a, "Later")
+        assert d.path == "$folder/Kiln/Later.json" && !std.sys.Fs.exists(d.path)?
+        d.open(mut s, mut a, first, 0.5, 0.5, false, 11 * SECOND)?
+        assert d.path == first && s.world.things.len() == 9
+        // What can't be read leaves everything as it is.
+        std.sys.Fs.write("$folder/broken.json", std.bytes.of_str("{\"objects\": 3}"))?
+        d.open(mut s, mut a, "$folder/broken.json", 0.5, 0.5, false, 12 * SECOND)?
+        assert d.path == first && s.world.things.len() == 9
+        // An example is only copied once something is done to it.
+        d.open(mut s, mut a, "$folder/examples/Ball.json", 0.5, 0.5, false, 13 * SECOND)?
+        assert d.path == "$folder/Kiln/Ball.json" && !std.sys.Fs.exists(d.path)?
+        let all = d.list()
+        assert all[all.len() - 1] == ("$folder/examples/Ball.json", true) && all[0].1 == false
+    }
+}
+
+test "home: a model comes with its file, in the size that was meant" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-model-${std.sys.Clock.now()}"
+        defer std.sys.Fs.remove_tree(folder)?
+        std.sys.Fs.make_dir_all("$folder/memory")?
+        // A tent of 80 by 80 by 90 cm, in millimetres.
+        std.sys.Fs.write("$folder/Big Tent.obj", std.bytes.of_str("v 0 0 0\nv 800 0 0\nv 800 0 800\nv 0 0 800\nv 400 900 400\nf 1 2 3 4\nf 2 1 5\nf 3 2 5\nf 4 3 5\nf 1 4 5\n"))?
+        let d = Home { scenes: "$folder/Kiln", memory: "$folder/memory", examples: "", path: "$folder/Kiln/Untitled.json" }
+        let (n, b) = d.load(d.path, BARE)?
+        let s = move n
+        let a = move b
+        open_gpu()?
+        s.act(Deed { kind: SIZE, x: 300.0, y: 200.0 }, 0)?
+        let _ = s.step(1)?
+        for k in 1u64..3 { d.open(mut s, mut a, "$folder/Big Tent.obj", 0.5, 0.55, false, k * SECOND)? }
+        assert std.sys.Fs.exists("$folder/Kiln/Models/Big Tent.obj")? && !std.sys.Fs.exists("$folder/Kiln/Models/Big Tent 2.obj")?
+        let doc = parse(std.sys.Fs.read_text(d.path)?)?
+        assert keys_of(child(doc, "meshes")).len() == 1 && names_of(doc).len() == 3
+        let size = s.world.things[1].bounds.size()
+        assert (std.f32.max(size.y, size.z) - 0.9).abs() < 0.01 && s.steps.len() == 2
+        // Both of what was done to it go away at once.
+        s.handle(Deed { kind: UNDO }, a, 5 * SECOND)?
+        s.handle(Deed { kind: UNDO }, a, 6 * SECOND)?
+        assert s.world.things.len() == 1 && s.steps.is_empty()
+    }
+}

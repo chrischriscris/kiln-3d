@@ -1,0 +1,504 @@
+/// Films that are cut from several scenes: which scene, from which moment and for how long, one shot after another. Their
+/// order and lengths are all there is to it, so no gap is ever left. A shot that fades in does so from its start on, while
+/// the scene of the one before it goes on below, so a fade moves nothing either. What lies over them is in `titles.blood`.
+namespace kiln
+
+/// One shot, ready to be taken.
+pub struct Cut {
+    name: str
+    job: Job
+    /// The moment of its scene that it begins at, and how long it goes on, in seconds.
+    from_: f64, length: f64
+    /// When it is on the film. That can be between two frames, and it shows from the second of them on.
+    start: f64 = 0.0
+    /// Its frames on the film.
+    first: u64, frames: u64
+    silent: bool = false
+    /// Whether it goes on where the one before it ended, in the same scene, and whether its picture does too.
+    flows: bool = false, goes_on: bool = false
+    /// What part of the scene its exposure goes by: its own, or all of it that goes on without a seam.
+    seen_from: f64 = 0.0, seen: f64 = 0.0
+    /// How long it takes to appear over the one before it, in seconds.
+    fade: f64 = 0.0
+    /// Whether it has no scene, and is black on purpose.
+    black: bool = false
+    /// Whether its exposure and its colours are known.
+    settled: bool = false
+}
+
+/// All that a film shows. That of one scene is a single shot without a name.
+pub struct Montage {
+    cuts: Vec<Cut>
+    fps: f64, frames: u64, duration: f64
+    /// Whether it is cut from several.
+    cut: bool = false
+    /// Its own sounds, which go on across the cuts, as a scene in which nothing else is.
+    over: Option<Script> = .None
+    titles: Vec<Title> = []
+    /// How many pictures of those were made ahead, see `stamps_ahead`.
+    stamped: u64 = 0
+    /// What goes on below a shot while that fades in, once it is known.
+    tail: Option<Tail> = .None
+    /// Who speaks over it, and where words of that stand for times.
+    voice: Option<Voice> = .None
+    ties: Vec<Tied> = []
+}
+
+/// Whether a document is a film that is cut from scenes, and not a scene.
+pub fn is_montage(doc: std.json.Value) -> bool { doc.get_view("shots") is .Some(_) }
+
+/// What a shot without a scene shows.
+pub const BLACK: str = "{\"objects\": [], \"environment\": {\"strength\": 0}, \"camera\": {\"position\": [0, -1, 0], \"look_at\": [0, 0, 0]}, \"render\": {\"samples\": 1}}"
+
+// ---- What the file says.
+
+/// A document with these fields instead of what it had, as text. Nothing takes one out.
+priv fn with_fields(v: std.json.Value, new: [(str, str)]) -> str {
+    let out: Vec<str> = []
+    for k in keys_of(v) {
+        let mine = false
+        for n in new { if n.0 == k { mine = true } }
+        if !mine { out.push("${quote(k)}: ${child(v, k).encode()}") }
+    }
+    for n in new { if !n.1.is_empty() { out.push("${quote(n.0)}: ${n.1}") } }
+    "{${std.text.join(out, ", ")}}"
+}
+
+/// The film with its scenes inside of it, so that it needs no file but those they are made of, by their way from `dir`.
+pub fn gathered(doc: std.json.Value, dir: str) -> std.json.Value needs { std.sys.Fs } fails { Issue } { gathered_so(doc, dir, true)? }
+
+/// The same, or with only the names of the scenes of its shots, which can be large and aren't all needed for one picture.
+priv fn gathered_so(doc: std.json.Value, dir: str, shots: bool) -> std.json.Value needs { std.sys.Fs } fails { Issue } {
+    let new: Vec<(str, Option<std.json.Value>)> = []
+    for k in ["shots", "titles"] { if child(doc, k).is_array() { new.push((k.clone(), .Some(taken_in(child(doc, k), k, dir, shots || k == "titles")?))) } }
+    if new.is_empty() { return doc.clone() }
+    with_values(doc, move new)
+}
+
+/// The scene in a file, as a film in `dir` has it.
+priv fn scene_from(file: str, dir: str, here: str) -> std.json.Value needs { std.sys.Fs } fails { Issue } {
+    let written = std.sys.Fs.read_text(std.path.join(dir, file)) catch { _ => fail Issue { path: here.clone(), message: "there is no file ${quote(file)}" } }
+    let scene = parse(written) catch { Issue { path, message, .. } => fail Issue { path: here.clone(), message: "$file, $path: $message" } }
+    if is_montage(scene) { fail Issue { path: here.clone(), message: "$file is cut from scenes itself; name one of those" } }
+    let folder = folder_of(file)
+    if folder == "." { return move scene }
+    let names: Vec<str> = []
+    files_in(scene, "", mut names)
+    let moved: Vec<(str, str)> = []
+    for n in names { if std.sys.Fs.exists(std.path.join(std.path.join(dir, folder), n)) ?? false { moved.push((n.clone(), std.path.join(folder, n))) } }
+    if moved.is_empty() { return move scene }
+    parse(renamed(scene, moved))?
+}
+
+/// The shots or the titles of a film, each with a name, and with its scene inside if that is wanted.
+priv fn taken_in(list: std.json.Value, kind: str, dir: str, inside: bool) -> std.json.Value needs { std.sys.Fs } fails { Issue } {
+    let shots: Vec<std.json.Value> = []
+    let taken: Vec<str> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(s) { taken.push(text(s, .Null, "name")) } }
+    for i in 0..list.len() {
+        let .Some(s) = list.at_view(i) else { continue }
+        let file = child(s.to_owned(), "scene").as_str() ?? ""
+        let new: Vec<(str, Option<std.json.Value>)> = []
+        if text(s, .Null, "name").is_empty() && s.is_object() {
+            let words = first_words(text(s, .Null, "text"))
+            let name = free_name(taken, if !file.is_empty() { scene_name(file) } else if kind == "titles" { if words.is_empty() { "title" } else { words } } else { "shot ${i + 1}" })
+            taken.push(name.clone())
+            new.push(("name", .Some(std.json.Value.Str { value: name })))
+        }
+        if inside && !file.is_empty() { new.push(("scene", .Some(scene_from(file, dir, "$kind[$i].scene")?))) }
+        shots.push(if new.is_empty() { s.to_owned() } else { with_values(s, move new) })
+    }
+    list_with(move shots)
+}
+
+/// How wide and how tall a film or a scene is, or 0 where neither it nor its first scene says so.
+pub fn size_in(doc: std.json.Value, dir: str) -> (f64, f64) needs { std.sys.Fs } {
+    let own = child(doc, "render")
+    let first = if !is_montage(doc) { std.json.Value.Null } else { try { child(child(child_at(child(gathered(doc, dir)?, "shots"), 0), "scene"), "render") } catch { _ => .Null } }
+    let sides: Vec<f64> = [child(own, k).as_f64() ?? child(first, k).as_f64() ?? 0.0 for k in ["width", "height"]]
+    (sides[0], sides[1])
+}
+
+/// The files of the scenes that a film is cut from, beside itself.
+pub fn scenes_in(doc: std.json.Value, dir: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for kind in ["shots", "titles"] {
+        let list = child(doc, kind)
+        for i in 0..list.len() { if list.at_view(i) is .Some(s) {
+            let file = std.path.join(dir, text(s, .Null, "scene"))
+            if !text(s, .Null, "scene").is_empty() && position_of(out, file) is .None { out.push(file) }
+        } }
+    }
+    out
+}
+
+/// The scene of a shot, out of its file if it isn't inside.
+priv fn opened(shot: std.json.Value, i: u64, dir: str) -> std.json.Value needs { std.sys.Fs } fails { Issue } {
+    let scene = child(shot, "scene")
+    if scene.as_str() is .Some(file) { scene_from(file, dir, "shots[$i].scene")? } else { move scene }
+}
+
+/// The scene of a shot as the shot has it: with the film's `render`, and with a camera of its own if it brings one.
+priv fn scene_of(shot: std.json.Value, scene: std.json.Value, render: std.json.Value) -> std.json.Value {
+    let settings: Vec<(str, Option<std.json.Value>)> = [(k.clone(), Option.Some(child(render, k))) for k in keys_of(render)]
+    let new: Vec<(str, Option<std.json.Value>)> = [("render", Option.Some(with_values(child(scene, "render"), move settings)))]
+    let own = child(shot, "camera")
+    let more = child(shot, "animate")
+    // One that stands somewhere else has nothing to do with the scene's.
+    let other = own.get_view("position") is .Some(_) || own.get_view("from") is .Some(_)
+    if own.is_object() {
+        let fields: Vec<(str, Option<std.json.Value>)> = [(k.clone(), Option.Some(child(own, k))) for k in keys_of(own)]
+        new.push(("camera", .Some(if other { own.clone() } else { with_values(child(scene, "camera"), move fields) })))
+    }
+    if own.is_object() || more.is_object() {
+        let keys: Vec<(str, Option<std.json.Value>)> = []
+        for t in keys_of(child(scene, "animate")) {
+            if !t.starts_with("camera.") || more.get_view(t) is .Some(_) { continue }
+            let field: str = t[7..].clone()
+            for k in keys_of(own) { if other || field == k || field.starts_with("$k.") {
+                keys.push((t.clone(), .None))
+                break
+            } }
+        }
+        for k in keys_of(more) { keys.push((k.clone(), .Some(child(more, k)))) }
+        new.push(("animate", .Some(with_values(child(scene, "animate"), move keys))))
+    }
+    with_values(scene, move new)
+}
+
+/// The mistakes in a scene are told as those of the shot that shows it.
+priv fn in_shot(name: str, issues: [Issue]) -> Vec<Issue> { [Issue { path: if i.path.is_empty() { name.clone() } else { "$name: ${i.path}" }, message: i.message.clone(), suggestion: i.suggestion.clone() } for i in issues] }
+
+/// `plan`, unless this very scene is still there from the last time.
+pub fn Stage.plan_once(mut st: Stage, scene: std.json.Value, dir: str, a: Args, columns: u32) -> Job needs { std.sys.Fs, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, std.sys.IoError } {
+    if !st.keeps { return st.plan(scene, dir, [], a, columns)? }
+    for i in 0..st.kept.len() { if st.kept[i].scene == scene {
+        st.kept[i].used = true
+        return st.kept[i].job.twin()
+    } }
+    let job = st.plan(scene, dir, [], a, columns)?
+    st.kept.push(Reread { scene: scene.clone(), job: job.twin() })
+    move job
+}
+
+/// Reads a scene as a film of one shot, or a film with all of its shots. `sets` are for the former.
+pub fn Stage.reel(mut st: Stage, doc: std.json.Value, dir: str, sets: [str], a: Args, columns: u32) -> Montage needs { std.sys.Fs, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, std.sys.IoError } {
+    if !is_montage(doc) {
+        let job = st.plan(doc, dir, sets, a, columns)?
+        let fps = job.script.at(0.0).render.fps.to_f64()
+        let duration = job.script.duration
+        let frames = std.num.max(std.f64.round(duration * fps).to_u64(), 1)
+        let none: Vec<Issue> = []
+        let voice = voice_of(doc, dir, mut none)
+        let ties: Vec<Tied> = [t.twin() for t in job.script.ties]
+        return Montage { cuts: [Cut { name: "", job: move job, from_: 0.0, length: duration, first: 0, frames, seen: duration }], fps, frames, duration, voice: move voice, ties: move ties }
+    }
+    if sets.len() > 0 { fail Usage { message: "this film has shots of its own; change them in its file" } }
+    let doc = gathered_so(doc, dir, false)?
+    for i in 0..st.kept.len() { st.kept[i].used = false }
+    let root = parse(SCHEMA)?
+    let format = child(child(root, "$$defs"), "film")
+    let render = child(doc, "render")
+    let issues: Vec<Issue> = []
+    let tier = Tier { voice: voice_of(doc, dir, mut issues), clock: Clocked {} }
+    let spoken = tier.voice is .Some(_)
+    // The voice has told what is wrong with itself. Words in it that stand for times are looked for once those before them are known.
+    check(parse(with_fields(doc, [("voice", ""), ("shots", numbered_all(doc, "shots")), ("titles", numbered_all(doc, "titles"))]))?, format, root, "", mut issues)
+    if doc.get_view("captions") is .Some(_) && doc.get_view("voice") is .None { issues.push(Issue { path: "captions", message: "show what a voice says, and this film has no `voice`" }) }
+    if doc.get_view("render") is .Some(r) { check(r, part(root, "render"), root, "render", mut issues) }
+    if render.get_view("duration") is .Some(_) { issues.push(Issue { path: "render.duration", message: "a film is as long as its shots; give those a `length`" }) }
+    for k in keys_of(child(doc, "animate")) { if !k.starts_with("sounds.") { issues.push(Issue { path: "animate.$k", message: "here only the film's own `sounds` have keys; those of a scene belong into its file, or into the shot's `animate`" }) } }
+    let list = child(doc, "shots")
+    for i in 0..list.len() {
+        let s = child(child_at(list, i), "scene")
+        if !s.is_null() && !s.is_object() && (s.as_str() ?? "").is_empty() { issues.push(Issue { path: "shots[$i].scene", message: "expected the file of a scene, or a scene, got ${shown(s)}" }) }
+    }
+    if issues.is_empty() && list.len() == 0 { issues.push(Issue { path: "shots", message: "a film needs at least one" }) }
+    if issues.len() > 0 { fail Invalid { issues: move issues } }
+
+    // All shots have one size and one pace. What the film doesn't say comes from the first.
+    let told = render.get_view("width") is .Some(_) && render.get_view("height") is .Some(_) && render.get_view("fps") is .Some(_)
+    let first_scene = if told { std.json.Value.Null } else { child(opened(child_at(list, 0), 0, dir)?, "render") }
+    let settings: Vec<(str, str)> = [(k.clone(), "${whole(if render.get_view(k) is .Some(_) { render } else { first_scene }, part(root, "render"), k)}") for k in ["width", "height"]]
+    let fps = num(if render.get_view("fps") is .Some(_) { render } else { first_scene }, part(root, "render"), "fps").to_f64()
+    settings.push(("fps", number(fps)))
+    let render = parse(with_fields(render, settings))?
+
+    let out = Montage { cuts: [], fps, frames: 0, duration: 0.0, cut: true }
+    let begun: f64 = 0.0
+    // The last scene that was opened, and its file. One that is cut into pieces is only read once.
+    let read: (str, std.json.Value) = ("", .Null)
+    for i in 0..list.len() {
+        let shot = child_at(list, i)
+        let name = text(shot, .Null, "name")
+        for c in out.cuts { if c.name == name { issues.push(Issue { path: "shots[$i].name", message: "${quote(name)} is taken by another shot" }) } }
+        let from_ = moment_of(shot, "from") ?? 0.0
+        let start = out.duration
+        let given = moment_of(shot, "length")
+        let lost = false
+        if word_in(child(shot, "length")) is .Some(w) {
+            tier.clock = Clocked { zero: start, since: start }
+            given = tier.time(w, "shots[$i].length", .Some(0.0))
+            lost = given is .None
+        }
+        let next_fade = moment_of(child_at(list, i + 1), "fade") ?? 0.0
+        // Nobody will see it, so all that matters is how long it takes.
+        let unseen = if st.wanted is .Some(w) && given is .Some(g) { start + g + next_fade < w.0 || start > w.1 } else { false }
+        let file = child(shot, "scene").as_str() ?? ""
+        if !unseen && !file.is_empty() && file != read.0 { read = (file.clone(), opened(shot, i, dir)?) }
+        let scene = if unseen { scene_of(.Null, parse(BLACK)?, render) } else { scene_of(shot, if !file.is_empty() { read.1 } else if child(shot, "scene").is_object() { child(shot, "scene") } else { parse(BLACK)? }, render) }
+        let flows = false
+        if out.cuts.len() > 0 {
+            let p = out.cuts[out.cuts.len() - 1]
+            flows = (p.from_ + p.length - from_).abs() < 0.5 / fps && same_value(child(child_at(list, i - 1), "scene"), child(shot, "scene"))
+        }
+        // What goes on across a cut has begun before it.
+        if !flows { begun = start }
+        if spoken && !unseen {
+            let (timed, ties) = in_time(scene, tier.voice, Clocked { zero: start - from_, since: begun }) catch { Invalid { issues: all } => {
+                for x in in_shot(name, all) { issues.push(x.clone()) }
+                // Those after it can't know when they begin, and would only say more of the same.
+                continue
+            }, _ => ? }
+            scene = move timed
+            for t in ties { out.ties.push(Tied { path: "$name: ${t.path}", word: t.word.clone(), at: t.at }) }
+        }
+        // One that came along from another computer goes by the name of the shot.
+        st.library.lending = lent_for(name)
+        let job = st.plan_once(scene, dir, a, columns) catch { Invalid { issues: all } => {
+            for x in in_shot(name, all) { issues.push(x.clone()) }
+            continue
+        }, _ => ? }
+        let fade = moment_of(shot, "fade") ?? 0.0
+        // What is left of the scene has to do for the next one's fade as well, or it would stand still below that.
+        let left = job.script.duration - from_
+        // Without it nobody knows when the others begin.
+        if lost { break }
+        if given is .None && i + 1 == list.len() && tier.voice is .Some(v) && v.long - start > 1.0 / fps { given = .Some(v.long - start) }
+        let length = given ?? std.f64.max(left - next_fade, left * 0.5)
+        if length <= 0.0 {
+            issues.push(Issue { path: "shots[$i]", message: if job.script.duration <= 0.0 { "nothing moves in its scene, so it needs a `length`" } else { "begins at ${number(from_)} s, when its scene is over; that lasts ${number(short(job.script.duration.to_f32()))} s" } })
+            continue
+        }
+        if fade > length + 1.0e-6 { issues.push(Issue { path: "shots[$i].fade", message: "takes ${number(fade)} s, but the shot is only ${number(short(length.to_f32()))} s long" }) }
+        let first = out.frames
+        out.duration += length
+        // Lengths add up, and only then become frames. So no rounding adds up, and what goes on across a cut stays in step.
+        out.frames = std.num.max(std.f64.ceil(out.duration * fps - 1.0e-6).to_u64(), first + 1)
+        let goes_on = flows && same_value(out.cuts[out.cuts.len() - 1].job.script.doc, scene)
+        out.cuts.push(Cut { name, job: move job, from_, length, start, first, frames: out.frames - first, silent: child(shot, "silent").as_bool() ?? false, black: child(shot, "scene").is_null(), flows, goes_on, fade })
+    }
+    for k in 0..out.cuts.len() {
+        if k > 0 && out.cuts[k].goes_on { continue }
+        let (e, long) = (k + 1, out.cuts[k].length)
+        while e < out.cuts.len() && out.cuts[e].goes_on {
+            long += out.cuts[e].length
+            e += 1
+        }
+        if e < out.cuts.len() { long += out.cuts[e].fade }
+        let start = out.cuts[k].from_
+        for i in k..e {
+            out.cuts[i].seen_from = start
+            out.cuts[i].seen = long
+        }
+    }
+    for x in tier.issues { issues.push(x.clone()) }
+    if issues.is_empty() && spoken {
+        doc = tier.over(doc)?
+        for x in tier.issues { issues.push(x.clone()) }
+    }
+    if child(doc, "sounds").len() > 0 && issues.is_empty() && st.wanted is .None {
+        let animate = child(doc, "animate")
+        let l = Library {}
+        let over = parse("{\"objects\": [], \"render\": {\"duration\": ${number(std.f64.max(out.duration, 0.001))}}, \"sounds\": ${child(doc, "sounds").encode()}${if animate.is_object() { ", \"animate\": ${animate.encode()}" } else { "" }}}")?
+        out.over = .Some(open_script(over, dir, mut l)?)
+    }
+    if issues.is_empty() { out.titles = st.titles_in(doc, child(format, "properties"), render, dir, a, columns, out.duration, mut issues)? }
+    if tier.voice is .Some(v) && issues.is_empty() { st.captions_in(child(doc, "captions"), v, render, dir, a, columns, mut out, mut issues)? }
+    if issues.len() > 0 { fail Invalid { issues: move issues } }
+    let still: Vec<Reread> = []
+    for k in st.kept { if k.used { still.push(Reread { scene: k.scene.clone(), job: k.job.twin() }) } }
+    st.kept = move still
+    for t in tier.ties { out.ties.push(t.twin()) }
+    out.voice = tier.voice.take()
+    move out
+}
+
+/// Which shot shows frame `i`.
+pub fn Montage.at(r: Montage, i: u64) -> u64 {
+    let k = r.cuts.len() - 1
+    while k > 0 && r.cuts[k].first > i { k -= 1 }
+    k
+}
+
+/// Which shot shows at `time` seconds, and what moment of its scene.
+pub fn Montage.moment(r: Montage, time: f64) -> (u64, f64) {
+    if !r.cut { return (0, time) }
+    let k = r.cuts.len() - 1
+    while k > 0 && r.cuts[k].start > time + 1.0e-6 { k -= 1 }
+    (k, r.cuts[k].from_ + std.f64.clamp(time - r.cuts[k].start, 0.0, r.cuts[k].length))
+}
+
+/// The moment of its scene that a frame of the film shows.
+pub fn Cut.time(c: Cut, i: u64, fps: f64) -> f64 {
+    // A cut that is on a frame but for rounding counts from there, so that the shot is the same to the last bit wherever in the film it is.
+    if i >= c.first && (c.first.to_f64() - c.start * fps).abs() < 0.02 { return c.from_ + (i - c.first).to_f64() / fps }
+    c.from_ + std.f64.max(i.to_f64() / fps - c.start, 0.0)
+}
+
+/// What is said about a shot begins with its name.
+pub fn Cut.said(c: Cut, x: str) -> str { if c.name.is_empty() { x.clone() } else { "${c.name}: $x" } }
+
+/// One exposure and the same few colours throughout, or it would pump and flicker.
+pub fn Stage.settle(mut st: Stage, mut c: Cut) needs { Gpu, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    if c.settled { return }
+    c.settled = true
+    st.settle_exposure(mut c.job, c.seen_from, c.seen)?
+    st.settle_colors(mut c.job, c.seen_from, c.seen)?
+}
+
+// ---- What it sounds like.
+
+/// Every sound of the film: those of its shots as far as they show, and its own.
+pub fn Stage.mix_all(mut st: Stage, r: Montage, mut records: Records) -> Mix needs { Ears, std.sys.Fs, std.tasks.Tasks } fails { Invalid, BadMesh, std.sys.IoError } {
+    if !r.cut { return st.mix(r.cuts[0].job.script, mut records)? }
+    let out = Mix {}
+    let rate = RATE.to_f64()
+    let long = std.f64.round(r.frames.to_f64() / r.fps * rate).to_u64()
+    let things: u64 = 0
+    for k in 0..r.cuts.len() {
+        let c = r.cuts[k]
+        let objects = c.job.script.at(0.0).objects.len()
+        if !c.silent && child(c.job.script.doc, "sounds").len() > 0 {
+            let m = st.mix(c.job.script, mut records) catch { Invalid { issues } => fail Invalid { issues: in_shot(c.name, issues) }, _ => ? }
+            let (start, end) = (std.f64.round(c.start * rate).to_u64(), if k + 1 < r.cuts.len() { std.f64.round(r.cuts[k + 1].start * rate).to_u64() } else { long })
+            let seam = k + 1 < r.cuts.len() && r.cuts[k + 1].flows && !r.cuts[k + 1].silent
+            let open = c.flows && !r.cuts[k - 1].silent
+            // It goes on below the next one while that fades in, but not when that has the same sound.
+            let more = if k + 1 < r.cuts.len() && !seam { std.f64.round(r.cuts[k + 1].fade * rate).to_u64() } else { 0 }
+            let from_ = out.plays.len()
+            out.lay(move m, start, std.num.min(end + more, long), std.f64.round(c.from_ * rate).to_u64(), c.name, things, open, seam)
+            let rise = if open { 0 } else { std.f64.round(c.fade * rate).to_u64() }
+            for i in from_..out.plays.len() {
+                if rise > 0 { out.plays[i].comes = .Some((start, rise)) }
+                if more > 0 { out.plays[i].goes = .Some((end, more)) }
+            }
+        }
+        things += objects
+    }
+    for t in r.titles {
+        if child(t.job.script.doc, "sounds").len() == 0 { continue }
+        let m = st.mix(t.job.script, mut records) catch { Invalid { issues } => fail Invalid { issues: in_shot(t.name, issues) }, _ => ? }
+        out.lay(move m, std.f64.round(t.at * rate).to_u64(), std.num.min(std.f64.round((t.at + t.length) * rate).to_u64(), long), std.f64.round(t.from_ * rate).to_u64(), t.name, things, false, false)
+        things += t.job.script.at(0.0).objects.len()
+    }
+    if r.over is .Some(s) { out.lay(st.mix(s, mut records)?, 0, long, 0, "", things, true, true) }
+    if out.noises.len() > 0 { out.long = long }
+    if r.duration > LONGEST && out.noises.len() > 0 { fail Invalid { issues: [too_long(r.duration)] } }
+    move out
+}
+
+/// Puts what another mix has from its moment `from_` on between `start` and `end`. `open` and `seam` are for sound that
+/// goes on across a cut: anything else would click where it is cut, so it fades within a few thousandths of a second.
+priv fn Mix.lay(mut m: Mix, move other: Mix, start: u64, end: u64, from_: u64, name: str, things: u64, open: bool, seam: bool) {
+    let other = move other
+    let plays: Vec<Play> = []
+    let used: Vec<bool> = Vec.filled(other.noises.len(), false)
+    for p in other.plays {
+        let q = p
+        if q.start + q.long <= from_ || q.start + start >= end + from_ { continue }
+        if q.start < from_ {
+            q.skip = from_ - q.start
+            q.long -= q.skip
+            q.start = from_
+            if !open { q.eased = true }
+        }
+        q.start = q.start - from_ + start
+        if q.start + q.long > end {
+            q.after = q.start + q.long - end
+            q.long = end - q.start
+            if !seam { q.clipped = true }
+        }
+        q.who += things
+        q.whom += things
+        used[p.noise] = true
+        plays.push(q)
+    }
+    // Of a scene only what is heard counts, but the film's own sounds are all meant to be.
+    let own = name.is_empty()
+    let place: Vec<u64> = Vec.filled(other.noises.len(), 0)
+    let late = other.late.clone()
+    let levels = move other.levels
+    for i in 0..other.noises.len() {
+        place[i] = m.noises.len()
+        if !used[i] && !own { continue }
+        let n = other.noises[i].twin()
+        if !own { n.name = "$name: ${n.name}" }
+        if n.origin is .Hits { of: .Some(o) } { n.origin = .Hits { of: .Some(o + things) } }
+        m.noises.push(move n)
+        m.levels.push(levels[i].clone())
+        m.shifts.push(from_.to_i64() - start.to_i64())
+    }
+    for p in plays {
+        let q = p
+        q.noise = place[p.noise]
+        m.plays.push(q)
+    }
+    if own { for l in late { m.late.push(place[l]) } }
+}
+
+/// What the objects are called that hit each other in a mix of all of it.
+pub fn Montage.things(r: Montage) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in r.cuts { for o in c.job.script.at(0.0).objects { out.push(o.name.clone()) } }
+    for t in r.titles { if child(t.job.script.doc, "sounds").len() > 0 { for o in t.job.script.at(0.0).objects { out.push(o.name.clone()) } } }
+    out
+}
+
+// ---- What there is to say about it.
+
+@derive(std.Json)
+pub struct CutReport {
+    name: str
+    /// When it begins on the film, how long it goes on, and the moment of its scene that it begins at, in seconds.
+    at: f64, length: f64
+    scene_from: f64
+    frames: u64
+    /// How long it takes to appear over the one before it.
+    @std.Json(omit_empty: true)
+    fade: Option<f64>
+}
+
+pub fn Montage.told(r: Montage) -> Vec<CutReport> { [CutReport { name: r.cuts[k].name.clone(), at: short(r.cuts[k].start.to_f32()), length: short(r.cuts[k].length.to_f32()), scene_from: short(r.cuts[k].from_.to_f32()), frames: r.cuts[k].frames, fade: if r.cuts[k].fade > 0.0 { .Some(short(r.cuts[k].fade.to_f32())) } else { .None } } for k in 0..r.cuts.len()] }
+
+/// How much two pictures of one thing have to differ for a cut between them to look meant, in degrees and in size.
+priv const TURNED: f32 = 25.0
+priv const SIZED: f32 = 1.35
+/// Nobody makes out anything in a shot that is shorter than this, in seconds.
+priv const TOO_BRIEF: f64 = 0.35
+
+/// What may be wrong with the cuts.
+pub fn Stage.cut_warnings(mut st: Stage, r: Montage, mut out: Vec<str>) needs { std.sys.Fs, std.tasks.Tasks } fails { BadMesh, std.sys.IoError } {
+    if !r.cut { return }
+    for k in 0..r.cuts.len() {
+        let c = r.cuts[k]
+        let over = c.from_ + c.length - c.job.script.duration
+        if c.job.script.moves && over > 1.0 / r.fps { out.push(c.said("goes on for ${number(short(over.to_f32()))} s after its scene is over, and nothing moves any more then")) }
+        let below = if k + 1 < r.cuts.len() && !r.cuts[k + 1].flows { r.cuts[k + 1].fade } else { 0.0 }
+        if c.job.script.moves && !c.black && over <= 1.0 / r.fps && over + below > 1.5 / r.fps { out.push(c.said("stands still for the last ${number(short((over + below).to_f32()))} s of the fade into ${r.cuts[k + 1].name}, as its scene is over by then: make it that much shorter, or its scene longer")) }
+        if c.fade > 0.0 && c.goes_on { out.push(c.said("fades in over the same picture, and nobody will see that")) }
+        if !c.black && c.length < TOO_BRIEF { out.push(c.said("is only ${number(short(c.length.to_f32()))} s long, and nobody will make out what it shows")) }
+        if k == 0 || c.goes_on || c.fade > 0.0 { continue }
+        let p = r.cuts[k - 1]
+        if !same_value(child(p.job.script.doc, "objects"), child(c.job.script.doc, "objects")) { continue }
+        let (_, _, was) = st.moment(p.job, p.time(c.first - 1, r.fps))?
+        let (_, _, now) = st.moment(c.job, c.from_)?
+        let (d, e) = (was.look_at.sub(was.position).normalize_or_zero(), now.look_at.sub(now.position).normalize_or_zero())
+        let angle = std.f32.acos(std.f32.clamp(d.dot(e), -1.0, 1.0)) * 180.0 / std.f32.PI
+        let (a, b) = (was.tall_at(was.look_at), now.tall_at(now.look_at))
+        let size = std.f32.max(a, b) / std.f32.max(std.f32.min(a, b), 1.0e-6)
+        let near = was.look_at.distance(now.look_at) < std.f32.min(a, b) * 0.5
+        if angle < TURNED && size < SIZED && near { out.push(c.said("shows the same as ${p.name} before it, from almost the same place, so the cut between them looks like a mistake: turn the camera by 30° or more, or come a good deal closer")) }
+    }
+    r.title_warnings(mut out)
+}

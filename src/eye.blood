@@ -1,0 +1,131 @@
+/// Looking around by hand: going around things, nearer and sideways, and flying from one place to another.
+namespace kiln
+
+/// How close to straight up or down one can look by hand, in degrees.
+const STEEPEST: f32 = 89.0
+
+/// The angle by which a view looks up, in degrees.
+pub fn View.tilt(v: View, up: math.Vec3) -> f32 { std.f32.asin(std.f32.clamp(axes(v).fwd.dot(up.normalize_or_zero()), -1.0, 1.0)) * 180.0 / std.f32.PI }
+
+/// Moves a view by `by`, and what is in focus stays in focus.
+priv fn View.carried(v: View, by: math.Vec3) -> View {
+    let w = v
+    w.focus = std.f32.max(v.focus - by.dot(axes(v).fwd), 0.01)
+    w.position = v.position.add(by)
+    w.look_at = v.look_at.add(by)
+    w
+}
+
+/// Goes around `pivot`, which stays where it is in the picture. Turns by `yaw` degrees around `up`, and looks up by
+/// `pitch` degrees more.
+pub fn View.around(v: View, pivot: math.Vec3, up: math.Vec3, yaw: f32, pitch: f32) -> View {
+    let a = axes(v)
+    let now = v.tilt(up)
+    // Someone who starts out steeper than that may still come back.
+    let goal = std.f32.clamp(now + pitch, std.f32.min(now, -STEEPEST), std.f32.max(now, STEEPEST))
+    let turn = math.Quat.from_axis_angle(up.normalize_or_zero(), yaw * std.f32.PI / 180.0).mul(math.Quat.from_axis_angle(a.right, (goal - now) * std.f32.PI / 180.0))
+    let w = v
+    w.position = pivot.add(turn.mul_vec3(v.position.sub(pivot)))
+    w.look_at = pivot.add(turn.mul_vec3(v.look_at.sub(pivot)))
+    w.up = turn.mul_vec3(a.up)
+    w
+}
+
+/// Goes nearer to `pivot`, until `left` of the way there is left. It stays where it is in the picture.
+pub fn View.nearer(v: View, pivot: math.Vec3, left: f32) -> View {
+    if v.tall > 0.0 {
+        let a = axes(v)
+        let by = pivot.sub(v.position).scale(1.0 - left)
+        let w = v.carried(a.right.scale(by.dot(a.right)).add(a.up.scale(by.dot(a.up))))
+        w.tall = std.f32.clamp(v.tall * left, 0.0001, 1.0e6)
+        return w.backed_off()
+    }
+    let w = v.carried(pivot.sub(v.position).scale(1.0 - left))
+    // What the camera looks at is a direction and a distance, and both have to make sense for the next move.
+    w.look_at = w.position.add(axes(v).fwd.scale(std.f32.max(v.look_at.sub(v.position).length() * left, 0.001)))
+    w
+}
+
+/// Without perspective nobody sees how far away the camera is, unless it gets into things. So it stays well back.
+priv fn View.backed_off(v: View) -> View {
+    let w = v
+    let away = v.look_at.sub(v.position)
+    if away.length() < v.tall * 1.5 { w.position = v.look_at.sub(axes(v).fwd.scale(v.tall * 1.5)) }
+    w.focus = w.look_at.sub(w.position).length()
+    w
+}
+
+/// Goes sideways so that `pivot` moves by that much across the picture, in picture heights.
+pub fn View.slid(v: View, pivot: math.Vec3, right: f32, down: f32) -> View {
+    let a = axes(v)
+    let tall = v.tall_at(pivot)
+    v.carried(a.right.scale(-right * tall).add(a.up.scale(down * tall)))
+}
+
+/// Flies by that much to the right, forwards and up. Forwards is level, wherever one looks, and up is straight up.
+pub fn View.flown(v: View, up: math.Vec3, by: math.Vec3) -> View {
+    let a = axes(v)
+    let u = up.normalize_or_zero()
+    let w = v.carried(a.right.scale(by.x).add(u.cross(a.right).scale(by.y)).add(u.scale(by.z)))
+    // Whoever goes past what was in focus still wants to see something.
+    w.focus = std.f32.max(w.focus, std.f32.min(v.focus, v.look_at.sub(v.position).length() * 0.3))
+    w
+}
+
+/// The same without perspective: across the picture, where 1 is most of its height, and nearer instead of up.
+pub fn View.flown_flat(v: View, by: math.Vec3) -> View {
+    let a = axes(v)
+    let w = v.carried(a.right.scale(by.x * v.tall * 0.7).add(a.up.scale(by.y * v.tall * 0.7)))
+    if by.z == 0.0 { w } else { w.nearer(w.look_at, std.f32.exp(-by.z)) }
+}
+
+/// Looks at a thing from the same side, close enough to see it well.
+pub fn View.onto(v: View, b: Box3, aspect: f32) -> View {
+    let back = axes(v).fwd.neg()
+    let w = v
+    w.look_at = b.center()
+    if v.tall > 0.0 {
+        let (far, tall) = flat_fit(b, w.look_at, back, v.up, aspect)
+        w.tall = tall * 1.4
+        w.position = w.look_at.add(back.scale(far * 1.4))
+    } else { w.position = w.look_at.add(back.scale(distance_to_fit(b, w.look_at, back, v.up, v.fov, aspect) * 1.4)) }
+    w.focus = w.position.sub(w.look_at).length()
+    w
+}
+
+/// The same view in a picture of another shape. It never shows less than before, only more around it.
+pub fn View.in_shape(v: View, was: f32, aspect: f32) -> View {
+    let w = v
+    if aspect < was && v.tall > 0.0 { w.tall = v.tall * was / aspect } else if aspect < was { w.fov = std.f32.atan(std.f32.tan(v.fov * std.f32.PI / 360.0) * was / aspect) * 360.0 / std.f32.PI }
+    w
+}
+
+/// About the same view, with perspective or without, as `b` has it.
+priv fn View.like(v: View, b: View) -> View {
+    let w = v
+    let t = 2.0 * std.f32.tan(v.fov * std.f32.PI / 360.0)
+    if b.tall > 0.0 && v.tall == 0.0 { w.tall = t * v.look_at.sub(v.position).length() } else if b.tall == 0.0 && v.tall > 0.0 {
+        w.position = v.look_at.sub(axes(v).fwd.scale(v.tall / t))
+        w.tall = 0.0
+    }
+    w
+}
+
+/// A place on the way from one view to another, going around what they look at. `t` goes from 0 to 1.
+pub fn View.toward(from_view: View, b: View, t: f32) -> View {
+    if t >= 1.0 { return b }
+    let a = from_view.like(b)
+    let s = t * t * (3.0 - 2.0 * t)
+    let from_ = a.position.sub(a.look_at)
+    let to = b.position.sub(b.look_at)
+    let turn = math.Quat.IDENTITY.slerp(math.Quat.from_rotation_arc(from_.normalize_or_zero(), to.normalize_or_zero()), s)
+    let far = std.f32.max(from_.length(), 0.001) * std.f32.exp2(std.f32.log2(std.f32.max(to.length(), 0.001) / std.f32.max(from_.length(), 0.001)) * s)
+    let look_at = a.look_at.lerp(b.look_at, s)
+    let up = axes(a).up.lerp(axes(b).up, s)
+    View { position: look_at.add(turn.mul_vec3(from_.normalize_or_zero()).scale(far)), look_at, up: if up.length() < 0.01 { b.up } else { up.normalize_or_zero() }, fov: a.fov + (b.fov - a.fov) * s, aperture: a.aperture + (b.aperture - a.aperture) * s, focus: a.focus + (b.focus - a.focus) * s, tall: a.tall + (b.tall - a.tall) * s }
+}
+
+/// The point that a place in the picture shows at some distance. Places go from 0 to 1.
+pub fn point_at(p: Params, x: f32, y: f32, distance: f32) -> math.Vec3 {
+    eye_at(p, x, y).add(way_to(p, x, y).scale(distance))
+}

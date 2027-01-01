@@ -1,0 +1,74 @@
+/// The skill tells agents only what is true.
+namespace kiln
+
+/// What stands between `open` and `close`, each time.
+priv fn all_between(text: str, open: str, close: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let left: str = text.clone()
+    while true {
+        let i = left.find(open) catch { _ => return out }
+        left = left[i + open.len()..].clone()
+        let n = left.find(close) ?? left.len()
+        out.push(left[..n].clone())
+        left = left[n..].clone()
+    }
+    out
+}
+
+test "skill: its scenes work, and all that it names is there" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let text = skill_text("/a b/kiln")
+        let scenes = all_between(text, "```json\n", "```")
+        assert scenes.len() == 2
+        for s in scenes {
+            let l = Library {}
+            let script = open_script(parse(s)?, ".", mut l)?
+            let st = Stage { library: move l }
+            let _ = st.pose(script.at(0.5))?
+        }
+        let parts = all_between(text, "kiln schema ", "`")
+        assert parts.len() > 8
+        for p in parts { if p != "PART" { assert schema_part(p)?.len() > 100 } }
+        for w in all_between(text, "kiln ", "`") {
+            let cmd = std.text.trim_matches(w.split(" ")[0], ".")
+            if cmd != "app" && cmd != "window" { assert HELP.contains("  kiln $cmd") }
+        }
+        for o in all_between(text, "--", "`") { if !o.starts_with("-") && !o.starts_with("\n") { assert HELP.contains("--${o.split(" ")[0]}") } }
+        assert text.contains("run `'/a b/kiln'`") && !text.contains("@kiln@")
+    }
+}
+
+test "skill: agents can read its head" {
+    let text = skill_text("kiln")
+    // The limits of agentskills.io.
+    let about = all_between(text, "\ndescription: ", "\n")[0]
+    assert text.starts_with("---\nname: $SKILL_NAME\ndescription: ") && about.len() < 1024 && !about.contains(": ") && text.len() < 16_000
+}
+
+test "skill: a part of the format brings the kinds of values that it needs" {
+    let part = parse(schema_part("camera")?)?
+    assert child(child(child(part, "camera"), "properties"), "fov").is_object() && child(part, "vec3").is_object() && child(part, "side").is_object() && child(part, "paint").is_null()
+    // Inside of lists and of things that have names, too.
+    assert child(child(parse(schema_part("objects.physics.joints")?)?, "objects.physics.joints"), "type").as_str() == .Some("array")
+    let why = try { schema_part("meshes.part")? } catch { Usage { message } => message, _ => "" }
+    assert why == "there is no \"part\" in meshes; did you mean \"parts\"?"
+}
+
+test "skill: it goes where agents look, and only takes away what it brought" {
+    provide { std.sys.MemFs } {
+        let file = "/s/$SKILL_NAME/SKILL.md"
+        assert place_skill(["/s"], skill_text("old"), false)? == [file.clone()]
+        assert place_skill(["/s"], skill_text("new"), false)? == [file.clone()] && std.sys.Fs.read_text(file)? == skill_text("new")
+        std.sys.Fs.write("/s/$SKILL_NAME/notes.md", std.bytes.of_str("mine"))?
+        assert place_skill(["/s"], "", true)? == [file.clone()] && std.sys.Fs.read_text("/s/$SKILL_NAME/notes.md")? == "mine"
+        assert place_skill(["/s"], "", true)? == []
+        std.sys.Fs.write(file, std.bytes.of_str("---\nname: other\n---\n"))?
+        for gone in [true, false] {
+            let kept = try {
+                let _ = place_skill(["/s"], skill_text("new"), gone)?
+                false
+            } catch { Usage { .. } => true, _ => false }
+            assert kept && std.sys.Fs.read_text(file)?.contains("other")
+        }
+    }
+}

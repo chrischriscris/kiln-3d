@@ -1,0 +1,175 @@
+/// Titles and fades in the window, without a window: what hands do with them, and what the file says then.
+namespace kiln
+
+const FADING: str = r##"{
+  "render": {"width": 64, "height": 40, "samples": 1, "fps": 10},
+  "shots": [
+    {"name": "one", "scene": "roll.json", "length": 2},
+    {"name": "two", "scene": "roll.json", "from": 1, "length": 2, "camera": {"look_at": [9, 0, 0]}}
+  ]
+}
+"##
+
+priv fn title_deed(held: u32, x: f64, y: f64, dx: f32, dy: f32) -> Deed { Deed { kind: TITLING, held, x: x.to_f32(), y: y.to_f32(), dx, dy } }
+/// When each title is there, one after another.
+priv fn titled_as(s: Showing) -> str { if s.film is .Some(r) { std.text.join(["${t.words} ${number(tidy(t.at, 2))}+${number(tidy(t.length, 2))}" for t in r.titles], ", ") } else { "no film" } }
+
+test "overlay: rows of titles, pictures in another size, and stamps in between pixels" {
+    provide { std.tasks.PoolTasks } {
+        assert title_rows([(0.0, 2.0), (1.0, 2.0), (2.0, 1.0), (1.5, 1.0), (1.6, 0.2)]) == [0, 1, 0, 2, 2]
+        let px: Vec<u8> = [0, 0, 0, 255, 200, 200, 200, 255]
+        let wide = in_size(px, 2, 1, 4, 2)
+        assert wide.len() == 32 && wide[0] == 0 && wide[12] == 200 && wide[4] == 50 && wide[8] == 150 && wide[16..32].to_vec() == wide[0..16].to_vec()
+        let stamp = Stamp { x: 1, y: 1, wide: 1, tall: 1, pixels: [255, 0, 0, 255] }
+        let on: Vec<u8> = Vec.filled(6 * 6 * 4, 255)
+        // Twice as large, it covers four.
+        stamp.press_on(mut on, (6, 6), (0.0, 0.0), 2.0, 1.0)
+        assert on[(2 * 6 + 2) * 4 + 1] < 130 && on[(3 * 6 + 3) * 4 + 1] < 130 && on[(5 * 6 + 5) * 4 + 1] == 255 && on[0] == 255
+        let same: Vec<u8> = Vec.filled(6 * 6 * 4, 255)
+        stamp.press_on(mut same, (6, 6), (2.0, 0.0), 1.0, 0.5)
+        assert same[(6 + 3) * 4 + 1] == 128 && same[(6 + 2) * 4 + 1] == 255 && same[(6 + 4) * 4 + 1] == 255
+    }
+}
+
+test "overlay: hands write, move, trim, place, copy and take out titles" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("kiln-overlay")?
+        defer t.close()?
+        write_down(std.path.join(t.path(), "roll.json"), ROLLING)?
+        let path = std.path.join(t.path(), "film.json")
+        write_down(path, FADING)?
+        let a = Args { words: ["window", path.clone()] }
+        let s = started(a)?
+        let _ = s.step(1)?
+        s.go_to(1.0, 1)
+        s.attend_titles(title_deed(ADD_TITLE, 0.0, 0.0, 0.0, 1.0), "", a, SECOND)
+        let _ = s.step(SECOND)?
+        assert titled_as(s) == "Title 1+3" && s.title_in_hand() == .Some(0) && s.cutter.fresh && s.time == 1.5
+        s.tell_shots()
+        assert s.cutter.told.contains("\"titles\": [{\"words\": \"Title\", \"at\": 1, \"long\": 3, \"row\": 0") && s.cutter.told.contains("\"which\": 0") && s.cutter.told.contains("\"fresh\": true")
+
+        // While one writes, nothing is in the file yet. Without a word there it keeps the last ones.
+        s.attend_titles(title_deed(TITLE_WORDS, 0.0, 0.0, 0.0, 0.0), "Hello", a, 2 * SECOND)
+        let _ = s.step(2 * SECOND)?
+        assert titled_as(s) == "Hello 1+3" && !std.sys.Fs.read_text(path)?.contains("Hello")
+        s.attend_titles(title_deed(TITLE_WORDS, 0.0, 0.0, 0.0, 1.0), "Hello there", a, 2 * SECOND)
+        assert titled_as(s) == "Hello there 1+3" && std.sys.Fs.read_text(path)?.contains("Hello there") && !s.cutter.fresh && s.steps.len() == 2
+        s.attend_titles(title_deed(TITLE_WORDS, 0.0, 0.0, 0.0, 1.0), " ", a, 2 * SECOND)
+        assert titled_as(s) == "Hello there 1+3" && s.steps.len() == 2
+
+        // It moves from where it was when the hand came, and its edges stop at each other and at the end of the film.
+        s.attend_titles(title_deed(MOVE_TITLE, 0.0, -0.5, 0.0, 0.0), "", a, 3 * SECOND)
+        let _ = s.step(3 * SECOND)?
+        s.attend_titles(title_deed(MOVE_TITLE, 0.0, -0.75, 0.0, 1.0), "", a, 3 * SECOND)
+        assert titled_as(s) == "Hello there 0.25+3" && s.steps.len() == 3 && s.cutter.carried is .None
+        s.attend_titles(title_deed(MOVE_TITLE, 0.0, 0.5, 1.0, 1.0), "", a, 3 * SECOND)
+        assert titled_as(s) == "Hello there 0.75+2.5"
+        s.attend_titles(title_deed(MOVE_TITLE, 0.0, 9.0, 2.0, 1.0), "", a, 3 * SECOND)
+        assert titled_as(s) == "Hello there 0.75+3.25"
+        s.attend_titles(title_deed(MOVE_TITLE, 0.0, -9.0, 2.0, 1.0), "", a, 3 * SECOND)
+        assert titled_as(s) == "Hello there 0.75+0.2"
+        s.attend_titles(title_deed(MOVE_TITLE, 0.0, 2.0, 2.0, 1.0), "", a, 3 * SECOND)
+
+        // In the picture a hand takes it along, and it stops at the middle.
+        s.attend_titles(title_deed(TITLE_PLACE, 0.0, 0.0, 0.0, 1.0), "left", a, 4 * SECOND)
+        s.act(Deed { kind: SIZE, x: 64.0, y: 40.0, dx: 1.0 }, 4 * SECOND)?
+        s.go_to(1.6, 4 * SECOND)
+        let _ = s.step(4 * SECOND)?
+        let at = if s.film is .Some(r) { r.titles[0].spot.clone() } else { [] }
+        assert at.len() == 4 && at[0] > 0.03 && at[0] < 0.1
+        let from_ = ((at[0] + at[2]) * 0.5).to_f32()
+        s.handle(Deed { kind: PRESS, x: from_, y: 0.5 }, a, 5 * SECOND)?
+        s.handle(Deed { kind: DRAG, x: from_ + 0.1, y: 0.7 }, a, 5 * SECOND)?
+        let _ = s.step(5 * SECOND)?
+        s.handle(Deed { kind: RELEASE, x: from_ + 0.1, y: 0.7 }, a, 5 * SECOND)?
+        let now = if s.film is .Some(r) { r.titles[0].spot.clone() } else { [] }
+        assert (now[0] - at[0] - 0.1).abs() < 0.002 && (now[1] - at[1] - 0.2).abs() < 0.002
+        assert std.sys.Fs.read_text(path)?.contains("\"align\": \"left\"") && s.own is .None && s.title_in_hand() == .Some(0)
+        // A place with a name has a side of its own.
+        s.attend_titles(title_deed(TITLE_PLACE, 0.0, 0.0, 0.0, 1.0), "bottom right", a, 6 * SECOND)
+        assert !std.sys.Fs.read_text(path)?.contains("align") && std.sys.Fs.read_text(path)?.contains("bottom right")
+
+        s.handle(Deed { kind: DUPLICATE }, a, 7 * SECOND)?
+        assert titled_as(s) == "Hello there 0.75+2.2, Hello there 2.95+2.2" && s.title_in_hand() == .Some(1)
+        s.handle(Deed { kind: DELETE }, a, 7 * SECOND)?
+        assert titled_as(s) == "Hello there 0.75+2.2" && s.title_in_hand() is .None && cut_as(s) == "one 0+2, two 1+2"
+        // Beside it, a tap lets go. On it, a tap takes it.
+        s.go_to(1.6, 8 * SECOND)
+        s.handle(Deed { kind: TAP, x: 0.8, y: 0.88 }, a, 8 * SECOND)?
+        assert s.title_in_hand() == .Some(0)
+        s.handle(Deed { kind: TAP, x: 0.1, y: 0.2 }, a, 8 * SECOND)?
+        assert s.title_in_hand() is .None
+        s.attend_titles(title_deed(PICK_TITLE, 0.0, 0.0, 0.0, 1.0), "", a, 8 * SECOND)
+        s.handle(Deed { kind: DELETE }, a, 9 * SECOND)?
+        assert !std.sys.Fs.read_text(path)?.contains("titles")
+        for _ in 0u64..s.steps.len() { s.handle(Deed { kind: UNDO }, a, 10 * SECOND)? }
+        assert std.sys.Fs.read_text(path)? == FADING
+    }
+}
+
+test "overlay: hands have shots fade, and the film go black at its end" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("kiln-fades")?
+        defer t.close()?
+        write_down(std.path.join(t.path(), "roll.json"), ROLLING)?
+        let path = std.path.join(t.path(), "film.json")
+        write_down(path, FADING)?
+        let a = Args { words: ["window", path.clone()] }
+        let s = started(a)?
+        let _ = s.step(1)?
+        s.act(Deed { kind: SIZE, x: 64.0, y: 40.0, dx: 1.0 }, 1)?
+        s.handle(shot_deed(FADE_SHOT, 1.0, 0.5, 0.0, 0.0), a, SECOND)?
+        let _ = s.step(SECOND)?
+        assert (if s.film is .Some(r) { r.cuts[1].fade } else { 0.0 }) == 0.5 && std.sys.Fs.read_text(path)? == FADING && s.shot == 1 && s.time == 2.25
+        // The one before is below, though nobody has seen it yet.
+        assert s.cutter.below is .Some(_)
+        s.handle(shot_deed(FADE_SHOT, 1.0, 1.0, 0.0, 1.0), a, 2 * SECOND)?
+        assert std.sys.Fs.read_text(path)?.contains("\"fade\": 1") && cut_as(s) == "one 0+2, two 1+2" && s.cutter.picked == .Some(1)
+        // Never longer than the shot, nor does that get shorter than its fade.
+        s.handle(shot_deed(FADE_SHOT, 1.0, 9.0, 0.0, 1.0), a, 3 * SECOND)?
+        assert (if s.film is .Some(r) { r.cuts[1].fade } else { 0.0 }) == 2.0
+        s.handle(shot_deed(FADE_SHOT, 1.0, 1.0, 0.0, 1.0), a, 3 * SECOND)?
+        s.handle(shot_deed(TRIM_SHOT, 1.0, -9.0, 1.0, 1.0), a, 3 * SECOND)?
+        assert cut_as(s) == "one 0+2, two 1+1"
+        s.handle(Deed { kind: UNDO }, a, 3 * SECOND)?
+        // Of two parts only the first fades in.
+        s.go_to(3.0, 4 * SECOND)
+        s.handle(shot_deed(SPLIT_SHOT, 0.0, 0.0, 0.0, 1.0), a, 4 * SECOND)?
+        assert cut_as(s) == "one 0+2, two 1+1, two 2 2+1" && (if s.film is .Some(r) { r.cuts[1].fade * 10.0 + r.cuts[2].fade } else { 0.0 }) == 10.0
+        s.handle(Deed { kind: UNDO }, a, 4 * SECOND)?
+        s.handle(shot_deed(FADE_OUT, 0.0, 0.0, 0.0, 1.0), a, 5 * SECOND)?
+        assert cut_as(s) == "one 0+2, two 1+1, fade out 0+1" && s.job.script.duration == 4.0 && s.shot == 2
+        s.handle(shot_deed(FADE_OUT, 0.0, 0.0, 0.0, 1.0), a, 5 * SECOND)?
+        assert cut_as(s) == "one 0+2, two 1+2"
+        s.handle(shot_deed(FADE_SHOT, 1.0, 0.0, 0.0, 1.0), a, 6 * SECOND)?
+        assert !std.sys.Fs.read_text(path)?.contains("fade")
+    }
+}
+
+test "overlay: what goes by a word stays with it when hands move it, and captions stay out of the way" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("kiln-overlay-voice")?
+        defer t.close()?
+        write_down(std.path.join(t.path(), "roll.json"), ROLLING)?
+        write_down(std.path.join(t.path(), "said.json"), r##"[{"word": "one", "start": 0.5, "end": 0.8}, {"word": "two", "start": 1.5, "end": 1.9}, {"word": "three", "start": 2.5, "end": 3}]"##)?
+        let path = std.path.join(t.path(), "film.json")
+        write_down(path, r##"{"render": {"width": 64, "height": 40, "samples": 1, "fps": 10}, "voice": {"words": "said.json"}, "captions": true,
+  "shots": [{"name": "one", "scene": "roll.json", "length": "@two"}, {"name": "two", "scene": "roll.json", "length": 2}],
+  "titles": [{"name": "t", "text": "Hi", "at": "@one", "length": "@three"}]}"##)?
+        let a = Args { words: ["window", path.clone()] }
+        let s = started(a)?
+        let _ = s.step(1)?
+        s.go_to(1.0, 1)
+        assert titled_as(s).starts_with("Hi 0.5+2, ") && s.title_at(0.5, 0.88) is .None
+        s.tell_shots()
+        assert s.cutter.told.contains("\"at\": 0.5, \"long\": 2, \"row\": 0") && !s.cutter.told.contains("aption")
+        s.attend_titles(title_deed(MOVE_TITLE, 0.0, 0.25, 0.0, 1.0), "", a, SECOND)
+        assert titled_as(s).starts_with("Hi 0.75+1.75, ") && std.sys.Fs.read_text(path)?.contains("\"@one+0.25\"")
+        s.attend_titles(title_deed(MOVE_TITLE, 0.0, 0.5, 2.0, 1.0), "", a, 2 * SECOND)
+        assert titled_as(s).starts_with("Hi 0.75+2.25, ") && std.sys.Fs.read_text(path)?.contains("\"@three+0.5\"")
+        s.handle(Deed { kind: SHOT, held: 1, x: 0.0, y: -0.5, dx: 1.0, dy: 1.0 }, a, 3 * SECOND)?
+        assert std.sys.Fs.read_text(path)?.contains("\"@two-0.5\"") && s.film is .Some(r) && (r.cuts[1].start - 1.0).abs() < 1.0e-6
+        // The window watches the words as well.
+        assert [x.path.ends_with("said.json") for x in s.sources if x.path.ends_with("said.json")].len() == 1
+    }
+}

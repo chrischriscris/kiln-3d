@@ -1,0 +1,120 @@
+/// Flying: while keys are held down the camera moves, and whoever looks around then turns their head where they are.
+namespace kiln
+
+/// The keys, as bits of `Deed.held`: forwards, left, back, right, down, up, faster, and looking around.
+pub const KEY_FORWARDS: u32 = 1
+pub const KEY_LEFT: u32 = 2
+pub const KEY_BACK: u32 = 4
+pub const KEY_RIGHT: u32 = 8
+pub const KEY_DOWN: u32 = 16
+pub const KEY_UP: u32 = 32
+pub const KEY_FAST: u32 = 64
+pub const KEY_LOOK_LEFT: u32 = 128
+pub const KEY_LOOK_RIGHT: u32 = 256
+pub const KEY_LOOK_UP: u32 = 512
+pub const KEY_LOOK_DOWN: u32 = 1024
+/// All of them but the one that does nothing by itself.
+const KEYS_GOING: u32 = 1983
+
+/// How much of that way goes by in a second, and how much faster `KEY_FAST` is.
+const PACE: f32 = 0.3
+const FASTER: f32 = 3.0
+/// Degrees in a second with keys, and for fingers that go as far as the picture is high.
+const KEY_DEGREES: f32 = 90.0
+const LOOK_DEGREES: f32 = 120.0
+/// How soon it gets up to speed and stops again, in seconds.
+const EASE: f32 = 0.08
+/// Longer steps than this are because nobody made pictures for a while.
+const LONGEST_STEP: f32 = 0.1
+/// Fingers that come this soon after the last key still look around.
+const LOOK_ON_NANOS: u64 = 500_000_000
+
+/// Flying by keys.
+@derive(Copy)
+pub struct Wings {
+    held: u32 = 0
+    /// Those that were pressed since the last step, so that no tap gets lost.
+    tapped: u32 = 0
+    /// Right, forwards and up, where 1 is the usual pace, and to the right and up in degrees in a second.
+    speed: math.Vec3 = math.Vec3.ZERO
+    swing: f32 = 0.0
+    rise: f32 = 0.0
+    /// When the last step was, and until when fingers look around.
+    last: u64 = 0
+    until: u64 = 0
+}
+
+pub fn Wings.going(w: Wings) -> bool { (w.held | w.tapped) & KEYS_GOING != 0 || w.speed != math.Vec3.ZERO || w.swing != 0.0 || w.rise != 0.0 }
+
+/// Takes in which keys are down now.
+pub fn Wings.press(mut w: Wings, held: u32, now: u64) {
+    if !w.going() { w.last = now }
+    if (w.held | held) & KEYS_GOING != 0 { w.until = now + LOOK_ON_NANOS }
+    w.tapped = w.tapped | held & (KEYS_GOING ^ w.held & KEYS_GOING)
+    w.held = held
+}
+
+/// Whether fingers look around from where one is, rather than going around things.
+pub fn Wings.looks(w: Wings, now: u64) -> bool { w.held & KEYS_GOING != 0 || now < w.until }
+
+priv fn both_ways(keys: u32, less: u32, more: u32) -> f32 { (if keys & more != 0 { 1.0 } else { 0.0 }) - (if keys & less != 0 { 1.0 } else { 0.0 }) }
+
+/// Goes on until `now`. Gives how far, with the usual pace for a second as 1, and by how many degrees to the right and up.
+pub fn Wings.beat(mut w: Wings, now: u64) -> (math.Vec3, f32, f32) {
+    let dt = std.f32.min((now - std.num.min(w.last, now)).to_f32() / 1.0e9, LONGEST_STEP)
+    let keys = w.held | w.tapped
+    let to = v3(both_ways(keys, KEY_LEFT, KEY_RIGHT), both_ways(keys, KEY_BACK, KEY_FORWARDS), both_ways(keys, KEY_DOWN, KEY_UP)).normalize_or_zero().scale(if keys & KEY_FAST != 0 { FASTER } else { 1.0 })
+    let k = 1.0 - std.f32.exp(-dt / EASE)
+    w.speed = w.speed.lerp(to, k)
+    let (yaw, pitch) = (both_ways(keys, KEY_LOOK_LEFT, KEY_LOOK_RIGHT) * KEY_DEGREES, both_ways(keys, KEY_LOOK_DOWN, KEY_LOOK_UP) * KEY_DEGREES)
+    w.swing += (yaw - w.swing) * k
+    w.rise += (pitch - w.rise) * k
+    if to == math.Vec3.ZERO && w.speed.length() < 0.02 { w.speed = math.Vec3.ZERO }
+    if yaw == 0.0 && w.swing.abs() < 2.0 { w.swing = 0.0 }
+    if pitch == 0.0 && w.rise.abs() < 2.0 { w.rise = 0.0 }
+    // A tap counts as soon as time went by with it.
+    if dt > 0.0 { w.tapped = 0 }
+    w.last = now
+    (w.speed.scale(dt), w.swing * dt, w.rise * dt)
+}
+
+/// How far one goes in a second: a part of the way from the scene's camera to what it looks at, as that is how large the
+/// interesting part is, whatever room is around it. Further away than that it goes faster.
+priv fn Showing.wing_pace(s: Showing, v: View) -> f32 {
+    let c = s.camera
+    let all = s.world.subject(s.scene.camera.frame)
+    // Some look at a point far behind everything.
+    let home = std.f32.min(c.look_at.sub(c.position).length(), std.f32.max(all.size().length() * 1.5, all.center().sub(c.position).length()))
+    let middle = c.position.add(axes(c).fwd.scale(home))
+    std.f32.max(std.f32.max(home, middle.sub(v.position).length()), 0.01) * PACE
+}
+
+/// Takes in which keys are down.
+pub fn Showing.steer(mut s: Showing, held: u32, now: u64) { s.wings.press(held, now) }
+
+/// Moves on by as much as the keys ask for since the last picture.
+pub fn Showing.glide(mut s: Showing, now: u64) needs { Window } {
+    if !s.wings.going() { return }
+    // What is in hand is held on to where it is seen.
+    if s.width == 0 || s.pull is .Some(_) || s.six is .Some(_) {
+        s.wings = Wings {}
+        return
+    }
+    let (by, yaw, pitch) = s.wings.beat(now)
+    if by == math.Vec3.ZERO && yaw == 0.0 && pitch == 0.0 { return }
+    let v = s.view(now)
+    let up = s.scene.camera.up
+    s.look_from(if v.tall > 0.0 { v.flown_flat(by) } else { v.around(v.position, up, -yaw, pitch).flown(up, by.scale(s.wing_pace(v))) }, now)
+}
+
+/// The view after fingers looked around from it, going that far in picture heights.
+pub fn View.looked(v: View, up: math.Vec3, dx: f32, dy: f32) -> View { v.around(v.position, up, -dx * LOOK_DEGREES, -dy * LOOK_DEGREES) }
+
+/// Tells the window how one gets around in this scene, once when it opens and whenever that changes.
+pub fn Showing.tell_ways(mut s: Showing, now: u64) needs { Window } {
+    let flat = s.params(s.view(now), 8, 8).frontal()
+    let is: u32 = if flat { 2 } else { 1 }
+    if s.ways == is { return }
+    Window.ways(if flat { 1 } else { 0 }, if s.ways == 0 { 1 } else { 0 })
+    s.ways = is
+}

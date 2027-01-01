@@ -1,0 +1,450 @@
+/// What hands can do to movement, as changes to the scene's text: keys and when they are, how a value gets from one to
+/// the next, and the way that a thing goes. Nothing here knows about a window or a picture.
+namespace kiln
+
+/// Something that changes over time: its key in `animate`, and what people call it.
+pub struct Moving { track: str, name: str }
+
+/// When something has a value, and how that moment is written.
+pub struct Mark { time: f64, key: str }
+
+/// Ways to get from one value to the next, by name: as the scene says it, and as a curve. A jump has none.
+pub struct Pace { name: str, text: str, curve: Vec<f64> }
+
+pub fn paces() -> Vec<Pace> {
+    let all: [(str, str, [f64; 4]); 9] = [
+        ("Smooth", "\"smooth\"", [0.3333, 0.0, 0.6667, 1.0]), ("Even", "\"linear\"", [0.3333, 0.3333, 0.6667, 0.6667]),
+        ("Heavy", "[0.65, 0, 0.9, 0.55]", [0.65, 0.0, 0.9, 0.55]), ("Snappy", "[0.08, 0.72, 0.3, 1]", [0.08, 0.72, 0.3, 1.0]),
+        ("Hangs in the Air", "[0.2, 0.8, 0.8, 0.2]", [0.2, 0.8, 0.8, 0.2]), ("Falls", "\"in\"", [0.3333, 0.0, 0.6667, 0.3333]),
+        ("Slows Down", "\"out\"", [0.3333, 0.6667, 0.6667, 1.0]), ("Overshoots", "[0.3, 0, 0.3, 1.5]", [0.3, 0.0, 0.3, 1.5]), ("Jumps", "\"hold\"", [0.0, 0.0, 0.0, 0.0])]
+    [Pace { name: p.0.clone(), text: p.1.clone(), curve: if p.1 == "\"hold\"" { [] } else { [x for x in p.2] } } for p in all]
+}
+
+priv fn keyed(doc: std.json.Value, track: str) -> std.json.Value { child(child(doc, "animate"), track) }
+
+/// The value that a key has, without how it gets there.
+priv fn value_at(doc: std.json.Value, track: str, key: str) -> std.json.Value {
+    let v = child(keyed(doc, track), key)
+    if v.is_object() { child(v, "value") } else { v }
+}
+
+/// What counts as one pose of a bone, or one state of a shape. Those keys go together.
+const POSE_FIELDS: [str; 5] = ["rotation", "position", "scale", "reach", "bend"]
+const SHAPE_FIELDS: [str; 21] = ["position", "rotation", "scale", "path", "points", "size", "round", "curve", "fill", "stroke", "width", "opacity", "closed", "pivot", "outline", "height", "radius", "blend", "top", "twist", "shell"]
+
+/// The tracks that a name stands for. `objects.hero.bones.*` is the pose of all bones, and `meshes.sign.drawing.star.*`
+/// everything about one shape.
+pub fn members_of(doc: std.json.Value, track: str) -> Vec<str> {
+    if !track.ends_with(".*") { return [track.clone()] }
+    let stem = track[..track.len() - 1].clone()
+    let out: Vec<str> = []
+    for k in keys_of(child(doc, "animate")) {
+        if !k.starts_with(stem) { continue }
+        let p = split_path(k)
+        if p.len() > 4 && position_of(if p[0] == "objects" { POSE_FIELDS[..] } else { SHAPE_FIELDS[..] }, p[4]) is .Some(_) { out.push(k.clone()) }
+    }
+    out
+}
+
+/// The key that a track has at a moment.
+priv fn key_at(doc: std.json.Value, track: str, time: f64) -> Option<str> {
+    for m in marks_of(doc, track) { if (m.time - time).abs() < 0.005 { return .Some(m.key.clone()) } }
+    .None
+}
+/// When the key `key` of a track is.
+priv fn time_of(doc: std.json.Value, track: str, key: str) -> f64 {
+    if key.starts_with("@") {
+        for t in members_of(doc, track) { if tie_at(doc, "animate.$t.$key") is .Some(x) { return x } }
+    }
+    std.num.parse_f64(if key.ends_with("s") { key[..key.len() - 1].clone() } else { key.clone() }) ?? 0.0
+}
+
+pub fn marks_of(doc: std.json.Value, track: str) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    if track.ends_with(".*") {
+        for t in members_of(doc, track) { for m in marks_of(doc, t) {
+            let i = out.len()
+            while i > 0 && out[i - 1].time > m.time - 0.005 { i -= 1 }
+            if i < out.len() && (out[i].time - m.time).abs() < 0.005 { continue }
+            out.insert(i, Mark { time: m.time, key: m.key.clone() }) catch { std.NotFound { .. } => {} }
+        } }
+        return out
+    }
+    for k in keys_of(keyed(doc, track)) {
+        let time = time_of(doc, track, k)
+        let i = out.len()
+        while i > 0 && out[i - 1].time > time { i -= 1 }
+        out.insert(i, Mark { time, key: k.clone() }) catch { std.NotFound { .. } => {} }
+    }
+    out
+}
+
+/// How a moment is written as a key.
+pub fn moment_text(time: f64) -> str { "${number(tidy(time, 4))}s" }
+
+/// Everything that moves about a part of the scene: `["objects", "cup"]`, `["lights", "0"]`, `["camera"]` and so on. Where
+/// it is comes first.
+pub fn movers_of(doc: std.json.Value, subject: [str]) -> Vec<Moving> {
+    if subject.len() == 0 { return [] }
+    let first: Vec<Moving> = []
+    let rest: Vec<Moving> = []
+    let material: str = if subject[0] == "objects" && subject.len() > 1 { text(object_of(doc, subject[1]), .Null, "material") } else { "" }
+    let names = names_of(doc)
+    let mesh: str = if subject[0] == "objects" && subject.len() > 1 { text(object_of(doc, subject[1]), .Null, "shape") } else { "" }
+    // One bone, or one shape, of a thing. What all of it does comes first.
+    let bone: str = if subject[0] == "objects" && subject.len() > 3 { subject[3].clone() } else { "" }
+    if subject[0] == "meshes" {
+        let group = "meshes.${subject[1]}.${subject[2]}.${subject[3]}.*"
+        let all = members_of(doc, group)
+        if all.len() > 1 { first.push(Moving { track: group, name: "All of It" }) }
+        for t in keys_of(child(doc, "animate")) { if t.starts_with("meshes.${subject[1]}.${subject[2]}.${subject[3]}.") {
+            let what = split_path(t)[4].clone()
+            first.push(Moving { track: t.clone(), name: if what == "position" { "Place" } else if what == "rotation" { "Turn" } else if what == "scale" { "Size" } else { spoken(what) } })
+        } }
+        return first
+    }
+    if subject[0] == "objects" && subject.len() > 1 {
+        let group = pose_group(doc, subject[1])
+        if members_of(doc, group).len() > 0 { rest.push(Moving { track: group, name: "Pose" }) }
+    }
+    for t in keys_of(child(doc, "animate")) {
+        let p = split_path(t)
+        if p.len() < 2 { continue }
+        let painted_on = p[0] == "materials" && p[1] == material && !material.is_empty()
+        let named = p[0] == "objects" || p[0] == "lights" || p[0] == "sounds"
+        let drawn = p[0] == "meshes" && p[1] == mesh && p.len() > 4
+        if !painted_on && !drawn {
+            if p[0] != subject[0] || named && p.len() < 3 { continue }
+            if p[0] == "objects" && p[1] != subject[1] {
+                let n = std.num.parse_u64(p[1]) ?? std.u64.MAX
+                if n >= names.len() || names[n] != subject[1] { continue }
+            }
+            if p[0] == "lights" && p[1] != subject[1] { continue }
+            if p[0] == "sounds" && p[1] != subject[1] {
+                let n = std.num.parse_u64(p[1]) ?? std.u64.MAX
+                let all = sound_names(doc)
+                if n >= all.len() || all[n] != subject[1] { continue }
+            }
+            // Every bone by itself would be a long list, and a pose is all of them.
+            if p[0] == "objects" && p.len() > 4 && p[2] == "bones" && p[3] != bone && position_of(POSE_FIELDS, p[4]) is .Some(_) { continue }
+        }
+        let own: [str] = if drawn { p[3..] } else if named || painted_on { p[2..] } else { p[1..] }
+        let what = own[own.len() - 1]
+        let short_name: str = if what == "position" { "Place" } else if what == "rotation" { "Turn" } else if what == "scale" { "Size" } else { spoken(what) }
+        let name: str = if own.len() > 1 && own[0] != "sky" { "${said(own[own.len() - 2])}, ${if short_name == "Place" { "place" } else if short_name == "Turn" { "turn" } else if short_name == "Size" { "size" } else { what.replace("_", " ") }}" } else { short_name }
+        let m = Moving { track: t.clone(), name }
+        if own.len() == 1 && what == "position" { first.push(move m) } else { rest.push(move m) }
+    }
+    for m in rest { first.push(Moving { track: m.track.clone(), name: m.name.clone() }) }
+    first
+}
+
+/// The way between two keys as a curve, and which of `paces` that is. Which is none for a curve of one's own, and there
+/// is no curve for a jump.
+pub fn pace_of(doc: std.json.Value, track: str, key: str) -> (Vec<f64>, Option<u64>) {
+    let all = paces()
+    if track.ends_with(".*") {
+        for t in members_of(doc, track) { if key_at(doc, t, time_of(doc, track, key)) is .Some(k) { return pace_of(doc, t, k) } }
+        return ([x for x in all[0].curve], .Some(0))
+    }
+    let v = child(keyed(doc, track), key)
+    let e = child(v, "ease")
+    let own: Vec<f64> = if e.is_array() { as_list(e, 0.0) } else { [] }
+    if own.len() == 4 {
+        for i in 0..all.len() {
+            let same = all[i].text.starts_with("[")
+            for k in 0u64..4 { if same && (all[i].curve[k] - own[k]).abs() > 1.0e-6 { same = false } }
+            if same { return (own, .Some(i)) }
+        }
+        return (own, .None)
+    }
+    let word = "\"${e.as_str() ?? "smooth"}\""
+    for i in 0..all.len() { if all[i].text == word { return ([x for x in all[i].curve], .Some(i)) } }
+    ([x for x in all[0].curve], .Some(0))
+}
+
+/// Written with what it already says, one next to the other.
+priv fn key_written(value: str, ease: str) -> str { if ease.is_empty() || ease == "\"smooth\"" { value.clone() } else { "{\"value\": $value, \"ease\": $ease}" } }
+
+/// Says how a value gets to this key.
+pub fn paced(doc: std.json.Value, track: str, key: str, ease: str) -> Vec<Change> {
+    if track.ends_with(".*") {
+        let out: Vec<Change> = []
+        for t in members_of(doc, track) { if key_at(doc, t, time_of(doc, track, key)) is .Some(k) { for c in paced(doc, t, k, ease) { out.push(c.clone()) } } }
+        return out
+    }
+    let v = child(keyed(doc, track), key)
+    let path: Vec<str> = ["animate", track.clone(), key.clone()]
+    if v.is_object() && ease != "\"smooth\"" {
+        path.push("ease")
+        return [change(path, ease)]
+    }
+    [change(path, key_written(laid_out(value_at(doc, track, key), 0), ease))]
+}
+
+pub fn curve_text(c: [f64]) -> str { 
+    let out: Vec<f64> = [tidy(x, 3) for x in c]
+    listed_text(out)
+}
+
+/// Moves a key to another moment. It stays between those beside it.
+pub fn retimed(doc: std.json.Value, track: str, key: str, time: f64) -> (str, Vec<Change>) {
+    let all = marks_of(doc, track)
+    let i: u64 = 0
+    while i < all.len() && all[i].key != key { i += 1 }
+    if i == all.len() { return (key.clone(), []) }
+    let gap: f64 = 0.01
+    let t = std.f64.max(time, if i > 0 { all[i - 1].time + gap } else { 0.0 })
+    if i + 1 < all.len() { t = std.f64.min(t, all[i + 1].time - gap) }
+    let new = if key.starts_with("@") { tied_later(key, t - all[i].time) } else { moment_text(t) }
+    if track.ends_with(".*") {
+        let out: Vec<Change> = []
+        for m in members_of(doc, track) { if key_at(doc, m, time_of(doc, track, key)) is .Some(k) {
+            let (its, all) = retimed(doc, m, k, t)
+            if out.is_empty() { new = its }
+            for c in all { out.push(c.clone()) }
+        } }
+        return if out.len() == 0 { (key.clone(), []) } else { (new, out) }
+    }
+    if new == key || child(keyed(doc, track), new).is_null() == false { return (key.clone(), []) }
+    let there = position_of(keys_of(keyed(doc, track)), key)
+    let v = laid_out(child(keyed(doc, track), key), 0)
+    // It keeps its place in the file as well.
+    (new.clone(), [Change { path: ["animate", track.clone(), key.clone()], text: .None }, Change { path: ["animate", track.clone(), new], text: .Some(v), at: there }])
+}
+
+priv fn between_two(a: f64, b: f64, u: f64) -> f64 { a + (b - a) * u }
+priv fn unit_of(x: f64) -> f64 { std.f64.clamp(x, 0.0, 1.0) }
+
+/// The two halves of a curve that is cut after `t` of its time.
+pub fn halves(c: [f64], t: f64) -> Option<(Vec<f64>, Vec<f64>)> {
+    let low: f64 = 0.0
+    let high: f64 = 1.0
+    for _ in 0u64..40 {
+        let u = (low + high) * 0.5
+        let v = 1.0 - u
+        if 3.0 * v * v * u * c[0] + 3.0 * v * u * u * c[2] + u * u * u < t { low = u } else { high = u }
+    }
+    let u = (low + high) * 0.5
+    let (ax, ay) = (c[0] * u, c[1] * u)
+    let (bx, by) = (between_two(c[0], c[2], u), between_two(c[1], c[3], u))
+    let (dx, dy) = (between_two(c[2], 1.0, u), between_two(c[3], 1.0, u))
+    let (ex, ey) = (between_two(ax, bx, u), between_two(ay, by, u))
+    let (fx, fy) = (between_two(bx, dx, u), between_two(by, dy, u))
+    let (mx, my) = (between_two(ex, fx, u), between_two(ey, fy, u))
+    // Where nothing has changed yet, or all of it, a half has no shape of its own.
+    if mx < 1.0e-3 || mx > 0.999 || my.abs() < 1.0e-3 || (1.0 - my).abs() < 1.0e-3 { return .None }
+    .Some(([unit_of(ax / mx), ay / my, unit_of(ex / mx), ey / my], [unit_of((fx - mx) / (1.0 - mx)), (fy - my) / (1.0 - my), unit_of((dx - mx) / (1.0 - mx)), (dy - my) / (1.0 - my)]))
+}
+
+/// Puts a key where a value is anyway, as `value`, so that nothing changes until someone moves it.
+pub fn key_added(doc: std.json.Value, track: str, time: f64, value: str) -> (str, Vec<Change>) {
+    let all = marks_of(doc, track)
+    let new = moment_text(time)
+    for m in all { if (m.time - time).abs() < 0.005 { return (m.key.clone(), []) } }
+    let i: u64 = 0
+    while i < all.len() && all[i].time < time { i += 1 }
+    let there = if i < all.len() { position_of(keys_of(keyed(doc, track)), all[i].key) } else { Option<u64>.None }
+    let ease: str = ""
+    let out: Vec<Change> = []
+    if i > 0 && i < all.len() {
+        let next = all[i].key.clone()
+        let (curve, which) = pace_of(doc, track, next)
+        if which == .Some(1) { ease = "\"linear\"" } else if curve.len() == 0 { ease = "\"hold\"" } else if which != .Some(0) {
+            if halves(curve, (time - all[i - 1].time) / (all[i].time - all[i - 1].time)) is .Some(h) {
+                ease = curve_text(h.0)
+                for c in paced(doc, track, next, curve_text(h.1)) { out.push(c.clone()) }
+            }
+        }
+    }
+    out.push(Change { path: ["animate", track.clone(), new.clone()], text: .Some(key_written(value, ease)), at: there })
+    (new, out)
+}
+
+/// Takes a key out. What is left with only one keeps that value for good.
+pub fn key_removed(doc: std.json.Value, track: str, key: str) -> Vec<Change> {
+    if track.ends_with(".*") {
+        let out: Vec<Change> = []
+        let still: Vec<(str, str)> = []
+        for t in members_of(doc, track) {
+            let .Some(k) = key_at(doc, t, time_of(doc, track, key)) else { continue }
+            let all = marks_of(doc, t)
+            if all.len() > 2 {
+                for c in key_removed(doc, t, k) { out.push(c.clone()) }
+                continue
+            }
+            for m in all { if m.key != k { still.push((t.clone(), laid_out(value_at(doc, t, m.key), 0))) } }
+        }
+        for c in all_stilled(doc, still) { out.push(c.clone()) }
+        return out
+    }
+    let all = marks_of(doc, track)
+    if all.len() > 2 { return [Change { path: ["animate", track.clone(), key.clone()], text: .None }] }
+    let left = key.clone()
+    for m in all { if m.key != key { left = m.key.clone() } }
+    stilled(doc, track, laid_out(value_at(doc, track, left), 0))
+}
+
+/// Stops something from changing, and leaves it at `value`.
+pub fn stilled(doc: std.json.Value, track: str, value: str) -> Vec<Change> {
+    let path = split_path(track)
+    let alone = keys_of(child(doc, "animate")).len() == 1
+    [Change { path: if alone { ["animate"] } else { ["animate", track.clone()] }, text: .None }, change(path, value)]
+}
+
+/// The same for several at once.
+pub fn all_stilled(doc: std.json.Value, tracks: [(str, str)]) -> Vec<Change> {
+    let out: Vec<Change> = []
+    if tracks.len() == 0 { return out }
+    if keys_of(child(doc, "animate")).len() == tracks.len() { out.push(Change { path: ["animate"], text: .None }) } else { for t in tracks { out.push(Change { path: ["animate", t.0.clone()], text: .None }) } }
+    for t in tracks { out.push(change(split_path(t.0), t.1)) }
+    out
+}
+
+/// The track that changes the value at `path`. It may call a thing by its number.
+pub fn track_to(doc: std.json.Value, path: [str]) -> Option<str> {
+    let n: str = if path[0] == "objects" { "${object_index(doc, path[1]) ?? 0}" } else { "" }
+    for k in keys_of(child(doc, "animate")) {
+        let p = split_path(k)
+        if p.len() != path.len() { continue }
+        let same = true
+        for i in 0..p.len() { if p[i] != path[i] && !(i == 1 && p[1] == n) { same = false } }
+        if same { return .Some(k.clone()) }
+    }
+    .None
+}
+
+/// A value that hands give something, and what it was.
+pub struct Given { path: Vec<str>, was: str, now: str }
+
+/// Sets values for good if nothing in `group` moves, and otherwise only at `time`. What didn't move until then starts to,
+/// and is as it was at all the other keys.
+pub fn given_at(doc: std.json.Value, group: str, all: [Given], time: f64) -> Vec<Change> {
+    let marks = marks_of(doc, group)
+    let out: Vec<Change> = []
+    for g in all {
+        if g.now == g.was { continue }
+        if track_to(doc, g.path) is .Some(t) {
+            if key_at(doc, t, time) is .Some(k) {
+                let path: Vec<str> = ["animate", t.clone(), k.clone()]
+                if child(keyed(doc, t), k).is_object() { path.push("value") }
+                out.push(change(path, g.now))
+            } else { for c in key_added(doc, t, time, g.now).1 { out.push(c.clone()) } }
+            continue
+        }
+        if marks.len() == 0 {
+            out.push(change(g.path, g.now))
+            continue
+        }
+        let keys: Vec<str> = []
+        let there = false
+        for m in marks {
+            if !there && m.time > time - 0.005 {
+                there = true
+                keys.push("\"${moment_text(if m.time < time + 0.005 { m.time } else { time })}\": ${g.now}")
+                if m.time < time + 0.005 { continue }
+            }
+            keys.push("\"${moment_text(m.time)}\": ${g.was}")
+        }
+        if !there { keys.push("\"${moment_text(time)}\": ${g.now}") }
+        let p: Vec<str> = [k.clone() for k in g.path]
+        // As the others in the group call it, which may be by a number.
+        p[1] = split_path(group)[1].clone()
+        out.push(change(["animate", std.text.join(p, ".")], "{${std.text.join(keys, ", ")}}"))
+    }
+    out
+}
+
+/// What a value is at some moment, as the scene has it: from its track, or as it is written.
+pub fn value_now(doc: std.json.Value, root: std.json.Value, path: [str], time: f64) -> Option<str> {
+    if track_to(doc, path) is .Some(t) {
+        let none: Vec<Issue> = []
+        let want = split_path(t)
+        for k in read_tracks(doc, root, mut none) { if k.path == want { return .Some(k.said_at(time)) } }
+    }
+    let v = doc.clone()
+    if path[0] == "objects" { v = object_of(doc, path[1]) } else { v = child(child(v, path[0]), path[1]) }
+    for k in path[2..] {
+        if v is .List { .. } {
+            let found: std.json.Value = .Null
+            for i in 0..v.len() { if v.at_view(i) is .Some(x) && text(x, .Null, "name") == k { found = x.to_owned() } }
+            v = move found
+        } else { v = child(v, k) }
+    }
+    if v.is_null() { .None } else { .Some(laid_out(v, 0)) }
+}
+
+/// The name of the group that a pose is, as the tracks of the thing call it.
+pub fn pose_group(doc: std.json.Value, name: str) -> str {
+    let i = object_index(doc, name) ?? 0
+    for k in keys_of(child(doc, "animate")) { if k.starts_with("objects.$i.bones.") { return "objects.$i.bones.*" } }
+    if name.contains(".") { "objects.$i.bones.*" } else { "objects.$name.bones.*" }
+}
+pub fn shape_group(mesh: str, shape: str) -> str { "meshes.$mesh.drawing.$shape.*" }
+
+/// Lets something change from one value to another, between two moments.
+pub fn set_going(doc: std.json.Value, path: [str], first: str, last: str, start: f64, end: f64) -> Vec<Change> {
+    let track = std.text.join(path.to_vec(), ".")
+    // A dot in a name would end it.
+    if path[0] == "objects" && path[1].contains(".") { track = "objects.${object_index(doc, path[1]) ?? 0}.${std.text.join(path[2..].to_vec(), ".")}" }
+    [change(["animate", track], "{\"${moment_text(start)}\": $first, \"${moment_text(end)}\": $last}")]
+}
+
+priv fn at_moment(c: Change, t: f64) -> bool { c.path.len() > 2 && c.path[0] == "animate" && ((std.num.parse_f64(c.path[2].replace("s", "")) ?? -1.0) - t).abs() < 1.0e-6 }
+
+/// Of changes to things that move, only those to the key at `time`, if there is one. Whatever has no key there changes
+/// all of the way.
+pub fn narrowed(move make: Vec<Change>, time: Option<f64>) -> Vec<Change> {
+    let .Some(t) = time else { return make }
+    let tracks: Vec<str> = [c.path[1].clone() for c in make if at_moment(c, t)]
+    [Change { path: c.path.clone(), text: c.text.clone(), at: c.at } for c in make if c.path.len() < 3 || c.path[0] != "animate" || position_of(tracks, c.path[1]) is .None || at_moment(c, t)]
+}
+
+/// Adds to every key of a value that is one number, within its limits.
+pub fn all_nudged(doc: std.json.Value, track: str, by: f64, low: f64, high: f64) -> Vec<Change> {
+    let out: Vec<Change> = []
+    for m in marks_of(doc, track) {
+        let path: Vec<str> = ["animate", track.clone(), m.key.clone()]
+        if child(keyed(doc, track), m.key).is_object() { path.push("value") }
+        out.push(change(path, number(tidy(std.f64.clamp((value_at(doc, track, m.key).as_f64() ?? 0.0) + by, low, high), 1))))
+    }
+    out
+}
+
+/// What a value is at some moment, as one would write it.
+pub fn Track.said_at(k: Track, t: f64) -> str {
+    let v = k.values(t)
+    if v.len() == 0 { return k.at(t) }
+    let out = [tidy(x, 4) for x in v]
+    if k.list { "[${std.text.join([number(x) for x in out], ", ")}]" } else { number(out[0]) }
+}
+
+/// The plane that a way lies in, by its normal, or none if it lies in no single one.
+pub fn plane_of(points: [math.Vec3]) -> Option<math.Vec3> {
+    let sum = math.Vec3.ZERO
+    let long: f32 = 0.0
+    if points.len() < 3 { return .None }
+    let o = points[0]
+    for i in 1..points.len() {
+        long = std.f32.max(long, points[i].sub(o).length())
+        if i + 1 < points.len() {
+            let n = points[i].sub(o).cross(points[i + 1].sub(o))
+            sum = sum.add(if n.dot(sum) < 0.0 { n.scale(-1.0) } else { n })
+        }
+    }
+    if sum.length() < long * long * 0.02 { return .None }
+    let n = sum.normalize_or_zero()
+    for p in points { if p.sub(o).dot(n).abs() > long * 0.03 { return .None } }
+    .Some(n)
+}
+
+/// Moves one key of a way.
+pub fn key_moved(doc: std.json.Value, track: str, key: str, by: math.Vec3, places: u32) -> Vec<Change> {
+    let v = as_list(value_at(doc, track, key), 0.0)
+    if v.len() != 3 { return [] }
+    let d = [by.x.to_f64(), by.y.to_f64(), by.z.to_f64()]
+    let to: Vec<f64> = [if d[i].abs() < 0.5 * std.f64.pow(10.0, -places.to_f64()) { v[i] } else { tidy(v[i] + d[i], places) } for i in 0u64..3]
+    let path: Vec<str> = ["animate", track.clone(), key.clone()]
+    if child(keyed(doc, track), key).is_object() { path.push("value") }
+    [change(path, listed_text(to))]
+}

@@ -1,0 +1,254 @@
+/// Hands on things, without a window: the deeds come from here, and the file on disk says what they did. The pictures
+/// are made on the real GPU.
+namespace kiln
+
+const TABLE: str = r##"{
+  "render": {"width": 300, "height": 200, "samples": 2},
+  "materials": {"m": {"color": "#808080"}, "red": {"color": "#ff0000", "roughness": 0.3}},
+  "camera": {"position": [0, -8, 3], "look_at": [0, 0, 0.5]},
+  "objects": [
+    {"name": "floor", "shape": "plane", "material": "m", "scale": 20},
+    {"name": "table", "shape": "box", "material": "m", "anchor": "bottom", "position": [-1.5, 0, 0], "scale": [1.5, 1.5, 1]},
+    {"name": "cup", "shape": "box", "material": "red", "anchor": "bottom", "position": [1.2, 0, 0], "scale": 0.4},
+    {"name": "lamp", "shape": "sphere", "material": "red", "position": [1.2, 0, 2], "scale": 0.4},
+    {"name": "lid", "shape": "box", "material": "m", "position": [0, 0, 0.5], "scale": [0.3, 0.3, 0.1], "on": "cup"}
+  ]
+}
+"##
+
+/// Where a point of the scene is in the picture.
+priv fn spot_of(s: Showing, at: math.Vec3) -> (f32, f32) { place_of(s.params(s.view(1 << 40), s.width, s.height), at) ?? (-1.0, -1.0) }
+
+priv fn tap_on(mut s: Showing, a: Args, at: math.Vec3, now: u64) needs { Gpu, Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    let (x, y) = spot_of(s, at)
+    s.handle(Deed { kind: PRESS, x, y }, a, now)?
+    s.handle(Deed { kind: TAP, x, y }, a, now)?
+}
+
+/// Drags from one point to where another one shows.
+priv fn drag_from(mut s: Showing, a: Args, x0: f32, y0: f32, x1: f32, y1: f32, held: u32, now: u64) needs { Gpu, Window, std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    s.handle(Deed { kind: PRESS, x: x0, y: y0 }, a, now)?
+    for i in 1u64..5 {
+        let k = i.to_f32() / 4.0
+        s.handle(Deed { kind: DRAG, held, x: x0 + (x1 - x0) * k, y: y0 + (y1 - y0) * k, dx: (x1 - x0) / 4.0 * s.aspect(), dy: (y1 - y0) / 4.0 }, a, now)?
+        let _ = s.step(now)?
+    }
+    s.handle(Deed { kind: RELEASE }, a, now)?
+    let _ = s.step(now)?
+}
+
+priv fn place_in(doc: std.json.Value, name: str) -> math.Vec3 { vec(object_of(doc, name), .Null, "position") ?? math.Vec3.ZERO }
+
+test "hands: dragging a thing keeps it standing, on the floor and on the table" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-hands-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(folder)?
+        defer std.sys.Fs.remove_tree(folder)?
+        let path = "$folder/s.json"
+        write_down(path, TABLE)?
+        let a = Args { words: ["window", path.clone()] }
+        let s = started(a)?
+        let _ = s.step(1)?
+        let was = s.camera
+
+        // Nothing is touched yet, so this only looks around.
+        let (cx, cy) = spot_of(s, v3(1.2, 0.0, 0.3))
+        drag_from(mut s, a, cx, cy, cx + 0.1, cy, 0, SECOND)?
+        assert s.own is .Some(_) && std.sys.Fs.read_text(path)? == TABLE
+        s.handle(Deed { kind: BACK }, a, 2 * SECOND)?
+        assert s.own is .None && s.step(3 * SECOND)?
+
+        tap_on(mut s, a, v3(1.2, 0.0, 0.3), 4 * SECOND)?
+        assert s.touched() == .Some(2)
+        assert !s.step(5 * SECOND)? && s.card_out && s.marked && s.knobs.len() == 88
+
+        // Its foot goes where the hand takes it.
+        let (fx, fy) = spot_of(s, v3(1.2, 0.0, 0.0))
+        let (gx, gy) = spot_of(s, v3(0.5, -2.0, 0.0))
+        drag_from(mut s, a, cx, cy, cx + gx - fx, cy + gy - fy, 0, 6 * SECOND)?
+        let now = parse(std.sys.Fs.read_text(path)?)?
+        assert near_to(place_in(now, "cup"), v3(0.5, -2.0, 0.0), 0.01)
+        assert near_to(s.world.things[2].bounds.center(), v3(0.5, -2.0, 0.2), 0.01)
+        assert s.own is .None && s.steps.len() == 1
+
+        // Over the table it stands on that, and the lid comes along.
+        let (hx, hy) = spot_of(s, v3(0.5, -2.0, 0.3))
+        let (ax, ay) = spot_of(s, v3(0.5, -2.0, 0.0))
+        let (tx, ty) = spot_of(s, v3(-1.4, 0.2, 1.0))
+        drag_from(mut s, a, hx, hy, hx + tx - ax, hy + ty - ay, 0, 7 * SECOND)?
+        now = parse(std.sys.Fs.read_text(path)?)?
+        assert near_to(place_in(now, "cup"), v3(-1.4, 0.2, 1.0), 0.01)
+        assert near_to(s.world.things[4].bounds.center(), v3(-1.4, 0.2, 1.7), 0.02)
+
+        // At its front it stands on the floor before it.
+        let (bx, by) = spot_of(s, v3(-1.4, 0.2, 1.0))
+        let (wx, wy) = spot_of(s, v3(-1.5, -0.75, 0.6))
+        let (ox, oy) = spot_of(s, v3(-1.4, 0.2, 1.3))
+        drag_from(mut s, a, ox, oy, ox + wx - bx, oy + wy - by, 0, 8 * SECOND)?
+        assert near_to(place_in(s.plain, "cup"), v3(-1.5, -0.95, 0.0), 0.02)
+
+        // Up it goes in a straight line, and down no further than the floor.
+        let before = s.plain.clone()
+        let (ux, uy) = spot_of(s, v3(-1.5, -0.95, 0.3))
+        drag_from(mut s, a, ux, uy, ux, uy - 0.2, 1, 9 * SECOND)?
+        let up = place_in(s.plain, "cup")
+        assert up.z > 0.8 && up.x == place_in(before, "cup").x && up.y == place_in(before, "cup").y
+        // In the air it keeps its height.
+        let (vx, vy) = spot_of(s, up.add(v3(0.0, 0.0, 0.2)))
+        drag_from(mut s, a, vx, vy, vx + 0.1, vy, 0, 10 * SECOND)?
+        assert place_in(s.plain, "cup").z == up.z && place_in(s.plain, "cup").x > up.x + 0.3
+
+        // Every step can be undone, down to the last space, and done again.
+        let last = std.sys.Fs.read_text(path)?
+        for i in 0u64..5 { s.handle(Deed { kind: UNDO }, a, (11 + i) * SECOND)? }
+        assert std.sys.Fs.read_text(path)? == TABLE && s.steps.len() == 0
+        for i in 0u64..5 { s.handle(Deed { kind: REDO }, a, (17 + i) * SECOND)? }
+        assert std.sys.Fs.read_text(path)? == last
+    }
+}
+
+test "hands: knobs, card, copies and other people's edits" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-card-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(folder)?
+        defer std.sys.Fs.remove_tree(folder)?
+        let path = "$folder/s.json"
+        write_down(path, TABLE)?
+        let a = Args { words: ["window", path.clone()] }
+        let s = started(a)?
+        let _ = s.step(1)?
+        tap_on(mut s, a, v3(1.2, 0.0, 2.0), SECOND)?
+        assert s.touched() == .Some(3)
+        for i in 0u64..40 { let _ = s.step(2 * SECOND + i)? }
+        assert s.unpainted.len() == 0 && s.painted.len() >= 2
+
+        // The upper knob makes it larger, and its foot stays where it is.
+        let foot = s.world.things[3].bounds.min.z
+        let (kx, ky) = (s.knobs[2], s.knobs[3])
+        drag_from(mut s, a, kx, ky, kx, ky - 0.1, 0, 3 * SECOND)?
+        assert s.steps[0].name == "Resize Lamp"
+        assert (s.world.things[3].bounds.min.z - foot).abs() < 0.001 && s.world.things[3].bounds.size().z > 0.6
+        s.handle(Deed { kind: UNDO }, a, 4 * SECOND)?
+
+        // The lower one turns it.
+        for i in 0u64..3 { let _ = s.step(5 * SECOND + i)? }
+        let (rx, ry) = (s.knobs[0], s.knobs[1])
+        drag_from(mut s, a, rx, ry, rx - 0.03, ry, 1, 6 * SECOND)?
+        let turn = (vec(object_of(s.plain, "lamp"), .Null, "rotation") ?? math.Vec3.ZERO).z
+        assert turn < -10.0 && turn % 15.0 == 0.0 && place_in(s.plain, "lamp") == v3(1.2, 0.0, 2.0)
+
+        // Its colour is shared with the cup, which keeps it. Undoing takes the new material away as well.
+        s.handle(Deed { kind: SET, held: ROW_COLOR, x: 0.0, y: 1.0, dx: 0.0 }, a, 7 * SECOND)?
+        assert s.trial is .Some(_) && s.steps.len() == 1
+        s.settle_trial(a, 8 * SECOND, false)
+        let now = parse(std.sys.Fs.read_text(path)?)?
+        assert text(object_of(now, "lamp"), .Null, "material") == "lamp red" && text(object_of(now, "cup"), .Null, "material") == "red"
+        assert text(child(child(now, "materials"), "lamp red"), .Null, "color") == "#00ff00"
+        s.handle(Deed { kind: SET, held: ROW_GLOSS, x: 0.9, dy: 1.0 }, a, 9 * SECOND)?
+        assert child(child(child(s.plain, "materials"), "lamp red"), "roughness").as_f64() == .Some(0.1)
+        s.handle(Deed { kind: UNDO }, a, 10 * SECOND)?
+        s.handle(Deed { kind: UNDO }, a, 10 * SECOND)?
+        assert child(s.plain, "materials").len() == 2 || keys_of(child(s.plain, "materials")).len() == 2
+
+        // Someone else writes to the file. What hands do goes on top, and undoing leaves the other's work alone.
+        write_down(path, std.sys.Fs.read_text(path)?.replace("\"scale\": [1.5, 1.5, 1]", "\"scale\": [1.5, 1.5, 2]"))?
+        s.handle(Deed { kind: SET, held: ROW_NUMBERS, x: 0.5, dy: 1.0 }, a, 11 * SECOND)?
+        now = parse(std.sys.Fs.read_text(path)?)?
+        assert place_in(now, "lamp").x == 0.5 && s.world.things[1].bounds.max.z == 2.0
+        s.handle(Deed { kind: UNDO }, a, 12 * SECOND)?
+        assert std.sys.Fs.read_text(path)?.contains("[1.5, 1.5, 2]") && place_in(s.plain, "lamp").x == 1.2
+
+        // A second one, another material, and gone again.
+        s.handle(Deed { kind: DUPLICATE }, a, 13 * SECOND)?
+        assert s.world.things.len() == 6 && s.touched() == .Some(4) && s.world.things[4].name == "lamp 2"
+        let _ = s.step(14 * SECOND)?
+        let _ = s.step(15 * SECOND)?
+        let offers = if s.touch is .Some(t) { t.offers.clone() } else { [] }
+        s.handle(Deed { kind: BALL, held: (position_of(offers, "oak") ?? 0).to_u32() }, a, 16 * SECOND)?
+        s.handle(Deed { kind: BALL, held: (position_of(offers, "marble") ?? 0).to_u32() }, a, 17 * SECOND)?
+        assert keys_of(child(s.plain, "materials")).len() == 3 && text(object_of(s.plain, "lamp 2"), .Null, "material") == "marble"
+        s.handle(Deed { kind: DELETE }, a, 18 * SECOND)?
+        assert s.world.things.len() == 5 && s.touch is .None
+
+        // The lid is on the cup, so that one has to stay. Nothing changes then.
+        tap_on(mut s, a, v3(1.2, 0.0, 0.1), 19 * SECOND)?
+        assert s.touched() == .Some(2)
+        let was = std.sys.Fs.read_text(path)?
+        s.handle(Deed { kind: DELETE }, a, 20 * SECOND)?
+        assert s.world.things.len() == 5 && std.sys.Fs.read_text(path)? == was
+        s.handle(Deed { kind: BACK }, a, 21 * SECOND)?
+        assert s.touch is .None
+    }
+}
+
+test "hands: painting the first ball doesn't take the scene away" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-balls-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(folder)?
+        defer std.sys.Fs.remove_tree(folder)?
+        let path = "$folder/s.json"
+        write_down(path, TABLE.replace("sphere", "cylinder"))?
+        let a = Args { words: ["window", path.clone()] }
+        let s = started(a)?
+        let _ = s.step(1)?
+        tap_on(mut s, a, v3(1.2, 0.0, 0.3), SECOND)?
+        for i in 2u64..12 { let _ = s.step(i * SECOND)? }
+        assert s.painted.len() > 2 && s.unpainted.len() == 0
+        tap_on(mut s, a, v3(-1.5, -0.75, 0.5), 20 * SECOND)?
+        assert s.touched() == .Some(1)
+    }
+}
+
+test "hands: what falls is worked out between two pictures, and follows what hands change" {
+    provide { std.sys.Host, Gpu, Window, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = "/tmp/kiln-falls-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(folder)?
+        defer std.sys.Fs.remove_tree(folder)?
+        let path = "$folder/s.json"
+        write_down(path, TABLE)?
+        let a = Args { words: ["window", path.clone()] }
+        let s = started(a)?
+        let _ = s.step(1)?
+        assert s.job.script.duration == 0.0 && !s.falls_on()
+
+        // The lamp hangs in the air over the cup, until the card lets it fall.
+        tap_on(mut s, a, v3(1.2, 0.0, 2.0), SECOND)?
+        s.handle(Deed { kind: SET, held: ROW_FALLS, x: 1.0, dy: 1.0 }, a, SECOND)?
+        assert child(object_of(parse(std.sys.Fs.read_text(path)?)?, "lamp"), "physics").encode() == "{}"
+        let rounds: u64 = 0
+        while s.falls_on() && rounds < 2000 {
+            let _ = s.step(2 * SECOND)?
+            rounds += 1
+        }
+        assert !s.falls_on() && s.job.script.duration > 0.5
+        let end = s.job.script.duration
+        assert s.job.script.at(end).objects[3].strewn[0].at.z < 1.0
+
+        // Whoever takes hold of it at the end goes back to where it starts.
+        s.time = end
+        s.stand_up()?
+        let there = s.world.things[3].bounds.center()
+        assert there.z < 1.0
+        s.handle(Deed { kind: BACK }, a, 3 * SECOND)?
+        let (x, y) = spot_of(s, there)
+        s.handle(Deed { kind: PRESS, x, y }, a, 4 * SECOND)?
+        s.handle(Deed { kind: TAP, x, y }, a, 4 * SECOND)?
+        s.handle(Deed { kind: PRESS, x, y }, a, 5 * SECOND)?
+        s.handle(Deed { kind: DRAG, x: x + 0.05, y, dx: 0.05 * s.aspect() }, a, 5 * SECOND)?
+        assert s.time == 0.0 && (s.world.things[3].bounds.center().z - 2.0).abs() < 0.3
+        s.handle(Deed { kind: RELEASE }, a, 5 * SECOND)?
+        while s.falls_on() && rounds < 4000 {
+            let _ = s.step(6 * SECOND)?
+            rounds += 1
+        }
+        assert s.job.script.fall is .Some(f) && f.done
+
+        // Without it, nothing moves any more.
+        s.handle(Deed { kind: SET, held: ROW_FALLS, x: 0.0, dy: 1.0 }, a, 7 * SECOND)?
+        while s.falls_on() && rounds < 6000 {
+            let _ = s.step(8 * SECOND)?
+            rounds += 1
+        }
+        assert s.job.script.fall is .None && s.job.script.duration == 0.0 && !s.job.script.moves
+    }
+}

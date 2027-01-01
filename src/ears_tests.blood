@@ -1,0 +1,104 @@
+/// The sounds of a scene in the window, without a window: what hands do with them, and what the file says then.
+namespace kiln
+
+const QUIET_ROOM: str = r##"{
+  "materials": {"red": {"color": [0.8, 0.1, 0.1]}},
+  "objects": [
+    {"name": "cup", "shape": "sphere", "material": "red"},
+    {"name": "lid", "shape": "box", "material": "red", "position": [0, 0, 1]}
+  ],
+  "camera": {"position": [0, -6, 2], "look_at": [0, 0, 0]},
+  "render": {"width": 64, "height": 40, "samples": 1}
+}
+"##
+
+priv fn lane(mut s: Showing, a: Args, held: u32, x: f64, words: str, stays: f32, now: u64) needs { Window, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    s.attend_sounds(Deed { kind: SOUND, held, x: x.to_f32(), dy: stays }, words, a, now)
+}
+
+test "ears: a sound is added, moved, turned down, named and taken out by hand" {
+    provide { std.sys.Host, Gpu, Window, Ears, std.os.Libc, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("kiln-ears")?
+        defer t.close()?
+        let path = std.path.join(t.path(), "s.json")
+        write_down(path, QUIET_ROOM)?
+        let a = Args { words: ["window", path.clone()] }
+        let s = started(a)?
+        let _ = s.step(1)?
+        assert !s.job.script.moves
+
+        // Nothing falls here, so there is nothing to hear of that.
+        lane(mut s, a, ADD_SOUND, 0.0, "hits", 1.0, SECOND)
+        assert std.sys.Fs.read_text(path)? == QUIET_ROOM
+
+        // A picture that stands still gets a length, and then it plays.
+        lane(mut s, a, ADD_SOUND, 0.0, "pop", 1.0, 2 * SECOND)
+        let _ = s.step(2 * SECOND)?
+        assert s.job.script.moves && s.job.script.duration == 5.0 && s.sound_in_hand() == "pop" && s.steps.len() == 1
+        s.attend_ears(3 * SECOND - 1)?
+        assert s.tune.heard.len() == 480_000 && s.tune.told.contains("\"starts\": [0]")
+
+        // The hand takes it a little after its start, and that stays so.
+        lane(mut s, a, GRASP_SOUND, 0.01, "", 0.0, 3 * SECOND)
+        lane(mut s, a, PULL_SOUND, 1.0, "", 0.0, 3 * SECOND)
+        lane(mut s, a, PULL_SOUND, 2.01, "", 0.0, 3 * SECOND)
+        assert child(sound_of(s.plain, "pop"), "at").is_null()
+        lane(mut s, a, DROP_SOUND, 2.01, "", 1.0, 3 * SECOND)
+        assert child(sound_of(s.plain, "pop"), "at").as_f64() == .Some(2.0) && s.steps.len() == 2
+
+        // A tap where nothing is heard goes to that moment.
+        s.attend_ears(5 * SECOND - 1)?
+        lane(mut s, a, GRASP_SOUND, 4.0, "", 0.0, 4 * SECOND)
+        lane(mut s, a, DROP_SOUND, 4.0, "", 0.0, 4 * SECOND)
+        assert s.time > 3.99 && s.time < 4.01 && s.steps.len() == 2
+
+        lane(mut s, a, SOUND_VOLUME, -6.4, "", 1.0, 5 * SECOND)
+        assert child(sound_of(s.plain, "pop"), "volume").as_f64() == .Some(-6.0)
+        lane(mut s, a, SOUND_VOLUME, 0.2, "", 1.0, 6 * SECOND)
+        assert child(sound_of(s.plain, "pop"), "volume").is_null() && s.steps.len() == 4
+
+        // Another name, and another kind: what it was goes away.
+        s.attend_panels(Deed { kind: FIELD, held: TYPED, dy: 1.0 }, "[\"sounds\", \"pop\", \"name\"]\nplop", a, 7 * SECOND)?
+        assert s.sound_in_hand() == "plop"
+        s.attend_panels(Deed { kind: FIELD, held: TYPED, dy: 1.0 }, "[\"sounds\", \"plop\", \"on\"]\ncup", a, 8 * SECOND)?
+        assert text(sound_of(s.plain, "plop"), .Null, "on") == "cup" && s.steps.len() == 6
+
+        // What it sits on takes it along when it goes, or its name.
+        s.attend_panels(Deed { kind: SUBJECT }, "[\"objects\", \"cup\"]", a, 9 * SECOND)?
+        s.attend_panels(Deed { kind: FIELD, held: TYPED, dy: 1.0 }, "[\"objects\", \"cup\", \"name\"]\nmug", a, 9 * SECOND)?
+        assert text(sound_of(s.plain, "plop"), .Null, "on") == "mug"
+        s.attend_panels(Deed { kind: SUBJECT }, "[\"objects\", \"mug\"]", a, 10 * SECOND)?
+        s.handle(Deed { kind: DELETE }, a, 10 * SECOND)?
+        assert object_of(s.plain, "mug").is_null() && text(sound_of(s.plain, "plop"), .Null, "on") == ""
+
+        s.attend_panels(Deed { kind: SUBJECT }, "[\"sounds\", \"plop\"]", a, 11 * SECOND)?
+        s.handle(Deed { kind: DELETE }, a, 11 * SECOND)?
+        assert sound_of(s.plain, "plop").is_null() && s.sound_in_hand() == ""
+
+        for i in 0..s.steps.len() { s.handle(Deed { kind: UNDO }, a, (12 + i) * SECOND)? }
+        assert std.sys.Fs.read_text(path)? == QUIET_ROOM
+    }
+}
+
+test "ears: another tap takes the next one there" {
+    provide { std.sys.Host, Gpu, Window, Ears, std.os.Libc, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("kiln-ears")?
+        defer t.close()?
+        let path = std.path.join(t.path(), "s.json")
+        write_down(path, QUIET_ROOM.replace("\"samples\": 1}", "\"samples\": 1, \"duration\": 4},\n  \"sounds\": [{\"name\": \"wind\", \"make\": \"wind\"}, {\"name\": \"rain\", \"make\": \"rain\", \"at\": 1}]"))?
+        let a = Args { words: ["window", path.clone()] }
+        let s = started(a)?
+        let _ = s.step(1)?
+        s.attend_ears(SECOND)?
+        lane(mut s, a, GRASP_SOUND, 3.0, "", 0.0, SECOND)
+        lane(mut s, a, DROP_SOUND, 3.0, "", 0.0, SECOND)
+        let first = s.sound_in_hand()
+        lane(mut s, a, GRASP_SOUND, 3.0, "", 0.0, 2 * SECOND)
+        lane(mut s, a, DROP_SOUND, 3.0, "", 0.0, 2 * SECOND)
+        let second = s.sound_in_hand()
+        assert !first.is_empty() && !second.is_empty() && first != second
+        // Only one of them is there before the rain begins.
+        lane(mut s, a, GRASP_SOUND, 0.5, "", 0.0, 3 * SECOND)
+        assert s.sound_in_hand() == "wind" && s.steps.len() == 0
+    }
+}

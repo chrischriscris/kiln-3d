@@ -1,0 +1,455 @@
+/// The GPU as a service, and the structs it shares with `native/kernel.slang`.
+namespace kiln
+
+@repr(C)
+@derive(Copy)
+pub struct Tri { v0: math.Vec3, e1: math.Vec3, e2: math.Vec3 }
+
+/// Corner normals, two 16-bit octahedral coordinates each.
+@repr(C)
+@derive(Copy)
+pub struct Normals { n: [u32; 3] }
+
+@repr(C)
+@derive(Copy)
+pub struct Instance {
+    to_object: math.Transform
+    to_world: math.Transform
+    root: u32
+    material: u32
+    object: u32
+    flags: u32
+    /// Added to a triangle's index, gives its place in the paint buffer. Only with `PAINTED`. With `BOXY` and `BARREL` it is how wide the edges are, in metres.
+    paint: u32 = 0
+    /// Added the same way, gives the triangle as it was before the mesh bent. Patterns stay put with it.
+    rest: u32 = 0
+    /// Which instance this is, the same at every moment.
+    seat: u32 = 0
+    /// What it goes pale towards while something else is in focus: the root of a colour in three bytes, red first, and then how far.
+    fade: u32 = 0
+}
+
+pub const SMOOTH: u32 = 1
+/// The surface of a light: lit from the front only, and seen only by bounced light.
+pub const LAMP: u32 = 2
+/// A plane, which gets a metre grid in the solid view.
+pub const FLOOR: u32 = 4
+/// Has texture coordinates and vertex colours.
+pub const PAINTED: u32 = 8
+/// Has holes or see-through parts, so hits need a second look.
+pub const SHEER: u32 = 16
+/// Gets no lines in a drawing.
+pub const UNLINED: u32 = 32
+/// A light that doesn't shine everywhere in front of it. Its material says where, in `kept`.
+pub const BEAM: u32 = 64
+/// A box or a cylinder whose edges look a little round, see `soften` in the kernel.
+pub const BOXY: u32 = 128
+pub const BARREL: u32 = 256
+/// From this bit on, how a copy differs from the others: how light and how warm it is, 8 bits each around 128, or 0 if it doesn't.
+pub const OWN_TINT: u32 = 16
+
+/// Texture coordinates and colours of a triangle's corners.
+@repr(C)
+@derive(Copy)
+pub struct Paint { uv: [f32; 6], tint: [u32; 3] }
+
+/// A texture's place in the buffer that holds all their pixels.
+@repr(C)
+@derive(Copy)
+pub struct Sheet { first: u32, w: u32, h: u32, flags: u32 }
+
+@repr(C)
+@derive(Copy)
+pub struct GpuMaterial {
+    color: math.Vec3
+    roughness: f32
+    emission: math.Vec3
+    metallic: f32
+    transmission: f32
+    ior: f32
+    /// 0 is solid. Above 0, holes where the texture's alpha is lower. Below 0, see-through by alpha times this much.
+    cutoff: f32 = 0.0
+    /// Strength of the normal map.
+    bumps: f32 = 1.0
+    /// See `balance_glass`. What isn't glass has its sheen in the first, plus 1.
+    kept: [f32; 16] = [1.0; 16]
+    /// Colour, roughness and metal, emission, normals. `NOTHING` for none.
+    tex: [u32; 4] = [0xffff_ffff; 4]
+    /// Where its layers start, and how many there are, plus `RELIEF` if any of them has a height.
+    layer: u32 = 0
+    layers: u32 = 0
+    /// What it looks like on average, which is another material, and how blurred a path has to be for that to do, in metres. See
+    /// `add_averages`.
+    plain: u32 = 0
+    widest: f32 = 0.0
+}
+
+pub const RELIEF: u32 = 0x8000_0000
+
+/// One layer of a surface. The kernel says what is in it.
+@repr(C)
+@derive(Copy)
+pub struct GpuLayer {
+    color: math.Vec3 = math.Vec3.ONE
+    amount: f32 = 1.0
+    x: math.Vec3 = math.Vec3.X
+    roughness: f32 = -1.0
+    y: math.Vec3 = math.Vec3.Y
+    metallic: f32 = -1.0
+    z: math.Vec3 = math.Vec3.Z
+    height: f32 = 0.0
+    at: math.Vec3 = math.Vec3.ZERO
+    vary: f32 = 0.0
+    size: math.Vec3 = math.Vec3.ONE
+    gap: f32 = 0.0
+    cover: f32 = 0.5
+    soft: f32 = 0.0
+    warp: f32 = 0.0
+    shift: f32 = 0.5
+    kind: u32 = 0
+    flags: u32 = 0
+    detail: u32 = 4
+    seed: u32 = 0
+    /// Colour, roughness, metal, normals. In a `Scene` these are pictures of the library, for the GPU they are sheets.
+    tex: [u32; 4] = [0xffff_ffff; 4]
+    glow: f32 = 0.0
+    bumps: f32 = 1.0
+    /// How much of it there is on average, by itself. See `share_of`.
+    share: f32 = 1.0
+}
+
+pub const COLORED: u32 = 1
+pub const EACH: u32 = 2
+pub const IN_WORLD: u32 = 4
+pub const AROUND: u32 = 8
+pub const ONCE: u32 = 16
+/// How far left the side of a layer is moved in `flags`.
+pub const SIDES: u32 = 5
+
+/// A piece of the sky, for picking bright ones more often.
+@repr(C)
+@derive(Copy)
+pub struct SkyCell { keep: f32, alias: u32, share: f32 }
+
+/// One emissive triangle and its row in the alias table.
+@repr(C)
+@derive(Copy)
+pub struct LightTri {
+    v0: math.Vec3
+    e1: math.Vec3
+    e2: math.Vec3
+    radiance: math.Vec3
+    keep: f32 = 1.0
+    alias: u32 = 0
+    flags: u32 = 0
+    /// The number of the object that glows, or that of its material and `A_LAMP`.
+    who: u32 = 0
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Params {
+    width: u32
+    height: u32
+    /// Tiles in a row; see `Effort`.
+    across: u32 = 0
+    /// For the bridges to fill in.
+    batch: u32 = 0
+    max_bounces: u32 = 8
+    seed: u32 = 0
+    root: u32 = 0
+    light_count: u32 = 0
+    cam_pos: math.Vec3 = math.Vec3.ZERO
+    lens_radius: f32 = 0.0
+    cam_right: math.Vec3 = math.Vec3.X
+    focus: f32 = 1.0
+    cam_up: math.Vec3 = math.Vec3.Z
+    clamp_indirect: f32 = 0.0
+    cam_fwd: math.Vec3 = math.Vec3.Y
+    light_pdf: f32 = 0.0
+    env_bottom: math.Vec3 = math.Vec3.ZERO
+    sun_pick: f32 = 0.0
+    env_top: math.Vec3 = math.Vec3.ZERO
+    sun_cos_max: f32 = 1.0
+    sun_dir: math.Vec3 = math.Vec3.Z
+    /// Where rays go through a pixel: 0 is anywhere in it, 1 also a little beside it, and 2 always its middle, which is for pictures while things move.
+    tent: u32 = 1
+    sun_radiance: math.Vec3 = math.Vec3.ZERO
+    /// Whether to collect the guides the denoiser needs.
+    guides: u32 = 0
+    /// A sky that is a picture: what to multiply it by, how often lights are looked for there, its sheet, how far it is
+    /// turned, and how many cells it has.
+    sky_tint: math.Vec3 = math.Vec3.ONE
+    sky_pick: f32 = 0.0
+    backdrop: math.Vec3 = math.Vec3.ZERO
+    sky: u32 = 0xffff_ffff
+    sky_turn: f32 = 0.0
+    sky_wide: u32 = 0
+    sky_tall: u32 = 0
+    has_backdrop: u32 = 0
+    /// Without perspective: then `cam_right` and `cam_up` are metres.
+    flat: u32 = 0
+    /// Whether what is behind everything is left out.
+    clear: u32 = 0
+    /// How many pictures `recall` goes back at most.
+    memory: u32 = 0
+    /// For the bridges to fill in: whether more than the camera moved.
+    moved: u32 = 0
+    /// The lamp that quick pictures look at as closely as at the sun, if it matters more: its middle, how large it looks from
+    /// in front, which way it shines, or no way for one that shines all around, and what lights say of who they are, or 0.
+    key: math.Vec3 = math.Vec3.ZERO
+    key_area: f32 = 0.0
+    key_face: math.Vec3 = math.Vec3.ZERO
+    key_who: u32 = 0
+    key_radiance: math.Vec3 = math.Vec3.ZERO
+    /// For the bridges to fill in: at how many places in a pixel the graphics card drew what the camera sees.
+    drawn: u32 = 0
+    /// Fog: its colour, how thick it is per metre, or 0 without any, how far away it starts, in how many metres it thins out
+    /// above the ground, or 0 if it is the same everywhere, and how high that ground is.
+    mist: math.Vec3 = math.Vec3.ZERO
+    mist_amount: f32 = 0.0
+    mist_from: f32 = 0.0
+    mist_high: f32 = 0.0
+    mist_ground: f32 = 0.0
+    /// How much light spills from what is brighter than white, for `develop`.
+    glow: f32 = 0.0
+}
+
+/// A lamp for `Gpu.light`, and the camera its shadows are drawn with. The kernel says what is in it.
+@repr(C)
+@derive(Copy)
+pub struct Bulb {
+    at: math.Vec3
+    kind: u32
+    right: math.Vec3 = math.Vec3.X
+    wide: f32 = 0.0
+    up: math.Vec3 = math.Vec3.Z
+    tall: f32 = 0.0
+    face: math.Vec3 = math.Vec3.ZERO
+    area: f32 = 0.0
+    light: math.Vec3
+    side: u32 = 0
+    shade_right: math.Vec3 = math.Vec3.X
+    soft: f32 = 1.0
+    shade_up: math.Vec3 = math.Vec3.Z
+    near: f32 = 1.0e-6
+    shade_fwd: math.Vec3 = math.Vec3.Y
+    tile: u32 = 0
+    edge: f32 = -2.0
+    full: f32 = -1.0
+    /// Where in the list there is a finer picture of the shadows close to what one looks at, or `FINER` for such a picture itself.
+    closer: u32 = 0
+}
+pub const FINER: u32 = 1 << 31
+
+/// What to draw with. The kernel says what is in it, and the bridge fills in the bands.
+@repr(C)
+@derive(Copy)
+pub struct Drawing {
+    width: u32
+    height: u32
+    top: u32 = 0
+    rows: u32 = 0
+    first: u32 = 0
+    traced: u32 = 0
+    side: u32 = 4
+    shading: u32 = 0
+    key: math.Vec3 = math.Vec3.Z
+    here: u32 = 0
+    shade: math.Vec3 = math.Vec3.ONE
+    steps: u32 = 2
+    paper: math.Vec3 = math.Vec3.ONE
+    pattern: u32 = 0
+    ink: math.Vec3 = math.Vec3.ZERO
+    own: u32 = 0
+    line: f32 = 0.0
+    inner: f32 = 0.0
+    wobble: f32 = 0.0
+    coarse: f32 = 8.0
+    seed: u32 = 0
+    shine: u32 = 0
+    foot: f32 = 0.0
+    gain: f32 = 1.0
+    /// Whether lines fade out at their edges, for when a pixel is a single cell.
+    soft: u32 = 0
+    spare0: u32 = 0
+    spare1: u32 = 0
+    spare2: u32 = 0
+}
+
+/// What `develop` does: AgX, leaving out what is behind everything, lines on top, and pixels that are there or not.
+pub const WITH_AGX: u32 = 1
+pub const WITH_HOLES: u32 = 2
+pub const WITH_LINES: u32 = 4
+pub const WITH_HARD_EDGES: u32 = 8
+pub const WITH_ACES: u32 = 32
+/// Where contrast, saturation and vignette start, with 8 bits for each.
+pub const FINISH: u32 = 8
+
+/// What the centre of a pixel sees. `object` is `NOTHING` for the background.
+@repr(C)
+@derive(Copy)
+pub struct First {
+    p: math.Vec3 = math.Vec3.ZERO
+    object: u32 = 0
+    n: math.Vec3 = math.Vec3.ZERO
+    /// Whether it is seen from behind, and above that bit the seat of the instance.
+    back: u32 = 0
+}
+
+/// A path of `account`: a pixel, and which of its samples.
+@repr(C)
+@derive(Copy)
+pub struct Pick { pixel: u32, n: u32 }
+
+/// Some light that a path found: who gave it, and what it came off last on its way to the eye. The kernel says what `kind` means.
+@repr(C)
+@derive(Copy)
+pub struct Glint {
+    light: math.Vec3 = math.Vec3.ZERO
+    who: u32 = 0
+    by: u32 = 0
+    kind: u32 = 0
+}
+
+/// Who gives light, if it isn't an object.
+pub const THE_SUN: u32 = 0xffff_fffe
+pub const THE_SKY: u32 = 0xffff_fffd
+pub const BEHIND: u32 = 0xffff_fffc
+/// One of the scene's lamps, with the number of its material.
+pub const A_LAMP: u32 = 0x8000_0000
+
+/// Textures, vertex colours or holes.
+pub const WITH_PAINT: u32 = 1
+/// Surfaces made of layers, or a sky that is a picture.
+pub const WITH_LAYERS: u32 = 2
+
+/// Ways to smooth: Kiln's own, and Intel's in a hurry, or as well as it can for one of many pictures and
+/// for a single one, which only differ in time and memory.
+pub const OWN_WAY: u32 = 0
+pub const QUICK_LOOK: u32 = 1
+pub const FILM_FRAME: u32 = 2
+pub const BEST: u32 = 3
+
+pub const NOTHING: u32 = 0xffff_ffff
+
+pub struct GpuError { message: str }
+
+/// Runs the kernels: `native/metal.m` on a Mac, `native/vulkan.c` elsewhere. Any thread may call it, but only one at a time.
+pub shareable extern service Gpu {
+    /// Starts opening it while something else goes on, such as reading the scene. `open` waits for that.
+    fn ready() = "kiln_gpu_ready"
+    fn open(mut err: [u8]) -> i32 = "kiln_gpu_open"
+    fn name(mut out: [u8]) = "kiln_gpu_name"
+    fn driver(mut out: [u8]) = "kiln_gpu_driver"
+    /// What the device is and has: `PROCESSOR` and so on.
+    fn traits() -> u32 = "kiln_gpu_traits"
+    /// Faster ways that it can take: `SLIM_KERNELS` and so on.
+    fn shortcuts() -> u32 = "kiln_gpu_shortcuts"
+    /// Takes these ones and no others. Whatever was uploaded may be gone.
+    fn take_shortcuts(which: u32) = "kiln_gpu_use"
+    /// Whether `samples` can do with a single tree, see `flat.blood`.
+    fn takes_one_tree() -> u32 = "kiln_gpu_one_tree"
+    fn upload_nodes(first: u64, data: [Node]) -> i32 = "kiln_gpu_upload_nodes"
+    fn upload_tris(first: u64, data: [Tri]) -> i32 = "kiln_gpu_upload_tris"
+    fn upload_normals(first: u64, data: [Normals]) -> i32 = "kiln_gpu_upload_normals"
+    fn upload_paints(first: u64, data: [Paint]) -> i32 = "kiln_gpu_upload_paints"
+    fn upload_sheets(data: [Sheet]) -> i32 = "kiln_gpu_upload_sheets"
+    /// Appends pixels, four bytes each.
+    fn upload_texels(first: u64, data: [u8]) -> i32 = "kiln_gpu_upload_texels"
+    /// Shows the moment of a video there, `w` by `h` pixels. `anew` is 1 the first time.
+    fn play(path: [u8], moment: f64, first: u64, w: u32, h: u32, anew: u32, mut err: [u8]) -> i32 = "kiln_gpu_play"
+    fn upload_instances(data: [Instance]) -> i32 = "kiln_gpu_upload_instances"
+    /// The triangles of each of those: the first one, and how many. None for what the camera doesn't see.
+    fn upload_runs(data: [u32]) -> i32 = "kiln_gpu_upload_runs"
+    /// The corners of the box around each of them.
+    fn upload_spans(data: [f32]) -> i32 = "kiln_gpu_upload_spans"
+    fn upload_materials(data: [GpuMaterial]) -> i32 = "kiln_gpu_upload_materials"
+    fn upload_lights(data: [LightTri]) -> i32 = "kiln_gpu_upload_lights"
+    fn upload_layers(data: [GpuLayer]) -> i32 = "kiln_gpu_upload_layers"
+    fn upload_sky(data: [SkyCell]) -> i32 = "kiln_gpu_upload_sky"
+    /// Says what the scene has: `WITH_PAINT` and `WITH_LAYERS`. Scenes without them trace faster.
+    fn needs(what: u32) -> i32 = "kiln_gpu_needs"
+    fn begin(width: u32, height: u32) -> i32 = "kiln_gpu_begin"
+    /// Traces units of work and adds them up on the film. Says how many rays each took.
+    fn samples(p: Params, units: [Unit], mut rays: [u32], mut err: [u8]) -> i32 = "kiln_gpu_samples"
+    /// Says how many samples each tile has. Comes before `denoise` and `develop`.
+    fn count(samples: [u32]) -> i32 = "kiln_gpu_count"
+    /// Sums of samples: light, and the brightness of odd ones. After `denoise`, the smooth picture instead: averages, and how far off they may be, squared.
+    /// After `sharpen`, a picture as small as that of the light.
+    fn film(mut out: [f32]) = "kiln_gpu_film"
+    /// Get the denoiser ready while tracing so many samples. Release it even if tracing fails.
+    fn warm(how: u32, samples: u32) = "kiln_gpu_warm"
+    fn cool() = "kiln_gpu_cool"
+    fn start_over() = "kiln_gpu_start_over"
+    /// `how` is `OWN_WAY` and so on. Gives 1 if Intel's denoiser did it, and 0 if Kiln's own did, which also steps in for the other.
+    fn denoise(how: u32, mut err: [u8]) -> i32 = "kiln_gpu_denoise"
+    /// Says where Intel's denoiser is, before `shortcuts`. It is opened when the first picture needs it.
+    fn denoiser(path: [u8]) = "kiln_gpu_denoiser"
+    /// Why that one isn't at work although it is there, or nothing.
+    fn trouble(mut out: [u8]) = "kiln_gpu_trouble"
+    /// For pictures that come one after another. Finds light and smooths it, with one sample for each pixel at most: where enough is known, only every other one gets new light. It goes on with the light of those before, as far as they
+    /// showed the same places. `was` is the camera of the last one, or nothing, and `placed` where each instance stood
+    /// then, or nothing if only the camera moved. Without `memory` it knows only this one, and none goes on with it.
+    fn recall(p: Params, was: [Params], placed: [math.Transform], mut err: [u8]) -> i32 = "kiln_gpu_recall"
+    /// Comes after `recall`: puts its light on what a larger picture of the same view shows, with smooth edges. That one
+    /// is on the film then.
+    fn sharpen(p: Params, mut err: [u8]) -> i32 = "kiln_gpu_sharpen"
+    /// Keeps what is on the film, a picture of all that is around some place, for `light`.
+    fn surround(mut err: [u8]) -> i32 = "kiln_gpu_surround"
+    /// Makes a picture without any rays: shadows and reflections are looked up.
+    fn light(p: Params, bulbs: [Bulb], mut err: [u8]) -> i32 = "kiln_gpu_light"
+    /// For films. Looks at what moved since the frame before. `was` is the camera it had, or nothing if this is the first
+    /// one, and `placed` where each instance stood. Comes after `begin`. Gives 1 if there is nothing to `steady` this film
+    /// with, or something better.
+    fn follow(p: Params, was: [Params], placed: [math.Transform], mut err: [u8]) -> i32 = "kiln_gpu_follow"
+    /// Like `denoise`, but with what earlier frames found. Every frame needs its own seed, and `gain` as for `develop`.
+    fn steady(gain: f32, mut err: [u8]) -> i32 = "kiln_gpu_steady"
+    /// The film as RGBA8 pixels: times `gain`, as sRGB, and what else `how` says: `WITH_AGX` and so on.
+    /// `glow` is how much light spills from what is brighter than white.
+    fn develop(gain: f32, how: u32, glow: f32, mut out: [u8], mut err: [u8]) -> i32 = "kiln_gpu_develop"
+    /// Like `develop`, but gives a number for `collect` right away, so that the next picture can be prepared meanwhile. At most six at once, first come
+    /// first served. `small` is the camera for what it shows.
+    fn develop_soon(gain: f32, how: u32, small: Params, mut err: [u8]) -> i32 = "kiln_gpu_develop_soon"
+    /// Waits for that picture, and says what each pixel of the small one shows.
+    fn collect(number: u32, mut out: [u8], mut first: [First], mut err: [u8]) -> i32 = "kiln_gpu_collect"
+    /// Like `collect`, but leaves the pixels where they are, for `press` and `Movie.frame_from`. That is until `develop_soon` has made six more.
+    fn meet(number: u32, mut first: [First], mut err: [u8]) -> i32 = "kiln_gpu_meet"
+    /// Lays a stamp over a picture that `meet` left there.
+    fn press(number: u32, stamp: [u8], x: u32, y: u32, wide: u32, tall: u32, across: u32, much: f32) = "kiln_gpu_press"
+    /// Draws lines, and unless the light is real also fills the film. `hard` gives every pixel one colour of one thing.
+    fn draw(p: Params, how: Drawing, hard: u32, mut err: [u8]) -> i32 = "kiln_gpu_draw"
+    /// Fills the film with one sample of the solid view.
+    fn solid(p: Params, mut err: [u8]) -> i32 = "kiln_gpu_solid"
+    /// Says what `first_hit` will be asked once the picture is done, so that nobody waits for it. The scene has to stay as it is.
+    fn ask(p: Params) = "kiln_gpu_ask"
+    fn first_hit(p: Params, mut out: [First], mut err: [u8]) -> i32 = "kiln_gpu_first_hit"
+    /// Follows `batch` paths of `picks` and says where their light comes from, in `across` shares for each. The last one
+    /// of each path has kind 0.
+    fn account(p: Params, picks: [Pick], mut out: [Glint], mut err: [u8]) -> i32 = "kiln_gpu_account"
+}
+
+/// Writes films: with Apple's hardware encoder on a Mac, with the `ffmpeg` program elsewhere.
+pub extern service Movie {
+    fn open(path: [u8], width: u32, height: u32, fps: f64, mut err: [u8]) -> i32 = "kiln_movie_open"
+    fn frame(pixels: [u8], mut err: [u8]) -> i32 = "kiln_movie_frame"
+    /// The same with a picture that `Gpu.meet` left where it was.
+    fn frame_from(number: u32, mut err: [u8]) -> i32 = "kiln_movie_frame_from"
+    /// Goes on in another file, or in none if there is no name for it, without waiting until the last one is there.
+    fn turn(path: [u8], width: u32, height: u32, fps: f64, mut err: [u8]) -> i32 = "kiln_movie_turn"
+    fn close(mut err: [u8]) -> i32 = "kiln_movie_close"
+    /// Makes one film of several, given one name to a line, without encoding anything again.
+    fn join(parts: [u8], out: [u8], mut err: [u8]) -> i32 = "kiln_movie_join"
+    /// What a film shows at a moment. Only on a Mac.
+    fn glimpse(path: [u8], moment: f64, width: u32, height: u32, mut pixels: [u8], mut err: [u8]) -> i32 = "kiln_movie_glimpse"
+    /// Gives a film its sound, a .wav that is just as long, without encoding the pictures again.
+    fn sound(video: [u8], wav: [u8], out: [u8], mut err: [u8]) -> i32 = "kiln_movie_sound"
+}
+
+/// Reads sounds out of files: with what the system has on a Mac, with the `ffmpeg` program elsewhere.
+pub shareable extern service Ears {
+    /// At most `most` seconds from `from_` on, with 48000 moments in each and two channels. Gives how many moments there are.
+    fn open(path: [u8], from_: f64, most: f64, mut err: [u8]) -> i64 = "kiln_sound_open"
+    /// Two numbers for each moment, and then it is closed.
+    fn take(mut out: [f32]) = "kiln_sound_take"
+}

@@ -1,0 +1,504 @@
+/// Open sea. Its waves are a sum of many plain ones, as many of each length and direction as the wind makes on real seas (JONSWAP), so
+/// it looks the same at a moment however one gets there. Long ones move a mesh that is finest where the camera looks and goes on
+/// to the horizon. Short ones are a picture of slopes that repeats, and move only the mesh close by.
+namespace kiln
+
+@derive(Copy)
+pub struct Complex { re: f32 = 0.0, im: f32 = 0.0 }
+
+const GRAVITY: f32 = 9.81
+/// Waves longer than this, by their number per metre times 2 pi, are in the first patch, and the others in the second.
+const PARTING: f32 = 0.8
+/// How large the patches are in metres, and how many samples they have along a side.
+const WIDE: f32 = 1000.0
+const WIDE_CELLS: u64 = 512
+const NEAR: f32 = 61.0
+const NEAR_CELLS: u64 = 1024
+/// How many samples along a side foam goes by in each, how many moments back it looks, and how far those are apart in seconds.
+const WIDE_FOAM: u64 = 256
+const NEAR_FOAM: u64 = 512
+const FOAM_LOOKS: u64 = 8
+const FOAM_STEP: f32 = 0.22
+/// How much flatter water seems for each second since it folded.
+const FOAM_FADES: f32 = 0.16
+/// How many points the mesh has around the camera, and how many from there to the horizon.
+const SPOKES: u64 = 560
+const RINGS: u64 = 420
+const LACE_CELLS: u64 = 1024
+
+/// A square of waves that fits onto itself.
+pub struct Patch2 {
+    side: f32
+    cells: u64
+    /// How tall the wave of each number is and where it starts, and how fast it goes on.
+    waves: Vec<Complex>
+    speeds: Vec<f32>
+}
+
+pub struct Sea {
+    wide: Patch2
+    near: Patch2
+    chop: f32
+    foam: f32
+    /// From trough to crest of the higher waves, in metres.
+    height: f32
+}
+
+/// Where one looks at it from: the moment, the camera over the water, which way that looks and how wide half of its view is.
+@derive(Copy)
+pub struct Lookout { time: f32 = 0.0, x: f32 = 0.0, y: f32 = 0.0, up: f32 = 3.0, turn: f32 = 0.0, half: f32 = 0.6 }
+
+pub fn Lookout.packed(l: Lookout) -> Vec<f32> { [l.time, l.x, l.y, l.up, l.turn, l.half] }
+pub fn lookout_of(s: [f32]) -> Lookout { Lookout { time: s[0], x: s[1], y: s[2], up: s[3], turn: s[4], half: s[5] } }
+
+/// The sea at a moment: the corners of the mesh, and the pictures that go on it.
+pub struct Swell { verts: Vec<math.Vec3>, normals: Vec<math.Vec3>, uv: Vec<(f32, f32)>, tint: Vec<u32>, slopes: Vec<u8> = [], folds: Vec<u8> = [] }
+
+/// Runs through the numbers of a wave, half of which go the other way.
+@inline(always)
+priv fn number_of(i: u64, cells: u64, side: f32) -> f32 { (if i < cells / 2 { i.to_f32() } else { i.to_f32() - cells.to_f32() }) * std.f32.TAU / side }
+
+priv fn strewn(seed: u32, a: u32, b: u32, c: u32) -> f32 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for x in [seed, a, b, c] {
+        h = ((h ^ x.to_u64()) & 0xffff_ffff) * 0x9e37_79b1 ^ (h >> 29)
+        h = ((h ^ (h >> 15)) & 0xffff_ffff) * 0x85eb_ca77 ^ (h >> 32)
+    }
+    ((h >> 7) & 0xff_ffff).to_f32() / 16_777_216.0
+}
+
+/// How the energy of the waves is spread, by how fast they swing: JONSWAP, for a wind that has blown over `FETCH` metres of water.
+priv struct Weather { wind: f32, peak: f32, alpha: f32 }
+const FETCH: f32 = 200_000.0
+
+priv fn weather(wind: f32) -> Weather {
+    let u = std.f32.max(wind, 0.5)
+    Weather { wind: u, peak: 22.0 * std.f32.pow(GRAVITY * GRAVITY / (u * FETCH), 1.0 / 3.0), alpha: 0.076 * std.f32.pow(u * u / (FETCH * GRAVITY), 0.22) }
+}
+
+priv fn Weather.energy(w: Weather, swing: f32) -> f32 {
+    let wide: f32 = if swing <= w.peak { 0.07 } else { 0.09 }
+    let off = (swing - w.peak) / (wide * w.peak)
+    let q = w.peak / swing
+    w.alpha * GRAVITY * GRAVITY / std.f32.pow(swing, 5.0) * std.f32.exp(-1.25 * q * q * q * q) * std.f32.pow(3.3, std.f32.exp(-0.5 * off * off))
+}
+
+/// How closely waves of a kind keep to the wind (Mitsuyasu).
+priv fn Weather.narrow(w: Weather, swing: f32) -> f32 {
+    let most = 11.5 * std.f32.pow(w.peak * w.wind / GRAVITY, -2.5)
+    std.f32.clamp(most * std.f32.pow(swing / w.peak, if swing <= w.peak { 5.0 } else { -2.5 }), 0.6, 40.0)
+}
+
+/// The higher waves of a wind, from trough to crest: four times how far the water is from level on average.
+priv fn Weather.height(w: Weather) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0u64..4000 { sum += w.energy(w.peak * 0.3 + i.to_f32() * 0.005) * 0.005 }
+    4.0 * std.f32.sqrt(sum)
+}
+
+/// Cosines to powers from 0.6 to 40, one of which makes all directions add up to 1.
+priv fn whole_circle(power: f32) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0u64..64 { sum += std.f32.pow(std.f32.cos((i.to_f32() + 0.5) / 64.0 * std.f32.PI * 0.5), 2.0 * power) }
+    sum / 64.0 * std.f32.TAU
+}
+
+priv fn patch_of(w: Weather, side: f32, cells: u64, from: f32, to: f32, toward: f32, size: f32, seed: u32) -> Patch2 needs { std.tasks.Tasks } {
+    let circles: Vec<f32> = [whole_circle(0.6 + i.to_f32() * 0.1) for i in 0u64..400]
+    let step = std.f32.TAU / side
+    let rows: Vec<u64> = [i for i in 0..cells]
+    let made = std.tasks.par_map(rows) { j =>
+        let row: Vec<(Complex, f32)> = Vec.with_capacity<(Complex, f32)>(cells)
+        for i in 0..cells {
+            let kx = number_of(i, cells, side)
+            let ky = number_of(j, cells, side)
+            let k = std.f32.sqrt(kx * kx + ky * ky)
+            if k < from || k >= to || i == cells / 2 || j == cells / 2 || k == 0.0 {
+                row.push((Complex {}, 0.0))
+                continue
+            }
+            let swing = std.f32.sqrt(GRAVITY * k)
+            let power = w.narrow(swing)
+            let away = std.f32.atan2(ky, kx) - toward
+            let circle = circles[std.num.min(((power - 0.6) * 10.0).to_u64(), 399)]
+            let spread = std.f32.pow(std.f32.cos(away * 0.5).abs(), 2.0 * power) / circle
+            // From how much there is for each swing to how much there is for each wave of the patch.
+            let much = w.energy(swing) * spread * (0.5 * GRAVITY / swing) / k * step * step
+            let tall = 0.5 * std.f32.sqrt(much) * size
+            let a = std.f32.max(strewn(seed, i.to_u32(), j.to_u32(), 1), 1.0e-7)
+            let r = std.f32.sqrt(-2.0 * std.f32.ln(a)) * tall
+            let (s, c) = std.f32.sin_cos(strewn(seed, i.to_u32(), j.to_u32(), 2) * std.f32.TAU)
+            row.push((Complex { re: r * c, im: r * s }, swing))
+        }
+        row
+    }
+    let waves: Vec<Complex> = Vec.with_capacity<Complex>(cells * cells)
+    let speeds: Vec<f32> = Vec.with_capacity<f32>(cells * cells)
+    for r in made { for x in r {
+        waves.push(x.0)
+        speeds.push(x.1)
+    } }
+    Patch2 { side, cells, waves: move waves, speeds: move speeds }
+}
+
+/// `wind` in metres a second, `toward` in radians from +x, and `height` of the waves if it isn't the wind's.
+pub fn sea_of(wind: f32, toward: f32, height: Option<f32>, chop: f32, foam: f32, seed: u32) -> Sea needs { std.tasks.Tasks } {
+    let w = weather(wind)
+    let usual = w.height()
+    let size = if height is .Some(h) { h / std.f32.max(usual, 1.0e-6) } else { 1.0 }
+    Sea {
+        wide: patch_of(w, WIDE, WIDE_CELLS, 0.0, PARTING, toward, size, seed * 2 + 1)
+        near: patch_of(w, NEAR, NEAR_CELLS, PARTING, 1.0e9, toward, size, seed * 2 + 2)
+        chop, foam, height: usual * size
+    }
+}
+
+/// What a wave turns into when it is asked for something other than its height.
+@derive(Copy, Eq)
+priv enum Ask { Up, X, Y, SlopeX, SlopeY, Xx, Yy, Xy }
+
+@inline(always)
+priv fn wave_answer(what: Ask, h: Complex, kx: f32, ky: f32, k: f32) -> Complex {
+    match what {
+        .Up => h,
+        .X => Complex { re: -h.im * kx / k, im: h.re * kx / k },
+        .Y => Complex { re: -h.im * ky / k, im: h.re * ky / k },
+        .SlopeX => Complex { re: -h.im * kx, im: h.re * kx },
+        .SlopeY => Complex { re: -h.im * ky, im: h.re * ky },
+        .Xx => Complex { re: -h.re * kx * kx / k, im: -h.im * kx * kx / k },
+        .Yy => Complex { re: -h.re * ky * ky / k, im: -h.im * ky * ky / k },
+        .Xy => Complex { re: -h.re * kx * ky / k, im: -h.im * kx * ky / k },
+    }
+}
+
+/// The waves of a patch at a moment, before anyone adds them up. With fewer `cells` than it has, without its shortest ones.
+pub fn Patch2.now(p: Patch2, time: f32, cells: u64) -> Vec<Complex> {
+    let out: Vec<Complex> = Vec.with_capacity<Complex>(cells * cells)
+    for j in 0..cells {
+        let row = if j < cells / 2 { j } else { j + p.cells - cells }
+        let other_row = (p.cells - row) % p.cells
+        for i in 0..cells {
+            let col = if i < cells / 2 { i } else { i + p.cells - cells }
+            let swing = p.speeds[row * p.cells + col]
+            if swing == 0.0 || i == cells / 2 || j == cells / 2 {
+                out.push(Complex {})
+                continue
+            }
+            let x = p.waves[row * p.cells + col]
+            let y = p.waves[other_row * p.cells + (p.cells - col) % p.cells]
+            let (s, c) = std.f32.sin_cos(swing * time)
+            // One that comes and one that goes.
+            out.push(Complex { re: x.re * c + x.im * s + y.re * c + y.im * s, im: x.im * c - x.re * s - y.im * c + y.re * s })
+        }
+    }
+    move out
+}
+
+/// Two answers for all places of a patch, as the two halves of each number.
+priv fn added(waves: [Complex], side: f32, cells: u64, a: Ask, b: Ask) -> Vec<Complex> {
+    let out: Vec<Complex> = Vec.with_capacity<Complex>(cells * cells)
+    for j in 0..cells {
+        let ky = number_of(j, cells, side)
+        for i in 0..cells {
+            let h = waves[j * cells + i]
+            if h.re == 0.0 && h.im == 0.0 {
+                out.push(h)
+                continue
+            }
+            let kx = number_of(i, cells, side)
+            let k = std.f32.sqrt(kx * kx + ky * ky)
+            let u = wave_answer(a, h, kx, ky, k)
+            let v = wave_answer(b, h, kx, ky, k)
+            out.push(Complex { re: u.re - v.im, im: u.im + v.re })
+        }
+    }
+    add_up(mut out, cells)
+    move out
+}
+
+/// Adds up the waves for every place (a fast Fourier transform in both directions).
+priv fn add_up(mut all: Vec<Complex>, n: u64) {
+    let turns: Vec<Complex> = []
+    for i in 0..n / 2 {
+        let (s, c) = std.f32.sin_cos(std.f32.TAU * i.to_f32() / n.to_f32())
+        turns.push(Complex { re: c, im: s })
+    }
+    for _ in 0u64..2 {
+        for j in 0..n { ripple(mut all[j * n..(j + 1) * n], turns) }
+        // The other direction is the same with rows and columns swapped, in squares that stay in the cache.
+        let y: u64 = 0
+        while y < n {
+            let x = y
+            while x < n {
+                for j in y..y + 32 {
+                    let i = if x == y { j + 1 } else { x }
+                    while i < x + 32 {
+                        let k = all[j * n + i]
+                        all[j * n + i] = all[i * n + j]
+                        all[i * n + j] = k
+                        i += 1
+                    }
+                }
+                x += 32
+            }
+            y += 32
+        }
+    }
+}
+
+priv fn ripple(mut row: [Complex], turns: [Complex]) {
+    let n = row.len()
+    let j: u64 = 0
+    for i in 1..n {
+        let bit = n >> 1
+        while j & bit != 0 {
+            j ^= bit
+            bit >>= 1
+        }
+        j |= bit
+        if i < j {
+            let x = row[i]
+            row[i] = row[j]
+            row[j] = x
+        }
+    }
+    let half: u64 = 1
+    while half < n {
+        let skip = n / (2 * half)
+        let from: u64 = 0
+        while from < n {
+            for k in 0..half {
+                let t = turns[k * skip]
+                let b = row[from + k + half]
+                let x = Complex { re: b.re * t.re - b.im * t.im, im: b.re * t.im + b.im * t.re }
+                let a = row[from + k]
+                row[from + k] = Complex { re: a.re + x.re, im: a.im + x.im }
+                row[from + k + half] = Complex { re: a.re - x.re, im: a.im - x.im }
+            }
+            from += 2 * half
+        }
+        half *= 2
+    }
+}
+
+/// Waves of one patch to add up: two answers, some time ago.
+@derive(Copy)
+priv struct Sum { wide: bool, a: Ask, b: Ask, cells: u64, from: u64 }
+
+/// How much water has been pushed together at each place, now or lately: 0 where it is level, and -1 where it folds over. `all` has the
+/// three ways it is pushed for each of the moments.
+priv fn folds(all: [Vec<Complex>], chop: f32) -> Vec<f32> {
+    let out = Vec.filled(all[0].len(), 1.0f32)
+    for i in 0..all.len() / 2 {
+        let a = all[i * 2][..]
+        let b = all[i * 2 + 1][..]
+        let faded = i.to_f32() * FOAM_STEP * FOAM_FADES - 1.0
+        for k in 0..out.len() { out[k] = std.f32.min(out[k], (1.0 + a[k].re * chop) * (1.0 + a[k].im * chop) - b[k].re * b[k].re * chop * chop + faded) }
+    }
+    move out
+}
+
+/// How much of each of four neighbours a place between the middle two takes, for a curve through all of them.
+@inline(always)
+priv fn curve(t: f32) -> [f32; 4] {
+    [((-0.5 * t + 1.0) * t - 0.5) * t, (1.5 * t - 2.5) * t * t + 1.0, ((-1.5 * t + 2.0) * t + 0.5) * t, (0.5 * t - 0.5) * t * t]
+}
+
+/// Where a place is among the samples of a patch: the first of the four, and how much each takes.
+@derive(Copy)
+priv struct Nook { x: u64, y: u64, wx: [f32; 4], wy: [f32; 4], cells: u64 }
+priv fn nook(x: f32, y: f32, side: f32, cells: u64) -> Nook {
+    let n = cells.to_f32()
+    let (u, v) = (x / side, y / side)
+    let (a, b) = ((u - std.f32.floor(u)) * n, (v - std.f32.floor(v)) * n)
+    let (i, j) = (std.f32.floor(a), std.f32.floor(b))
+    Nook { x: i.to_u64() + cells - 1, y: j.to_u64() + cells - 1, wx: curve(a - i), wy: curve(b - j), cells }
+}
+@inline(always)
+priv fn Nook.of(k: Nook, all: [Complex]) -> (f32, f32) {
+    let (re, im) = (0.0f32, 0.0f32)
+    for j in 0u64..4 {
+        let row = ((k.y + j) % k.cells) * k.cells
+        for i in 0u64..4 {
+            let c = all[row + (k.x + i) % k.cells]
+            let w = k.wx[i] * k.wy[j]
+            re += c.re * w
+            im += c.im * w
+        }
+    }
+    (re, im)
+}
+priv fn Nook.of_one(k: Nook, all: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for j in 0u64..4 { for i in 0u64..4 { sum += all[((k.y + j) % k.cells) * k.cells + (k.x + i) % k.cells] * k.wx[i] * k.wy[j] } }
+    sum
+}
+
+/// From 0 at `a` to 1 at `b`.
+@inline(always)
+priv fn rising(a: f32, b: f32, x: f32) -> f32 {
+    let t = std.f32.clamp((x - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+@inline(always)
+priv fn as_byte(x: f32) -> u8 { std.f32.clamp(x * 255.0 + 0.5, 0.0, 255.0).to_u8() }
+
+/// Where a corner of the mesh is while the water is level. Three quarters of the spokes are in view.
+priv fn resting(l: Lookout, ring: u64, spoke: u64) -> (f32, f32, f32) {
+    let u = spoke.to_f32() / SPOKES.to_f32() * 2.0 - 1.0
+    let a = u.abs()
+    let turn = if a < 0.75 { a / 0.75 * l.half } else { l.half + (a - 0.75) / 0.25 * (std.f32.PI - l.half) }
+    let (s, c) = std.f32.sin_cos(l.turn + if u < 0.0 { -turn } else { turn })
+    let first = std.f32.max(l.up * 0.3, 0.2)
+    let last = std.f32.max(l.up * 2000.0, 15_000.0)
+    let r = if ring == 0 { 0.0 } else { first * std.f32.pow(last / first, (ring - 1).to_f32() / (RINGS - 1).to_f32()) }
+    (l.x + r * c, l.y + r * s, r)
+}
+
+/// The triangles between the corners, which are always the same.
+pub fn sea_net() -> Vec<Corners> {
+    let out: Vec<Corners> = Vec.with_capacity<Corners>(RINGS * SPOKES * 2)
+    for i in 0..RINGS { for k in 0..SPOKES {
+        let a = (i * SPOKES + k).to_u32()
+        let b = (i * SPOKES + (k + 1) % SPOKES).to_u32()
+        let up = SPOKES.to_u32()
+        out.push(Corners { a, b: a + up, c: b + up })
+        if i > 0 { out.push(Corners { a, b: b + up, c: b }) }
+    } }
+    move out
+}
+
+/// The sea at a moment, as it is seen from `l`.
+pub fn Sea.at(s: Sea, l: Lookout) -> Swell needs { std.tasks.Tasks } {
+    // The largest first, so that no core is left with one of them at the end.
+    let moments: Vec<(bool, u64, f32)> = [(false, NEAR_CELLS, 0.0), (true, WIDE_CELLS, 0.0)]
+    let jobs: Vec<Sum> = []
+    for wide in [false, true] { for q in [(Ask.Up, Ask.X), (Ask.Y, Ask.SlopeX), (Ask.SlopeY, Ask.Xx), (Ask.Yy, Ask.Xy)] { jobs.push(Sum { wide, a: q.0, b: q.1, cells: if wide { WIDE_CELLS } else { NEAR_CELLS }, from: if wide { 1 } else { 0 } }) } }
+    for wide in [false, true] { for i in 0..FOAM_LOOKS {
+        let cells = if wide { WIDE_FOAM } else { NEAR_FOAM }
+        for q in [(Ask.Xx, Ask.Yy), (Ask.Xy, Ask.Xy)] { jobs.push(Sum { wide, a: q.0, b: q.1, cells, from: moments.len() }) }
+        moments.push((wide, cells, i.to_f32() * FOAM_STEP))
+    } }
+    let waves = std.tasks.par_map_dynamic(moments, 1) { m => (if m.0 { s.wide } else { s.near }).now(l.time - m.2, m.1) }
+    let f = std.tasks.par_map_dynamic(jobs, 1) { j => added(waves[j.from], if j.wide { WIDE } else { NEAR }, j.cells, j.a, j.b) }
+    let near_folds = folds(f[8..8 + 2 * FOAM_LOOKS], s.chop)
+    let wide_folds = folds(f[8 + 2 * FOAM_LOOKS..], s.chop)
+    let c = s.chop
+    let rings: Vec<u64> = [i for i in 0..RINGS + 1]
+    let made = std.tasks.par_map_dynamic(rings, 8) { ring =>
+        let row: Vec<(math.Vec3, math.Vec3, (f32, f32), u32)> = Vec.with_capacity<(math.Vec3, math.Vec3, (f32, f32), u32)>(SPOKES)
+        for k in 0..SPOKES {
+            let (x, y, r) = resting(l, ring, k)
+            let n = nook(x, y, WIDE, WIDE_CELLS)
+            let (up, dx) = n.of(f[4])
+            let (dy, sx) = n.of(f[5])
+            let (sy, xx) = n.of(f[6])
+            let (yy, xy) = n.of(f[7])
+            // What the mesh is too coarse for is left out of it bit by bit, so that nothing jumps when the camera moves.
+            let far = 1.0 - rising(2500.0, 9000.0, r)
+            let p = v3(x + dx * c * far, y + dy * c * far, up * far)
+            let close = 1.0 - rising(40.0, 160.0, r)
+            if close > 0.0 {
+                let q = nook(x, y, NEAR, NEAR_CELLS)
+                let (up, dx) = q.of(f[0])
+                let (dy, _) = q.of(f[1])
+                p = p.add(v3(dx * c, dy * c, up).scale(close))
+            }
+            let normal = v3(1.0 + xx * c, xy * c, sx).cross(v3(xy * c, 1.0 + yy * c, sy)).normalize_or_zero()
+            let fold = nook(x, y, WIDE, WIDE_FOAM).of_one(wide_folds)
+            // Light comes through the thin tops of waves, and not out of the troughs.
+            let thin = 0.45 + 0.55 * rising(-0.25, 0.75, up / std.f32.max(s.height, 0.05))
+            let shade = as_byte(thin).to_u32()
+            // 0 is where foam starts in the kernel, given how much of it there should be.
+            let press = as_byte((fold + 0.4 - 0.25 * s.foam + (if s.foam <= 0.0 { 1.0 } else { 0.0 })) * 0.5 + 0.5).to_u32()
+            row.push((p, if normal.z > 0.05 { normal } else { math.Vec3.Z }, (x / NEAR + 0.5 / NEAR_CELLS.to_f32(), y / NEAR + 0.5 / NEAR_CELLS.to_f32()), shade | (shade << 8) | (shade << 16) | (press << 24)))
+        }
+        row
+    }
+    let out = Swell { verts: Vec.with_capacity<math.Vec3>((RINGS + 1) * SPOKES), normals: Vec.with_capacity<math.Vec3>((RINGS + 1) * SPOKES), uv: Vec.with_capacity<(f32, f32)>((RINGS + 1) * SPOKES), tint: Vec.with_capacity<u32>((RINGS + 1) * SPOKES) }
+    for row in made { for v in row {
+        out.verts.push(v.0)
+        out.normals.push(v.1)
+        out.uv.push(v.2)
+        out.tint.push(v.3)
+    } }
+    out.slopes = Vec.filled(NEAR_CELLS * NEAR_CELLS * 4, 255)
+    std.tasks.par_for_chunks_mut(mut out.slopes[..], NEAR_CELLS * 4 * 16) { b, px =>
+        for i in 0..px.len() / 4 {
+            let k = b * NEAR_CELLS * 16 + i
+            let (sx, sy) = (f[1][k].im / std.f32.max(1.0 + f[2][k].im * c, 0.4), f[2][k].re / std.f32.max(1.0 + f[3][k].re * c, 0.4))
+            let n = v3(-sx, sy, 1.0).normalize_or_zero()
+            px[i * 4] = as_byte(n.x * 0.5 + 0.5)
+            px[i * 4 + 1] = as_byte(n.y * 0.5 + 0.5)
+            px[i * 4 + 2] = as_byte(n.z * 0.5 + 0.5)
+        }
+    }
+    out.folds = Vec.with_capacity<u8>(near_folds.len() * 4)
+    for x in near_folds {
+        let v = as_byte(x * 0.5 + 0.5)
+        for _ in 0u64..3 { out.folds.push(v) }
+        out.folds.push(255)
+    }
+    move out
+}
+
+/// The holes in old foam: 0 where the walls between bubbles are, and up to 1 in the middle of those.
+priv fn lace() -> Vec<u8> needs { std.tasks.Tasks } {
+    let out: Vec<u8> = Vec.filled(LACE_CELLS * LACE_CELLS * 4, 255)
+    std.tasks.par_for_chunks_mut(mut out[..], LACE_CELLS * 4 * 16) { b, px =>
+        for i in 0..px.len() / 4 {
+            let x = (i % LACE_CELLS).to_f32() / LACE_CELLS.to_f32()
+            let y = (b * 16 + i / LACE_CELLS).to_f32() / LACE_CELLS.to_f32()
+            let sum: f32 = 0.0
+            let size: f32 = 0.55
+            for many in [11u64, 27, 61] {
+                sum += hollow(x, y, many) * size
+                size *= 0.55
+            }
+            let v = as_byte(sum)
+            for c in 0u64..3 { px[i * 4 + c] = v }
+        }
+    }
+    move out
+}
+
+/// How far a place is from the border between the two nearest of `many` by `many` points strewn about.
+priv fn hollow(x: f32, y: f32, many: u64) -> f32 {
+    let n = many.to_f32()
+    let (u, v) = (x * n, y * n)
+    let (i, j) = (std.f32.floor(u), std.f32.floor(v))
+    let (best, next) = (9.0f32, 9.0f32)
+    for a in 0u64..3 { for b in 0u64..3 {
+        let (p, q) = (i + a.to_f32() - 1.0, j + b.to_f32() - 1.0)
+        let (kx, ky) = ((i.to_u64() + many + a - 1) % many, (j.to_u64() + many + b - 1) % many)
+        let (dx, dy) = (p + strewn(many.to_u32(), kx.to_u32(), ky.to_u32(), 5) - u, q + strewn(many.to_u32(), kx.to_u32(), ky.to_u32(), 6) - v)
+        let d = std.f32.sqrt(dx * dx + dy * dy)
+        if d < best {
+            next = best
+            best = d
+        } else if d < next { next = d }
+    } }
+    std.f32.min((next - best) * 1.6, 1.0)
+}
+
+/// The sea as a model with one piece, which `Stage` moves.
+pub fn sea_model(def: std.json.Value, spec: std.json.Value, name: str) -> Model needs { std.tasks.Tasks } {
+    let w = child(def, "water")
+    let sea = sea_of(num(w, spec, "wind"), num(w, spec, "toward") * std.f32.PI / 180.0, if given(w, "height") { .Some(num(w, spec, "height")) } else { .None }, num(w, spec, "chop"), num(w, spec, "foam"), whole(w, spec, "seed"))
+    let calm = sea.at(Lookout {})
+    let m = Model {
+        path: name.clone()
+        bones: [Bone { label: name.clone(), name: "sea", parent: NOTHING, at: math.Vec3.ZERO, turn: math.Quat.IDENTITY, size: math.Vec3.ONE }], order: [0], rest: [math.Transform.IDENTITY], rest_turn: [math.Quat.IDENTITY]
+        parts: [Part { piece: 0, bone: 0, skin: .None }]
+        built: .Some(Built { volume: 0.0, pieces: [], loose: [], notes: [], cell: 0.0, parts: [], follows: [0.0] })
+    }
+    let Swell { verts, normals, uv, tint, slopes, folds } = move calm
+    m.pieces.push(Piece { mesh: Mesh { verts: move verts, normals: move normals, tris: sea_net() }, uv: move uv, tint: move tint, material: NOTHING.to_u64() })
+    m.textures = [
+        Texture { w: NEAR_FOAM.to_u32(), h: NEAR_FOAM.to_u32(), flags: SEA, pixels: move folds },
+        Texture { w: LACE_CELLS.to_u32(), h: LACE_CELLS.to_u32(), flags: 0, pixels: lace() },
+        Texture { w: NEAR_CELLS.to_u32(), h: NEAR_CELLS.to_u32(), flags: 0, pixels: move slopes },
+    ]
+    m.sea = .Some(move sea)
+    move m
+}

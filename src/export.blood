@@ -1,0 +1,553 @@
+/// Writes `.glb` files, for other programs. What they hold is collected in a `Pack`.
+namespace kiln
+
+/// A node of the file.
+pub struct Twig {
+    name: str
+    kids: Vec<u64> = []
+    /// Its place in `motions`.
+    motion: Option<u64> = .None
+    /// Its place in `faces`, for one whose mesh has other shapes.
+    face: Option<u64> = .None
+    /// Where it stays, whatever its motion says. For copies, which only turn and grow like the first.
+    at: Option<math.Vec3> = .None
+    /// Fields for what it carries, each after a comma.
+    load: str = ""
+    extras: str = ""
+}
+
+pub struct Pack {
+    bin: std.bytes.Bytes = std.bytes.Bytes.new()
+    views: Vec<str> = []
+    accessors: Vec<str> = []
+    looks: Vec<str> = []
+    /// Which materials of the scene are in `looks`, and where.
+    worn: Vec<(u64, u64)> = []
+    textures: Vec<str> = []
+    images: Vec<str> = []
+    samplers: Vec<str> = []
+    meshes: Vec<str> = []
+    known: Map<str, u64> = Map.new()
+    skins: Vec<str> = []
+    nodes: Vec<Twig> = []
+    roots: Vec<u64> = []
+    clips: Vec<str> = []
+    lights: Vec<str> = []
+    cameras: Vec<str> = []
+    /// What nodes do: one place, or one for every moment. In the directions of the file.
+    motions: Vec<Vec<Joint>> = []
+    /// How much there is of each of those shapes, for the same moments.
+    faces: Vec<Vec<Vec<f32>>> = []
+    /// Extensions of the files that things were copied from, and those that can't be ignored.
+    borrowed: Vec<str> = []
+    needed: Vec<str> = []
+}
+
+pub fn list3(v: math.Vec3) -> str { "[${v.x}, ${v.y}, ${v.z}]" }
+pub fn numbered_list(v: Vec<u64>) -> str { "[${std.text.join(["$x" for x in v], ", ")}]" }
+
+/// glTF has y up and the front towards z.
+pub fn y_up(v: math.Vec3) -> math.Vec3 { v3(v.x, v.z, -v.y) }
+
+/// Says that the bytes since `start` belong together.
+pub fn Pack.view(mut k: Pack, start: u64, more: str) -> u64 {
+    k.views.push("{\"buffer\": 0, \"byteOffset\": $start, \"byteLength\": ${k.bin.len() - start}$more}")
+    while k.bin.len() % 4 != 0 { k.bin.push_bytes([0u8]) }
+    k.views.len() - 1
+}
+
+/// Adds a list of floats, and returns its number.
+pub fn Pack.floats(mut k: Pack, values: [f32], ty: str, wide: u64, limits: str) -> u64 {
+    let start = k.bin.len()
+    for x in values { k.bin.push_u32_le(x.to_bits()) }
+    let v = k.view(start, "")
+    k.accessors.push("{\"bufferView\": $v, \"componentType\": 5126, \"type\": \"$ty\", \"count\": ${values.len() / wide}$limits}")
+    k.accessors.len() - 1
+}
+
+pub fn Pack.times(mut k: Pack, times: [f32]) -> u64 { k.floats(times, "SCALAR", 1, ", \"min\": [${times[0]}], \"max\": [${times[times.len() - 1]}]") }
+
+/// Adds normals for vertices that are there already.
+pub fn Pack.normals(mut k: Pack, normals: [math.Vec3]) -> u64 {
+    let start = k.bin.len()
+    for v in normals {
+        let q = y_up(v)
+        for x in [q.x, q.y, q.z] { k.bin.push_u32_le(x.to_bits()) }
+    }
+    let v = k.view(start, ", \"target\": 34962")
+    k.accessors.push("{\"bufferView\": $v, \"componentType\": 5126, \"type\": \"VEC3\", \"count\": ${normals.len()}}")
+    k.accessors.len() - 1
+}
+
+/// Adds a surface, and returns what a primitive says about it, without its material. One without normals is faceted.
+pub fn Pack.surface(mut k: Pack, m: Mesh, faceted: bool, joints: [[u16; 4]], weights: [[f32; 4]]) -> str {
+    let start = k.bin.len()
+    let b = Box3 {}
+    for v in m.verts {
+        let q = y_up(v)
+        b = b.add(q)
+        for x in [q.x, q.y, q.z] { k.bin.push_u32_le(x.to_bits()) }
+    }
+    let v = k.view(start, ", \"target\": 34962")
+    k.accessors.push("{\"bufferView\": $v, \"componentType\": 5126, \"type\": \"VEC3\", \"count\": ${m.verts.len()}, \"min\": ${list3(b.min)}, \"max\": ${list3(b.max)}}")
+    let have = "\"POSITION\": ${k.accessors.len() - 1}"
+    if m.normals.len() > 0 && !faceted { have.push(", \"NORMAL\": ${k.normals(m.normals)}") }
+    let small = m.verts.len() < 65535
+    let kind: u64 = if small { 5123 } else { 5125 }
+    start = k.bin.len()
+    for t in m.tris { for i in [t.a, t.b, t.c] { if small { k.bin.push_u16_le(i.to_u16()) } else { k.bin.push_u32_le(i) } } }
+    v = k.view(start, ", \"target\": 34963")
+    k.accessors.push("{\"bufferView\": $v, \"componentType\": $kind, \"type\": \"SCALAR\", \"count\": ${m.tris.len() * 3}}")
+    let faces = k.accessors.len() - 1
+    if joints.len() > 0 {
+        start = k.bin.len()
+        for j in joints { for x in j { k.bin.push_u16_le(x) } }
+        v = k.view(start, ", \"target\": 34962")
+        k.accessors.push("{\"bufferView\": $v, \"componentType\": 5123, \"type\": \"VEC4\", \"count\": ${joints.len()}}")
+        have.push(", \"JOINTS_0\": ${k.accessors.len() - 1}")
+        let flat: Vec<f32> = []
+        for w in weights { for x in w { flat.push(x) } }
+        have.push(", \"WEIGHTS_0\": ${k.floats(flat, "VEC4", 4, "")}")
+    }
+    "\"attributes\": {$have}, \"indices\": $faces"
+}
+
+/// The place of the scene's material `i` in the file.
+pub fn Pack.look(mut k: Pack, i: u64, name: str, g: GpuMaterial, both_sides: bool) -> u64 {
+    for w in k.worn { if w.0 == i { return w.1 } }
+    let extra: Vec<str> = []
+    let strong = most(g.emission.x, most(g.emission.y, g.emission.z))
+    if g.transmission > 0.0 { extra.push("\"KHR_materials_transmission\": {\"transmissionFactor\": ${g.transmission}}") }
+    if g.ior != 1.5 { extra.push("\"KHR_materials_ior\": {\"ior\": ${g.ior}}") }
+    if g.transmission <= 0.0 && g.kept[0] > 1.0 {
+        let much = g.kept[0] - 1.0
+        let pale = math.Vec3 { x: std.f32.sqrt(g.color.x) * much, y: std.f32.sqrt(g.color.y) * much, z: std.f32.sqrt(g.color.z) * much }
+        extra.push("\"KHR_materials_sheen\": {\"sheenColorFactor\": ${list3(pale)}, \"sheenRoughnessFactor\": 0.5}")
+    }
+    if strong > 1.0 { extra.push("\"KHR_materials_emissive_strength\": {\"emissiveStrength\": $strong}") }
+    let more = if extra.len() > 0 { ", \"extensions\": {${std.text.join(extra, ", ")}}" } else { "" }
+    if both_sides { more.push(", \"doubleSided\": true") }
+    k.looks.push("{\"name\": ${quote(name)}, \"pbrMetallicRoughness\": {\"baseColorFactor\": [${g.color.x}, ${g.color.y}, ${g.color.z}, 1], \"metallicFactor\": ${g.metallic}, \"roughnessFactor\": ${g.roughness}}, \"emissiveFactor\": ${list3(if strong > 1.0 { g.emission.scale(1.0 / strong) } else { g.emission })}$more}")
+    k.worn.push((i, k.looks.len() - 1))
+    k.looks.len() - 1
+}
+
+/// Adds a picture and how it goes on past its edges, and returns the number of its texture.
+priv fn Pack.picture(mut k: Pack, w: u32, h: u32, pixels: [u8], sharp: bool) -> u64 {
+    let png = image.png_encode(image.Image { w, h, pixels: pixels.to_vec() }) catch { _ => [] }
+    let start = k.bin.len()
+    k.bin.push_bytes(png)
+    let v = k.view(start, "")
+    k.images.push("{\"bufferView\": $v, \"mimeType\": \"image/png\"}")
+    let filter: u64 = if sharp { 9728 } else { 9729 }
+    let how = "{\"wrapS\": 33071, \"wrapT\": 33071, \"magFilter\": $filter, \"minFilter\": $filter}"
+    let s = position_of(k.samplers, how) ?? k.samplers.len()
+    if s == k.samplers.len() { k.samplers.push(how) }
+    k.textures.push("{\"source\": ${k.images.len() - 1}, \"sampler\": $s}")
+    k.textures.len() - 1
+}
+
+/// Pixels along the side of the picture for colours that go out from a middle.
+const ROUND_SIDE: u64 = 256
+
+/// The materials of a drawing, and where they are in the file. `plain` ones look the same in any light.
+pub fn Pack.paints(mut k: Pack, m: Model, photos: [Photo], plain: bool) -> Vec<u64> {
+    let sheets: Vec<u64> = []
+    for t in m.textures {
+        if t.flags & ROUND_ABOUT == 0 {
+            sheets.push(k.picture(t.w, t.h, t.pixels, false))
+            continue
+        }
+        // Others only know pictures, so this becomes one.
+        let px: Vec<u8> = Vec.with_capacity<u8>(ROUND_SIDE * ROUND_SIDE * 4)
+        for y in 0..ROUND_SIDE { for x in 0..ROUND_SIDE {
+            let p = pt((x.to_f64() + 0.5) / ROUND_SIDE.to_f64() * 2.0 - 1.0, (y.to_f64() + 0.5) / ROUND_SIDE.to_f64() * 2.0 - 1.0)
+            let at = std.f64.min(p.long() * t.w.to_f64(), (t.w - 1).to_f64()).to_u64() * 4
+            for c in 0u64..4 { px.push(t.pixels[at + c]) }
+        } }
+        sheets.push(k.picture(ROUND_SIDE.to_u32(), ROUND_SIDE.to_u32(), px, false))
+    }
+    let out: Vec<u64> = []
+    for i in 0..m.materials.len() {
+        let g = m.materials[i]
+        let t: u64 = if g.tex[0] != NOTHING { sheets[g.tex[0].to_u64()] } else { 0 }
+        for p in m.pictures { if p.0 == i && photos[p.1].clip.is_empty() { t = k.picture(photos[p.1].w, photos[p.1].h, photos[p.1].pixels, photos[p.1].flags & NEAREST != 0) } }
+        let more = if g.cutoff < 0.0 { ", \"alphaMode\": \"BLEND\"" } else { "" }
+        if plain { more.push(", \"extensions\": {\"KHR_materials_unlit\": {}}") }
+        k.looks.push("{\"name\": ${quote(m.material_names[i])}, \"doubleSided\": true, \"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": $t}, \"metallicFactor\": 0, \"roughnessFactor\": ${g.roughness}}$more}")
+        out.push(k.looks.len() - 1)
+    }
+    move out
+}
+
+/// The surface of a piece of a drawing, with its place in the pictures and how much of it there is.
+pub fn Pack.sheet_surface(mut k: Pack, m: Model, i: u64) -> str {
+    let p = m.pieces[i]
+    let have = ""
+    if p.material < IN_SCENE {
+        let t = m.materials[p.material].tex[0]
+        let round = t != NOTHING && m.textures[t.to_u64()].flags & ROUND_ABOUT != 0
+        let flat: Vec<f32> = []
+        for u in p.uv { for x in [u.0, u.1] { flat.push(if round { x * 0.5 + 0.5 } else { x }) } }
+        have = "\"TEXCOORD_0\": ${k.floats(flat, "VEC2", 2, "")}, "
+        if p.tint.len() > 0 {
+            let tint: Vec<f32> = []
+            for c in p.tint { for s in [0u32, 8, 16, 24] { tint.push((c >> s & 255).to_f32() / 255.0) } }
+            have.push("\"COLOR_0\": ${k.floats(tint, "VEC4", 4, "")}, ")
+        }
+    }
+    k.surface(p.mesh, false, p.joints, p.weights).replace("\"attributes\": {", "\"attributes\": {$have")
+}
+
+/// Adds a mesh, unless the same one is there already.
+pub fn Pack.mesh(mut k: Pack, name: str, prims: Vec<str>, more: str) -> u64 {
+    let text = "{\"name\": ${quote(name)}, \"primitives\": [${std.text.join(prims, ", ")}]$more}"
+    if k.known.lookup(text) is .Some(i) { return i }
+    k.known.insert(text.clone(), k.meshes.len())
+    k.meshes.push(text)
+    k.meshes.len() - 1
+}
+
+/// Adds the meshes of a model made of parts: one for every bone that carries something, and at the end one for the skin.
+/// `surfaces` has its pieces, with their materials.
+pub fn Pack.bodies(mut k: Pack, m: Model, name: str, surfaces: [str]) -> Vec<Option<Carried>> {
+    let out: Vec<Option<Carried>> = []
+    let names = m.slot_names()
+    for i in 0..m.bones.len() + 1 {
+        let mine: Vec<u64> = [m.parts[q].piece for q in 0..m.parts.len() if if m.parts[q].skin is .Some(_) { i == m.bones.len() } else { m.parts[q].bone == i }]
+        if mine.len() == 0 {
+            out.push(.None)
+            continue
+        }
+        // Only the shapes that change something here. All pieces of a mesh have to have the same ones.
+        let slots: Vec<u64> = []
+        for t in 0..names.len() {
+            let used = false
+            for p in mine { if m.pieces[p].targets[t].who.len() > 0 { used = true } }
+            if used { slots.push(t) }
+        }
+        let prims: Vec<str> = []
+        for p in mine {
+            let text = surfaces[p].clone()
+            if slots.len() > 0 {
+                let all: Vec<str> = [k.target(m.pieces[p], surfaces[p], t) for t in slots]
+                text = "${surfaces[p][..surfaces[p].len() - 1]}, \"targets\": [${std.text.join(all, ", ")}]}"
+            }
+            prims.push(text)
+        }
+        let more: str = ""
+        if slots.len() > 0 {
+            let zeros: Vec<str> = ["0" for _ in slots]
+            let called: Vec<str> = [quote(names[t]) for t in slots]
+            more = ", \"weights\": [${std.text.join(zeros, ", ")}], \"extras\": {\"targetNames\": [${std.text.join(called, ", ")}]}"
+        }
+        out.push(.Some(Carried { mesh: k.mesh(if i < m.bones.len() { m.bones[i].label.clone() } else { "${name}_skin" }, prims, more), slots: move slots }))
+    }
+    move out
+}
+
+/// A mesh in the file, and which targets of the model it has.
+pub struct Carried { mesh: u64, slots: Vec<u64> }
+
+/// What every target is called. The steps on the way to a shape say how far along they are.
+pub fn Model.slot_names(m: Model) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in m.morphs { for i in 1..k.steps + 1 { out.push(if i == k.steps { k.label.clone() } else { "${k.label}_${i * 100 / k.steps}" }) } }
+    move out
+}
+
+/// Another shape of a piece that is there already as `surface`: how far each vertex moves, written only for those that do.
+priv fn Pack.target(mut k: Pack, p: Piece, surface: str, slot: u64) -> str {
+    let key = "$slot of $surface"
+    let first = if k.known.lookup(key) is .Some(i) { i } else {
+        let t = p.targets[slot]
+        let n = p.mesh.verts.len()
+        for what in [t.by, t.lean] {
+            if t.who.len() == 0 {
+                k.accessors.push("{\"componentType\": 5126, \"type\": \"VEC3\", \"count\": $n, \"min\": [0, 0, 0], \"max\": [0, 0, 0]}")
+                continue
+            }
+            let start = k.bin.len()
+            for i in t.who { k.bin.push_u32_le(i) }
+            let at = k.view(start, "")
+            start = k.bin.len()
+            // Whatever isn't written stays where it is.
+            let b = if t.who.len() < n { Box3 {}.add(math.Vec3.ZERO) } else { Box3 {} }
+            for v in what {
+                let q = y_up(v)
+                b = b.add(q)
+                for x in [q.x, q.y, q.z] { k.bin.push_u32_le(x.to_bits()) }
+            }
+            let values = k.view(start, "")
+            k.accessors.push("{\"componentType\": 5126, \"type\": \"VEC3\", \"count\": $n, \"min\": ${list3(b.min)}, \"max\": ${list3(b.max)}, \"sparse\": {\"count\": ${t.who.len()}, \"indices\": {\"bufferView\": $at, \"componentType\": 5125}, \"values\": {\"bufferView\": $values}}}")
+        }
+        k.known.insert(key, k.accessors.len() - 2)
+        k.accessors.len() - 2
+    }
+    if surface.contains("\"NORMAL\"") { "{\"POSITION\": $first, \"NORMAL\": ${first + 1}}" } else { "{\"POSITION\": $first}" }
+}
+
+/// Adds how much there is of each shape of a node, at one moment or at all of them.
+pub fn Pack.face(mut k: Pack, move moments: Vec<Vec<f32>>) -> u64 {
+    k.faces.push(move moments)
+    k.faces.len() - 1
+}
+
+/// How far the joints of the first skin are from the model, for one made of parts.
+pub fn Pack.binding(mut k: Pack, m: Model) -> u64 {
+    let back: Vec<f32> = []
+    for t in m.skins[0].inverse {
+        let q = y_up(t.translation)
+        for x in [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, q.x, q.y, q.z, 1.0] { back.push(x) }
+    }
+    k.floats(back, "MAT4", 16, "")
+}
+
+/// What Kiln says about a bone. Other programs have no place for it, so only Kiln reads it back.
+pub fn bone_extras(b: Bone) -> str {
+    let extra: Vec<str> = []
+    if b.tip is .Some(p) { extra.push("\"kiln_to\": ${list3(y_up(p))}") }
+    if b.bend is .Some(p) { extra.push("\"kiln_bend\": ${list3(p)}") }
+    if b.joints > 0 { extra.push("\"kiln_joints\": ${b.joints}") }
+    if extra.len() > 0 { "{${std.text.join(extra, ", ")}}" } else { "" }
+}
+
+/// Adds what a node does, at one moment or at all of them.
+pub fn Pack.motion(mut k: Pack, move moves: Vec<Joint>) -> u64 {
+    // A turn can be written in two ways, and the way between two of them is only short when both are the same.
+    for i in 1..moves.len() {
+        let a = moves[i - 1].turn
+        let b = moves[i].turn
+        if a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w < 0.0 { moves[i].turn = math.Quat { x: -b.x, y: -b.y, z: -b.z, w: -b.w } }
+    }
+    k.motions.push(move moves)
+    k.motions.len() - 1
+}
+
+pub fn Pack.node(mut k: Pack, move t: Twig) -> u64 {
+    k.nodes.push(move t)
+    k.nodes.len() - 1
+}
+
+/// Puts a node without a size between a skeleton and a node with one. It changes nothing, but Blender (5.3) misplaces
+/// what hangs from bones when the node that they all share is sized, as most characters have it.
+/// `top` is the first node of the object that has these joints. Returns the new node, if it took one.
+pub fn Pack.shield(mut k: Pack, top: u64, joints: Vec<u64>) -> Option<u64> {
+    let up: Vec<Option<u64>> = Vec.filled(k.nodes.len() - top, .None)
+    for i in top..k.nodes.len() { for c in k.nodes[i].kids { up[c - top] = .Some(i) } }
+    // The way down to what all of the joints share.
+    let shared: Vec<u64> = []
+    for n in 0..joints.len() {
+        let way: Vec<u64> = [joints[n]]
+        while up[way[way.len() - 1] - top] is .Some(x) { way.push(x) }
+        let down: Vec<u64> = [way[way.len() - 1 - i] for i in 0..way.len()]
+        if n == 0 { shared = move down } else {
+            let same: u64 = 0
+            while same < shared.len() && same < down.len() && shared[same] == down[same] { same += 1 }
+            shared.truncate(same)
+        }
+    }
+    if shared.len() > 0 { for j in joints { if j == shared[shared.len() - 1] {
+        shared.truncate(shared.len() - 1)
+        break
+    } } }
+    if shared.len() == 0 { return .None }
+    let at = shared[shared.len() - 1]
+    let sized = false
+    if k.nodes[at].motion is .Some(m) { for j in k.motions[m] { if j.size != math.Vec3.ONE { sized = true } } }
+    if !sized { return .None }
+    let kids = k.nodes[at].kids.clone()
+    let rig = k.node(Twig { name: "${k.nodes[at].name}_rig", kids: move kids })
+    k.nodes[at].kids = [rig]
+    .Some(rig)
+}
+
+/// Whether two moments differ in place, turn and size by more than rounding.
+priv fn differs(a: Joint, b: Joint) -> (bool, bool, bool) {
+    let room = 1.0e-5 * (1.0 + a.at.length())
+    let d = v3(a.turn.x - b.turn.x, a.turn.y - b.turn.y, a.turn.z - b.turn.z)
+    (a.at.sub(b.at).length() > room, d.length() + (a.turn.w - b.turn.w).abs() > 2.0e-5, a.size.sub(b.size).length() > 1.0e-5 * a.size.length())
+}
+
+/// Turns motions that go somewhere into one animation.
+pub fn Pack.animate(mut k: Pack, name: str, times: [f32]) {
+    if times.len() < 2 { return }
+    let samplers: Vec<str> = []
+    let channels: Vec<str> = []
+    // What the samples of every motion are, if there are any: place, turn and size.
+    let made: Vec<[Option<u64>; 3]> = []
+    let input: Option<u64> = .None
+    for i in 0..k.motions.len() {
+        let mine: [Option<u64>; 3] = [.None; 3]
+        let goes = [false, false, false]
+        for j in k.motions[i] {
+            let d = differs(k.motions[i][0], j)
+            goes = [goes[0] || d.0, goes[1] || d.1, goes[2] || d.2]
+        }
+        for w in 0u64..3 {
+            if !goes[w] { continue }
+            let flat: Vec<f32> = []
+            for j in k.motions[i] { if w == 1 { for x in [j.turn.x, j.turn.y, j.turn.z, j.turn.w] { flat.push(x) } } else {
+                let v = if w == 0 { j.at } else { j.size }
+                for x in [v.x, v.y, v.z] { flat.push(x) }
+            } }
+            if input is .None { input = .Some(k.times(times)) }
+            let output = k.floats(flat, if w == 1 { "VEC4" } else { "VEC3" }, if w == 1 { 4 } else { 3 }, "")
+            samplers.push("{\"input\": ${input ?? 0}, \"output\": $output}")
+            mine[w] = .Some(samplers.len() - 1)
+        }
+        made.push(mine)
+    }
+    for i in 0..k.nodes.len() {
+        let .Some(f) = k.nodes[i].face else { continue }
+        let goes = false
+        for w in k.faces[f] { if w != k.faces[f][0] { goes = true } }
+        if !goes { continue }
+        let flat: Vec<f32> = []
+        for w in k.faces[f] { for x in w { flat.push(x) } }
+        if input is .None { input = .Some(k.times(times)) }
+        let output = k.floats(flat, "SCALAR", 1, "")
+        channels.push("{\"sampler\": ${samplers.len()}, \"target\": {\"node\": $i, \"path\": \"weights\"}}")
+        samplers.push("{\"input\": ${input ?? 0}, \"output\": $output}")
+    }
+    for i in 0..k.nodes.len() {
+        let .Some(m) = k.nodes[i].motion else { continue }
+        for w in 0u64..3 {
+            if w == 0 && k.nodes[i].at is .Some(_) { continue }
+            if made[m][w] is .Some(s) { channels.push("{\"sampler\": $s, \"target\": {\"node\": $i, \"path\": \"${["translation", "rotation", "scale"][w]}\"}}") }
+        }
+    }
+    if channels.len() > 0 { k.clips.push("{\"name\": ${quote(name)}, \"channels\": [${std.text.join(channels, ", ")}], \"samplers\": [${std.text.join(samplers, ", ")}]}") }
+}
+
+priv fn Pack.node_text(k: Pack, n: Twig) -> str {
+    let out = "{\"name\": ${quote(n.name)}${n.load}"
+    if n.kids.len() > 0 { out.push(", \"children\": ${numbered_list(n.kids)}") }
+    let j = if n.motion is .Some(m) { k.motions[m][0] } else { Joint { at: math.Vec3.ZERO, turn: math.Quat.IDENTITY, size: math.Vec3.ONE } }
+    if n.at is .Some(p) { j.at = p }
+    if j.at != math.Vec3.ZERO { out.push(", \"translation\": ${list3(j.at)}") }
+    if j.turn != math.Quat.IDENTITY { out.push(", \"rotation\": [${j.turn.x}, ${j.turn.y}, ${j.turn.z}, ${j.turn.w}]") }
+    if j.size != math.Vec3.ONE { out.push(", \"scale\": ${list3(j.size)}") }
+    if n.face is .Some(f) { out.push(", \"weights\": [${std.text.join(["$x" for x in k.faces[f][0]], ", ")}]") }
+    if !n.extras.is_empty() { out.push(", \"extras\": ${n.extras}") }
+    out.push("}")
+    out
+}
+
+priv fn section(mut text: str, name: str, items: Vec<str>) { if items.len() > 0 { text.push(", \"$name\": [${std.text.join(items, ", ")}]") } }
+
+/// The file itself.
+pub fn Pack.finish(k: Pack) -> Vec<u8> {
+    let text = "{\"asset\": {\"version\": \"2.0\", \"generator\": \"kiln\"}, \"scene\": 0, \"scenes\": [{\"nodes\": ${numbered_list(k.roots)}}]"
+    let nodes: Vec<str> = [k.node_text(n) for n in k.nodes]
+    section(mut text, "nodes", nodes)
+    section(mut text, "meshes", k.meshes)
+    section(mut text, "skins", k.skins)
+    section(mut text, "animations", k.clips)
+    section(mut text, "materials", k.looks)
+    section(mut text, "textures", k.textures)
+    section(mut text, "images", k.images)
+    section(mut text, "samplers", k.samplers)
+    section(mut text, "cameras", k.cameras)
+    if k.lights.len() > 0 { text.push(", \"extensions\": {\"KHR_lights_punctual\": {\"lights\": [${std.text.join(k.lights, ", ")}]}}") }
+    let named: Vec<str> = []
+    for e in ["KHR_materials_unlit", "KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_sheen", "KHR_materials_emissive_strength", "KHR_lights_punctual"] { if text.contains("\"$e\"") { named.push(e.clone()) } }
+    for e in k.borrowed { if position_of(named, e) is .None && (text.contains("\"$e\"") || e == "KHR_mesh_quantization") { named.push(e.clone()) } }
+    if named.len() > 0 { text.push(", \"extensionsUsed\": [${std.text.join([quote(e) for e in named], ", ")}]") }
+    let must: Vec<str> = [quote(e) for e in k.needed if position_of(named, e) is .Some(_)]
+    if must.len() > 0 { text.push(", \"extensionsRequired\": [${std.text.join(must, ", ")}]") }
+    text.push(", \"buffers\": [{\"byteLength\": ${k.bin.len()}}], \"bufferViews\": [${std.text.join(k.views, ", ")}], \"accessors\": [${std.text.join(k.accessors, ", ")}]}")
+    while text.len() % 4 != 0 { text.push(" ") }
+    let out = std.bytes.Bytes.with_capacity(28 + text.len() + k.bin.len())
+    out.push_u32_le(0x4654_6c67)
+    out.push_u32_le(2)
+    out.push_u32_le((28 + text.len() + k.bin.len()).to_u32())
+    out.push_u32_le(text.len().to_u32())
+    out.push_u32_le(0x4e4f_534a)
+    out.push_str(text)
+    out.push_u32_le(k.bin.len().to_u32())
+    out.push_u32_le(0x004e_4942)
+    out.push_bytes(k.bin.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// One model made of parts, at rest and with its clips. `names` and `materials` are the scene's. `rest` is the material of
+/// parts without their own.
+pub fn write_glb(m: Model, name: str, names: [str], materials: [GpuMaterial], rest: u32, photos: [Photo], plain: bool) -> Vec<u8> {
+    let k = Pack {}
+    let surfaces: Vec<str> = []
+    let paints = if m.drawn is .Some(_) { k.paints(m, photos, plain) } else { [] }
+    for q in 0..m.pieces.len() {
+        let p = m.pieces[q]
+        if m.drawn is .Some(_) {
+            let i = p.material
+            let wear: u64 = if rest != NOTHING { k.look(rest.to_u64(), names[rest.to_u64()], materials[rest.to_u64()], true) } else if i >= IN_SCENE { k.look(i - IN_SCENE, names[i - IN_SCENE], materials[i - IN_SCENE], true) } else { paints[i] }
+            surfaces.push("{${k.sheet_surface(m, q)}, \"material\": $wear}")
+            continue
+        }
+        let i: u64 = if p.material == NOTHING.to_u64() { rest.to_u64() } else { p.material }
+        let text = k.surface(p.mesh, false, p.joints, p.weights)
+        if i < materials.len() { text.push(", \"material\": ${k.look(i, names[i], materials[i], false)}") }
+        surfaces.push("{$text}")
+    }
+    let bodies = k.bodies(m, name, surfaces)
+    for i in 0..m.bones.len() {
+        let b = m.bones[i]
+        let motion = k.motion([Joint { at: y_up(b.at), turn: math.Quat.IDENTITY, size: math.Vec3.ONE }])
+        let _ = k.node(Twig { name: b.label.clone(), kids: [q for q in 0..m.bones.len() if m.bones[q].parent == i.to_u32()], motion: .Some(motion), load: if bodies[i] is .Some(x) { ", \"mesh\": ${x.mesh}" } else { "" }, extras: bone_extras(b) })
+    }
+    k.roots.push(m.bones.len() - 1)
+    // The skin hangs from nothing.
+    if bodies[m.bones.len()] is .Some(x) { k.roots.push(k.node(Twig { name: "${name}_skin", load: ", \"mesh\": ${x.mesh}, \"skin\": 0" })) }
+    if m.skins.len() > 0 {
+        let back = k.binding(m)
+        k.skins.push("{\"joints\": ${numbered_list([j.to_u64() for j in m.skins[0].joints])}, \"inverseBindMatrices\": $back}")
+    }
+    for c in m.clips {
+        let samplers: Vec<str> = []
+        let channels: Vec<str> = []
+        let clock: Vec<f32> = []
+        for h in c.channels { if h.what == .Face && h.times.len() > clock.len() { clock = h.times.clone() } }
+        if clock.len() > 0 {
+            // All shapes of a mesh go in one list.
+            let input = k.times(clock)
+            let moments: Vec<Vec<f32>> = []
+            for t in clock {
+                let face: Vec<f32> = [q.rest for q in m.morphs]
+                c.onto_face(mut face, t, 1.0)
+                moments.push(m.slots(face))
+            }
+            for i in 0..bodies.len() {
+                let .Some(x) = bodies[i] else { continue }
+                if x.slots.len() == 0 { continue }
+                let flat: Vec<f32> = []
+                for w in moments { for q in x.slots { flat.push(w[q]) } }
+                let output = k.floats(flat, "SCALAR", 1, "")
+                channels.push("{\"sampler\": ${samplers.len()}, \"target\": {\"node\": $i, \"path\": \"weights\"}}")
+                samplers.push("{\"input\": $input, \"output\": $output}")
+            }
+        }
+        for h in c.channels {
+            if h.what == .Face { continue }
+            let input = k.times(h.times)
+            let wide = h.what.wide()
+            let turned: Vec<f32> = []
+            for i in 0..h.values.len() / wide {
+                let x = h.values[i * wide]
+                let y = h.values[i * wide + 1]
+                let z = h.values[i * wide + 2]
+                match h.what {
+                    .Turn => { for q in [x, z, -y, h.values[i * wide + 3]] { turned.push(q) } }
+                    .At => { for q in [x, z, -y] { turned.push(q) } }
+                    .Size => { for q in [x, z, y] { turned.push(q) } }
+                    .Face => {}
+                }
+            }
+            let output = k.floats(turned, if wide == 4 { "VEC4" } else { "VEC3" }, wide, "")
+            channels.push("{\"sampler\": ${samplers.len()}, \"target\": {\"node\": ${h.bone}, \"path\": \"${match h.what { .Turn => "rotation", .At => "translation", .Size => "scale", .Face => "weights" }}\"}}")
+            samplers.push("{\"input\": $input, \"output\": $output}")
+        }
+        if channels.len() > 0 { k.clips.push("{\"name\": ${quote(c.name)}, \"channels\": [${std.text.join(channels, ", ")}], \"samplers\": [${std.text.join(samplers, ", ")}]}") }
+    }
+    k.finish()
+}

@@ -1,0 +1,1984 @@
+/// The command line.
+namespace kiln
+
+const HELP: str = r##"kiln: a small GPU path tracer. Scenes are JSON. Nothing here needs a screen but `window` and `app`.
+
+  kiln render SCENE [-o OUT]   Take a picture (.png, or .pfm for linear light), or film the
+                               animation (.mp4, or a name such as frames/####.png)
+  kiln app [SCENE]             The app: opens on empty space, or on a scene or model. Scenes are kept in ~/Kiln
+  kiln window SCENE            Look around in it, change things, and watch it follow the file.
+                               Two fingers or a drag go around, pinching or the wheel nearer, shift sideways,
+                               a double-click to a thing, Esc back to the camera. Space plays. Click a thing
+                               to touch it, then drag it: that changes the file, and can be undone. With
+                               -o OUT.png it saves what the window looks like once the picture is done, and closes
+  kiln render SCENE -o OUT --later
+                               Leaves it to Kiln in the background, and is done. It goes on by itself
+  kiln jobs [wait]             What there is to do in the background, and how far it is. With wait, until it is done
+  kiln jobs stop JOB           Also go, to go on where it stopped, and forget
+  kiln render SCENE -o OUT --on NAME
+                               The same on another computer, and the file comes back here
+  kiln computers add NAME ADDRESS
+                               Another computer that can do such work, by its SSH address: me@192.168.0.7,
+                               ssh://me@studio:2222 or a name from SSH's settings. It needs nothing but a key
+                               of yours. Also check and remove with a NAME, or nothing to list them
+  kiln mcp SCENE               Lets an agent work on that one scene, and touch nothing else (MCP, over stdin)
+  kiln skill                   What an agent with a shell should know to use Kiln, as a skill
+  kiln skill add [FOLDER]      Gives it to the agents on this computer, Claude Code and Codex, or puts it into the
+                               folder where another one looks for skills. The same again brings it up to date, and
+                               remove takes it away
+  kiln denoiser add            Gets Intel's denoiser, some 50 to 70 MB from github.com, and uses it from then on: much
+                               cleaner pictures and calmer films from the same samples. Takes the file instead if you
+                               have it. remove takes it away, and nothing says whether it is here
+  kiln models                  What the agents on this computer, Claude Code and Codex, can think with, and how hard
+  kiln sprites SCENE [-o OUT.png]
+                               A sprite sheet: every clip, all frames in one scale with the feet on one spot,
+                               and OUT.json to say where they are, for Phaser, PixiJS and others (OUT-frames.json
+                               if OUT.json is a scene). Takes
+                               --only NAME, --directions 4, 8, 16 or e,w (it turns, the light stays),
+                               --clips walk,run, --fps N, --size WxH for one frame, and --normals for a second
+                               sheet that games light by. See-through; 64x64 in pixel art, or else 256x256
+  kiln check SCENE             Find mistakes without rendering. Goes through all frames of an animation: what moves
+                               when and how fast, what jumps, shakes or is there only for a moment, and where the
+                               camera cuts. If things fall: what hit what, when and how hard, and where each of them
+                               comes to rest. --time looks at one moment only
+  kiln compare A B [-o OUT.png]
+                               What differs between two pictures, or between two scenes as seen by the camera of the
+                               first: how much, where, and in which objects. OUT shows before, after and the changes.
+                               Takes --draft, --solid, --size, --time, --crop and --shot. A can be - for standard
+                               input: git show HEAD:a.json | kiln compare - a.json. With --beside, A's files are
+                               looked for next to B
+  kiln compare PHOTO SCENE [--only NAME] [-o OUT.png]
+                               How a model differs from the real thing: how much of the outline matches, and whether it
+                               is too wide or too narrow. It finds by itself where the photo was taken from, and tells
+                               it as a --shot. Give that to the next version, so that both are seen from one place, or
+                               give your own. OUT shows the photo, the model, and what is missing or too much. On a Mac
+                               any photo will do. Elsewhere it needs a plain background or a see-through one
+  kiln listen SCENE [-o OUT]   What a film sounds like, in words: what is heard when, how loud, what drowns in what,
+                               what is cut off. OUT.wav is the sound itself, and OUT.png a picture of it
+  kiln light SCENE [X Y | NAME]
+                               Why the picture, a pixel or an object is as bright as it is: how much each light
+                               brings, straight or off other things, what keeps the rest away, how far that is from
+                               middle grey, and in words what matters. Takes --size, --time, --set and --shot
+  kiln inspect SCENE X Y       What is at a pixel: object, position, normal, and with `on` the `position` that something
+                               has there if it goes along with that object. Films too, with --time and --size
+  kiln inspect MODEL.glb       What is in a model: bones, clips, morphs, materials, size
+  kiln inspect SCENE MESH      How a mesh of the scene came out. For one built from parts: size,
+                               volume, parts that do nothing, pieces that hang loose, what bones move.
+                               For a drawing or an .svg: its shapes and ids, and what it had to leave out
+  kiln inspect oak             What a ready-made material is made of, to start your own from
+  kiln export SCENE -o OUT.glb All of it for other programs: objects, bones, movement, camera, lights.
+                               --time picks one moment, --set render.fps=60 reads movement more finely
+  kiln export SCENE MESH -o OUT.glb
+                               One mesh built from parts or drawn, at rest, with its bones and clips
+  kiln gpu [SCENE]             What does the work, and what it can do. With a scene, how much each of its
+                               shortcuts for pictures brings: speed, and whether it stays the same
+  kiln schema [PART]           The scene format, as JSON Schema, or a part of it, such as camera, objects.physics
+                               or meshes.drawing
+  kiln example [animation]     A scene to start from
+  kiln example model           A scene with a model built from parts
+  kiln example character       A figure that walks with a flag, one that picks up a ball, and a windmill
+  kiln example face            A head that talks, blinks and smiles
+  kiln example cutout          2D: a figure of flat shapes that walks through a painted wood
+  kiln example title           2D: words that move, lines that draw themselves, a number that counts
+  kiln example physics         Things that roll, fall, tip and swing, and a wall that breaks
+  kiln example sound           Marbles that ring as they land, wind, and something that flies past
+  kiln example cuts            Not a scene, but a film that is cut from two of them: from `kiln example title` and
+                               `kiln example sound`, saved beside it as title.json and sound.json
+  kiln example surfaces        All ready-made materials, and a wall that shows how to make your own
+  kiln example MODEL.glb       A scene with a model in it, playing its first clip
+  kiln help
+
+SCENE is a path, or - for standard input. A .glb works too, and shows the model on a floor.
+For render, check and listen it can also be a film that is cut from scenes: a file that lists its `shots`.
+--time and --strip then go by the film, and --sheet has one picture of each shot. See `kiln schema shots`.
+
+How good:
+  --solid            Shapes and colours without light, at once. For checking positions
+  --draft            Real light, few samples, smoothed. For checking looks
+  --quick            Films in about a tenth of a second for each frame, with nearly the light of the real thing
+  --samples N        Same as --set render.samples=N
+  --size WxH         Same as --set render.width=W --set render.height=H
+
+Drawn instead of real:
+  --set look.style=cel         Or flat, comic, ink, pixel. No light to wait for, so it is there at once.
+                               `kiln schema` lists what else a look has: lines, shadows, colours,
+                               drawings per second. Lines and few colours go on real light too
+  --set camera.flat=true       No perspective, as in plans and isometric games
+  --set render.transparent=true
+                               Nothing behind it, in a .png
+
+From where, and when:
+  --shot "NAME FIELD=VALUE ..."
+                     A picture with some camera fields changed. Repeat it for more pictures:
+                     --shot "left from=left" --shot "close look_at=ball zoom=3 orbit=[30,10]"
+                     Takes time=SECONDS and full paths too, so it also compares versions:
+                     --shot "thin meshes.mug.parts.handle.radius=0.004"
+  --only NAME        That object by itself, with the floor and the lights. With --sheet you see it
+                     from all sides
+  --sheet            All shots in one image. Without --shot: camera, front, right and top
+  --crop NAME        Only the part of the picture around that object, and no light spent on the rest. Or in pixels,
+                     left,top,right,bottom as `screen` has it in the answer: --crop 120,80,360,240
+  --closer N         That part with N times as many pixels each way, or max for as many as the whole picture.
+                     The camera stays where it is
+  --time SECONDS     A moment of the animation, or several, side by side: --time 4,5.5,@door.end
+                     A @word is when the voice says it, and rest is when all that falls lies still,
+                     even if the film is over before that
+  --strip N          N moments of the animation, side by side
+
+  --afresh           Make all of a --fast film again. Without it, seconds that look as they did last time are kept
+  --later            Do it in the background: see `kiln jobs`
+  --on NAME          Do it on another computer: see `kiln computers`. With --later it goes on without this one.
+                     With --on all, this one and all others make a film together
+  --without NAME     Leave out a shortcut that `kiln gpu` lists, or all, if a driver gets it wrong
+  --set PATH=VALUE   Change anything for this run: --set objects.ball.position=[0,0,1]
+
+Results are JSON unless a person is watching.
+Exits with 0 when it worked, 1 when the machine failed, 2 when the scene or command is wrong.
+"##
+
+const EXAMPLE: str = r##"{
+  "render": {"width": 960, "height": 540, "samples": 128},
+  "environment": {"color": "#cfd8e3", "top_color": "#7fa3d1", "strength": 0.6},
+  "materials": {
+    "floor": {"color": "#b8b2a7", "roughness": 0.7},
+    "clay": {"color": "#c4512d", "roughness": 0.5},
+    "steel": {"color": "#d9d9de", "metallic": 1, "roughness": 0.2},
+    "glass": {"color": "#ffffff", "transmission": 1, "roughness": 0}
+  },
+  "objects": [
+    {"name": "floor", "shape": "plane", "material": "floor", "scale": 20},
+    {"name": "crate", "shape": "box", "material": "clay", "anchor": "bottom", "position": [-1.1, 0.2, 0], "rotation": [0, 0, 25]},
+    {"name": "ball", "shape": "sphere", "material": "steel", "anchor": "bottom", "position": [0.2, 0.3, 0]},
+    {"name": "marble", "shape": "sphere", "material": "glass", "anchor": "bottom", "position": [0.75, -0.6, 0], "scale": 0.5}
+  ],
+  "lights": [{"type": "sun", "power": 3, "direction": [-0.5, 0.6, -1], "angle": 2}]
+}
+"##
+
+const ANIMATION: str = r##"{
+  "render": {"width": 960, "height": 540, "samples": 64, "fps": 24, "duration": 3},
+  "environment": {"color": "#cfd8e3", "top_color": "#7fa3d1", "strength": 0.6},
+  "materials": {
+    "floor": {"color": "#b8b2a7", "roughness": 0.7},
+    "rubber": {"color": "#c4512d", "roughness": 0.4},
+    "steel": {"color": "#d9d9de", "metallic": 1, "roughness": 0.2}
+  },
+  "objects": [
+    {"name": "floor", "shape": "plane", "material": "floor", "scale": 20},
+    {"name": "ball", "shape": "sphere", "material": "rubber", "anchor": "bottom", "scale": 0.8},
+    {"name": "crate", "shape": "box", "material": "steel", "anchor": "bottom", "position": [1.5, 0.6, 0]}
+  ],
+  "lights": [{"type": "sun", "power": 3, "direction": [-0.5, 0.6, -1], "angle": 2}],
+  "camera": {"from": [0.4, -1.6, 0.5]},
+  "animate": {
+    "objects.ball.position": {
+      "0s": [-1.5, 0, 2],
+      "0.6s": {"value": [-0.9, 0, 0], "ease": "in"},
+      "1.1s": {"value": [-0.4, 0, 1.2], "ease": "out"},
+      "1.6s": {"value": [0.1, 0, 0], "ease": "in"},
+      "2s": {"value": [0.5, -0.4, 0.5], "ease": "out"},
+      "2.4s": {"value": [0.9, -0.9, 0], "ease": "in"}
+    },
+    "objects.crate.rotation": {"0s": [0, 0, 0], "3s": [0, 0, 180]},
+    "camera.orbit": {"0s": [-15, 0], "3s": [15, 5]}
+  }
+}
+"##
+
+const BUILDING: str = r##"{
+  "render": {"width": 960, "height": 540, "samples": 128},
+  "environment": {"color": "#cfd8e3", "top_color": "#7fa3d1", "strength": 0.6},
+  "materials": {
+    "table": {"color": "#b8b2a7", "roughness": 0.7},
+    "glaze": {"color": "#1f6f78", "roughness": 0.15},
+    "clay": {"color": "#c98f62", "roughness": 0.8},
+    "steel": {"color": "#d9d9de", "metallic": 1, "roughness": 0.25}
+  },
+  "meshes": {
+    "mug": {"parts": [
+      {"name": "body", "shape": "cylinder", "size": [0.08, 0.08, 0.1], "round": 0.008},
+      {"name": "handle", "shape": "tube", "points": [[0.035, 0, 0.03], [0.07, 0, 0.025], [0.07, 0, -0.02], [0.035, 0, -0.03]], "radius": 0.006, "blend": 0.012},
+      {"name": "inside", "shape": "cylinder", "op": "cut", "size": [0.07, 0.07, 0.1], "round": 0.01, "position": [0, 0, 0.006], "blend": 0.003},
+      {"name": "foot", "shape": "box", "op": "paint", "material": "clay", "size": [0.1, 0.1, 0.03], "position": [0, 0, -0.05]}
+    ]},
+    "gear": {"parts": [
+      {"name": "disc", "shape": "cylinder", "size": [0.1, 0.1, 0.02]},
+      {"name": "teeth", "shape": "box", "size": [0.014, 0.012, 0.02], "top": 0.8, "position": [0.055, 0, 0], "around": {"count": 16}},
+      {"name": "bore", "shape": "cylinder", "op": "cut", "size": [0.03, 0.03, 0.1]},
+      {"name": "holes", "shape": "cylinder", "op": "cut", "size": [0.02, 0.02, 0.1], "position": [0.032, 0, 0], "around": {"count": 5}}
+    ]}
+  },
+  "objects": [
+    {"name": "table", "shape": "plane", "material": "table", "scale": 3},
+    {"name": "mug", "shape": "mug", "material": "glaze", "anchor": "bottom"},
+    {"name": "gear", "shape": "gear", "material": "steel", "anchor": "bottom", "position": [-0.13, 0.02, 0]}
+  ],
+  "camera": {"frame": ["mug", "gear"], "from": [0.2, -1.6, 1.1]},
+  "lights": [{"type": "sun", "power": 3, "direction": [-0.5, 0.6, -1], "angle": 2}]
+}
+"##
+
+const FACE: str = r##"{
+  "render": {"width": 720, "height": 720, "samples": 128, "fps": 24},
+  "environment": {"color": "#cfd8e3", "top_color": "#7fa3d1", "strength": 0.6},
+  "materials": {
+    "skin": {"color": "#e0a37e", "roughness": 0.5}, "lips": {"color": "#b4524c", "roughness": 0.4}, "inside": {"color": "#4a1518"},
+    "white": {"color": "#f2efe8", "roughness": 0.15}, "iris": {"color": "#3f7f8f", "roughness": 0.1}, "dark": {"color": "#0c0c0e", "roughness": 0.1},
+    "hair": {"color": "#4a2c1b", "roughness": 0.7}
+  },
+  "meshes": {
+    "lid": {"parts": [
+      {"name": "ball", "shape": "sphere", "size": 0.055},
+      {"name": "half", "shape": "box", "op": "cut", "size": [0.1, 0.1, 0.05], "position": [0, 0, -0.025]}
+    ]},
+    "face": {
+      "parts": [
+        {"name": "hair", "shape": "sphere", "size": [0.215, 0.225, 0.2], "position": [0, 0.02, 0.05], "material": "hair"},
+        {"name": "head", "shape": "sphere", "size": [0.2, 0.21, 0.25]},
+        {"name": "jaw", "shape": "sphere", "size": [0.13, 0.14, 0.12], "position": [0, -0.035, -0.075], "blend": 0.05},
+        {"name": "cheeks", "shape": "sphere", "size": 0.05, "position": [0.048, -0.07, -0.03], "mirror": "x", "blend": 0.04},
+        {"name": "nose", "shape": "tube", "points": [[0, -0.1, 0.02], [0, -0.122, -0.02]], "radius": [0.008, 0.013], "blend": 0.015},
+        {"name": "ears", "shape": "sphere", "size": [0.02, 0.045, 0.06], "position": [0.1, 0.01, 0], "mirror": "x", "blend": 0.01},
+        {"name": "lips", "shape": "tube", "points": [[-0.038, -0.0999, 0], [-0.017, -0.108, 0.0047], [0, -0.11, 0.0052], [0.017, -0.108, 0.0047], [0.038, -0.0999, 0], [0.017, -0.108, -0.0047], [0, -0.11, -0.0052], [-0.017, -0.108, -0.0047]], "closed": true, "radius": 0.0055, "position": [0, 0, -0.055], "blend": 0.006, "material": "lips"},
+        {"name": "mouth", "shape": "extrude", "op": "cut", "outline": [[-0.034, 0], [-0.017, 0.0015], [0, 0.002], [0.017, 0.0015], [0.034, 0], [0.017, -0.0015], [0, -0.002], [-0.017, -0.0015]], "curve": true, "height": 0.07, "rotation": [90, 0, 0], "position": [0, -0.11, -0.055], "material": "inside"},
+        {"name": "cavity", "shape": "sphere", "op": "cut", "size": [0.075, 0.06, 0.06], "position": [0, -0.062, -0.063], "material": "inside"},
+        {"name": "teeth", "shape": "box", "size": [0.044, 0.01, 0.012], "round": 0.004, "position": [0, -0.08, -0.046], "material": "white"},
+        {"name": "tongue", "shape": "sphere", "size": [0.036, 0.05, 0.016], "position": [0, -0.066, -0.084], "material": "lips"},
+        {"name": "sockets", "shape": "sphere", "op": "cut", "size": 0.052, "position": [0.04, -0.083, 0.03], "mirror": "x"},
+        {"name": "eyes", "shape": "sphere", "size": 0.05, "position": [0.04, -0.08, 0.03], "mirror": "x", "material": "white"},
+        {"name": "irises", "shape": "cylinder", "op": "paint", "size": [0.024, 0.024, 0.05], "rotation": [90, 0, 0], "position": [0.04, -0.11, 0.03], "mirror": "x", "material": "iris"},
+        {"name": "pupils", "shape": "cylinder", "op": "paint", "size": [0.011, 0.011, 0.05], "rotation": [90, 0, 0], "position": [0.04, -0.11, 0.03], "mirror": "x", "material": "dark"},
+        {"name": "lids", "shape": "lid", "rotation": [-38, 0, 0], "position": [0.04, -0.08, 0.03], "mirror": "x"},
+        {"name": "brows", "shape": "tube", "points": [[0.018, -0.112, 0.066], [0.042, -0.106, 0.075], [0.066, -0.09, 0.068]], "radius": [0.005, 0.006, 0.003], "mirror": "x", "material": "hair"}
+      ],
+      "morphs": {
+        "smile": {
+          "mouth": {"outline": [[-0.04, 0.01], [-0.022, 0.004], [0, 0.0], [0.022, 0.004], [0.04, 0.01], [0.022, -0.004], [0, -0.009], [-0.022, -0.004]]},
+          "cheeks": {"position": [0.053, -0.074, -0.02], "size": 0.056},
+          "lips": {"points": [[-0.0453, -0.0964, 0.013], [-0.022, -0.1066, 0.0072], [0, -0.11, 0.0032], [0.022, -0.1066, 0.0072], [0.0453, -0.0964, 0.013], [0.022, -0.1066, -0.0072], [0, -0.11, -0.0122], [-0.022, -0.1066, -0.0072]]}
+        },
+        "open": {
+          "mouth": {"outline": [[-0.028, -0.004], [-0.017, 0.007], [0, 0.01], [0.017, 0.007], [0.028, -0.004], [0.018, -0.026], [0, -0.032], [-0.018, -0.026]]},
+          "lips": {"points": [[-0.032, -0.1028, -0.004], [-0.017, -0.108, 0.0102], [0, -0.11, 0.0132], [0.017, -0.108, 0.0102], [0.032, -0.1028, -0.004], [0.018, -0.1047, -0.0292], [0, -0.107, -0.0352], [-0.018, -0.1047, -0.0292]]},
+          "jaw": {"position": [0, -0.036, -0.09]}
+        },
+        "oo": {
+          "mouth": {"outline": [[-0.021, 0], [-0.013, 0.007], [0, 0.01], [0.013, 0.007], [0.021, 0], [0.013, -0.008], [0, -0.011], [-0.013, -0.008]]},
+          "lips": {"points": [[-0.025, -0.1116, 0], [-0.013, -0.1148, 0.0102], [0, -0.116, 0.0132], [0.013, -0.1148, 0.0102], [0.025, -0.1116, 0], [0.013, -0.1148, -0.0112], [0, -0.116, -0.0142], [-0.013, -0.1148, -0.0112]]}
+        },
+        "blink": {
+          "lids": {"rotation": [62, 0, 0]}
+        },
+        "brows_up": {
+          "brows": {"position": [0, 0.002, 0.014]}
+        }
+      },
+      "clips": {
+        "talk": {"morphs": {
+          "open": {"0s": 0, "0.15s": 0.55, "0.3s": 0.15, "0.5s": 0.8, "0.7s": 0.1, "0.95s": 0, "1.2s": 0.6, "1.4s": 0, "1.6s": 0},
+          "oo": {"0s": 0, "0.7s": 0, "0.95s": 1, "1.2s": 0, "1.6s": 0}
+        }},
+        "blink": {"morphs": {"blink": {"0s": 0, "1.1s": 0, "1.2s": 1, "1.35s": 0, "2.7s": 0}}}
+      }
+    }
+  },
+  "objects": [
+    {"name": "ann", "shape": "face", "material": "skin", "clip": "blink", "blend": {"talk": 1}}
+  ],
+  "animate": {
+    "objects.ann.blend.talk": {"3.1s": 1, "3.2s": 0},
+    "objects.ann.morphs.smile": {"3.1s": 0, "3.5s": 1},
+    "objects.ann.morphs.brows_up": {"0.4s": 0, "0.7s": 1, "1.6s": 0},
+    "objects.ann.rotation": {"0s": [0, 0, -8], "1.6s": [3, 0, 10], "3.2s": [0, 0, -4], "4.5s": [-3, 0, 0]}
+  },
+  "camera": {"from": [0.2, -1, 0.05], "fov": 25},
+  "lights": [{"type": "area", "position": [-0.6, -1, 0.7], "size": [0.5, 0.5], "power": 12}]
+}
+"##
+
+const FIGURE: str = r##"{
+  "render": {"width": 960, "height": 540, "samples": 64, "fps": 24},
+  "environment": {"color": "#cfd8e3", "top_color": "#7fa3d1", "strength": 0.6},
+  "materials": {
+    "ground": {"color": "#a9b38f", "roughness": 0.9},
+    "dough": {"color": "#d98f4e", "roughness": 0.55},
+    "dark": {"color": "#1c1a1a", "roughness": 0.2},
+    "felt": {"color": "#b3322c", "roughness": 0.9},
+    "stone": {"color": "#d8d2c4", "roughness": 0.8},
+    "cloth": {"color": "#2f6690", "roughness": 0.9},
+    "wood": {"color": "#8a5a34", "roughness": 0.7}
+  },
+  "meshes": {
+    "hero": {
+      "bones": {
+        "spine": {"at": [0, 0, 0.5], "to": [0, 0, 0.8]},
+        "head": {"parent": "spine", "to": [0, 0, 1.1]},
+        "hat": {"parent": "head", "at": [0, 0, 1.12]},
+        "left_arm": {"parent": "spine", "at": [0.13, 0, 0.76], "to": [0.27, 0, 0.6], "mirror": "x"},
+        "left_forearm": {"parent": "left_arm", "to": [0.36, 0, 0.44], "mirror": "x"},
+        "left_leg": {"at": [0.08, 0, 0.48], "to": [0.08, 0, 0.27], "mirror": "x"},
+        "left_shin": {"parent": "left_leg", "to": [0.08, 0, 0.06], "mirror": "x"},
+        "left_foot": {"parent": "left_shin", "to": [0.08, -0.12, 0.04], "mirror": "x"}
+      },
+      "parts": [
+        {"name": "body", "shape": "tube", "points": [[0, 0, 0.52], [0, 0, 0.76]], "radius": [0.13, 0.1]},
+        {"name": "head", "shape": "sphere", "size": [0.3, 0.28, 0.28], "position": [0, 0, 0.99], "blend": 0.05},
+        {"name": "arms", "shape": "tube", "points": [[0.1, 0, 0.77], [0.27, 0, 0.6], [0.36, 0, 0.44]], "radius": [0.045, 0.038, 0.045], "mirror": "x", "blend": 0.04},
+        {"name": "legs", "shape": "tube", "points": [[0.08, 0, 0.5], [0.08, 0, 0.27], [0.08, 0, 0.06]], "radius": [0.07, 0.055, 0.05], "mirror": "x", "blend": 0.03},
+        {"name": "feet", "shape": "sphere", "size": [0.11, 0.2, 0.09], "position": [0.08, -0.04, 0.045], "mirror": "x", "blend": 0.03},
+        {"name": "eyes", "shape": "sphere", "size": 0.036, "position": [0.055, -0.128, 1.01], "mirror": "x", "material": "dark"},
+        {"name": "nose", "shape": "sphere", "size": 0.05, "position": [0, -0.14, 0.965], "blend": 0.01},
+        {"name": "brim", "shape": "cylinder", "size": [0.26, 0.26, 0.02], "round": 0.008, "position": [0, 0, 1.11], "bone": "hat", "material": "felt"},
+        {"name": "cone", "shape": "cone", "size": [0.18, 0.18, 0.22], "round": 0.01, "position": [0, 0, 1.22], "blend": 0.02, "bone": "hat", "material": "felt"}
+      ],
+      "clips": {
+        "walk": {
+          "hero": {"position": {"0s": [0, 0, -0.035], "0.25s": [0, 0, -0.012], "0.5s": [0, 0, -0.035], "0.75s": [0, 0, -0.012], "1s": [0, 0, -0.035]}},
+          "spine": {"rotation": {"0s": [4, 0, 7], "0.5s": [4, 0, -7], "1s": [4, 0, 7]}},
+          "hat": {"rotation": {"0s": [-4, 0, 0], "0.25s": [5, 0, 0], "0.5s": [-4, 0, 0], "0.75s": [5, 0, 0], "1s": [-4, 0, 0]}},
+          "left_foot": {
+            "reach": {"0s": [0.08, -0.13, 0.06], "0.4s": {"value": [0.08, 0.078, 0.06], "ease": "linear"}, "0.5s": {"value": [0.08, 0.112, 0.09], "ease": "linear"},
+                      "0.7s": [0.08, 0.02, 0.15], "0.9s": [0.08, -0.14, 0.08], "1s": [0.08, -0.13, 0.06]},
+            "rotation": {"0s": [0, 0, 0], "0.4s": [0, 0, 0], "0.5s": [28, 0, 0], "0.7s": [20, 0, 0], "0.9s": [-10, 0, 0], "1s": [0, 0, 0]}},
+          "right_foot": {
+            "reach": {"0s": [-0.08, 0.112, 0.09], "0.2s": [-0.08, 0.02, 0.15], "0.4s": [-0.08, -0.14, 0.08], "0.5s": [-0.08, -0.13, 0.06],
+                      "0.9s": {"value": [-0.08, 0.078, 0.06], "ease": "linear"}, "1s": {"value": [-0.08, 0.112, 0.09], "ease": "linear"}},
+            "rotation": {"0s": [28, 0, 0], "0.2s": [20, 0, 0], "0.4s": [-10, 0, 0], "0.5s": [0, 0, 0], "0.9s": [0, 0, 0], "1s": [28, 0, 0]}},
+          "left_arm": {"rotation": {"0s": [30, 0, 0], "0.5s": [-30, 0, 0], "1s": [30, 0, 0]}},
+          "right_arm": {"rotation": {"0s": [-35, 0, 0], "0.5s": [-25, 0, 0], "1s": [-35, 0, 0]}},
+          "left_forearm": {"rotation": {"0s": [-30, 0, 0]}},
+          "right_forearm": {"rotation": {"0s": [-75, 0, 0]}}
+        },
+        "nod": {"head": {"rotation": {"0s": [10, 0, 0], "1s": [-8, 0, 0], "2s": [10, 0, 0]}}}
+      }
+    },
+    "flag": {
+      "parts": [
+        {"name": "pole", "shape": "tube", "points": [[0, 0, -0.2], [0, 0, 1]], "radius": 0.012, "material": "wood"},
+        {"name": "cloth", "shape": "box", "size": [0.012, 0.3, 0.2], "round": 0.005, "position": [0, 0.155, 0.88], "material": "cloth"}
+      ]
+    },
+    "mill": {
+      "bones": {"rotor": {"at": [0, -0.27, 1.35]}},
+      "parts": [
+        {"name": "tower", "shape": "cylinder", "size": [0.8, 0.8, 1.4], "top": 0.6, "position": [0, 0, 0.7], "material": "stone"},
+        {"name": "door", "shape": "box", "op": "cut", "size": [0.22, 0.3, 0.4], "round": 0.05, "position": [0, -0.4, 0.17], "material": "dark"},
+        {"name": "roof", "shape": "cone", "size": [0.6, 0.6, 0.35], "position": [0, 0, 1.57], "material": "felt"},
+        {"name": "axle", "shape": "cylinder", "size": [0.08, 0.08, 0.25], "rotation": [90, 0, 0], "position": [0, -0.27, 1.35], "bone": "rotor", "material": "wood"},
+        {"name": "blades", "shape": "box", "size": [0.16, 0.02, 0.62], "rotation": [0, 0, 12], "position": [0, -0.36, 1.69], "around": {"count": 4, "axis": "y", "center": [0, 0, 1.35]}, "bone": "rotor", "material": "wood"}
+      ],
+      "clips": {"turn": {"rotor": {"rotation": {"0s": [0, 0, 0], "4s": [0, 360, 0]}}}}
+    }
+  },
+  "objects": [
+    {"name": "ground", "shape": "plane", "material": "ground", "scale": 30},
+    {"name": "hero", "shape": "hero", "material": "dough", "anchor": "bottom", "position": [-1, -0.5, 0], "rotation": [0, 0, 90], "clip": "walk"},
+    {"name": "friend", "shape": "hero", "material": "dough", "anchor": "bottom", "position": [-0.3, 0.6, 0], "rotation": [0, 0, 15], "clip": "nod",
+     "bones": {"left_forearm": {"reach": "ball", "grip": [0.6, 0, 0]}, "right_forearm": {"reach": [-0.354, 0.337, 0.62]}}},
+    {"name": "ball", "shape": "sphere", "material": "felt", "scale": 0.2, "position": [-0.238, 0.368, 0.62], "rotation": [0, 0, 15],
+     "on": "friend.right_forearm", "on_from": 1, "on_until": 3},
+    {"name": "mill", "shape": "mill", "material": "stone", "anchor": "bottom", "position": [1.3, 1, 0], "clip": "turn"},
+    {"name": "stump", "shape": "cylinder", "material": "wood", "anchor": "bottom", "position": [-0.238, 0.368, 0], "scale": [0.22, 0.22, 0.52]},
+    {"name": "flag", "shape": "flag", "on": "hero.right_forearm", "rotation": [105, 0, 0]}
+  ],
+  "animate": {
+    "objects.hero.position": {"0s": [-1, -0.5, 0], "4s": {"value": [1.08, -0.5, 0], "ease": "linear"}},
+    "objects.friend.bones.right_forearm.reach": {"0s": [-0.648, 0.507, 0.44], "1s": [-0.354, 0.337, 0.62], "2s": [-0.338, 0.31, 0.9], "3s": [-0.354, 0.337, 0.62], "4s": [-0.648, 0.507, 0.44]},
+    "objects.friend.bones.left_forearm.reach_amount": {"0s": 0, "1s": 1, "3s": 1, "4s": 0}
+  },
+  "camera": {"frame": ["hero", "friend", "mill"], "from": [0.35, -1.6, 0.35], "zoom": 1.15},
+  "lights": [{"type": "sun", "power": 3, "direction": [-0.5, 0.6, -1], "angle": 2}]
+}
+"##
+
+pub struct Usage { message: str }
+
+@derive(std.Json)
+priv struct Failure { ok: bool = false, errors: Vec<Issue> }
+@derive(std.Json)
+priv struct Checked {
+    ok: bool = true
+    @std.Json(omit_empty: true)
+    warnings: Vec<str>
+    triangles: u64
+    bounds: BoundsReport
+    @std.Json(omit_empty: true)
+    duration: Option<f64>
+    @std.Json(omit_empty: true)
+    frames: Option<u64>
+    @std.Json(omit_empty: true)
+    movement: Option<MotionReport>
+    @std.Json(omit_empty: true)
+    physics: Option<PhysicsReport>
+    @std.Json(omit_empty: true)
+    voice: Option<VoiceReport>
+}
+@derive(std.Json)
+priv struct Inspected {
+    ok: bool = true, x: u32, y: u32
+    @std.Json(omit_empty: true)
+    object: Option<str>
+    @std.Json(omit_empty: true)
+    shot: str = ""
+    @std.Json(omit_empty: true)
+    position: Vec<f64>
+    /// The same as something that is `on` the object has it for its `position`, if that is another one.
+    @std.Json(omit_empty: true)
+    on: Vec<f64> = []
+    @std.Json(omit_empty: true)
+    normal: Vec<f64>
+    @std.Json(omit_empty: true)
+    distance: Option<f64>
+}
+
+priv struct Shot {
+    name: str, sets: Vec<str>, time: f64
+    /// Ignores how the scene moves its camera.
+    fixed: bool = false
+}
+
+priv struct Args {
+    words: Vec<str> = [], out: Option<str> = .None, sets: Vec<str> = [], shots: Vec<Shot> = [], sheet: bool = false, quality: Quality = .Final
+    time: Option<f64> = .None, strip: u64 = 0
+    /// Moments as they were asked for, if there are several or they are words of the voice, and what they are in seconds, see `moments_heard`.
+    moments: Vec<str> = [], times: Vec<f64> = []
+    /// What to say if `--time rest` found no rest, see `settled`.
+    unrest: str = ""
+    only: str = "", without: Vec<str> = [], afresh: bool = false
+    /// Whether the background Kiln does it, and the options as they were given, for that.
+    later: bool = false, options: Vec<str> = []
+    /// The computer that is to do it.
+    on: str = ""
+    /// Only for sprites.
+    /// `headings` count in sixteenths, from the south on.
+    headings: Vec<u64> = [], clips: Vec<str> = [], fps: f64 = 0.0, normals: bool = false
+    /// The part of the picture that is wanted, and how close; see `crop.blood`.
+    crop: Option<Wanted> = .None, closer: f32 = 1.0
+    /// Only for compare: the files of the first scene lie beside the second.
+    beside: bool = false
+}
+
+/// Reads `close look_at=ball zoom=3`. Words without a `=` belong to what comes before them, so names can have spaces.
+priv fn read_shot(text: str, count: u64) -> Shot fails { Usage } {
+    let name = ""
+    let fields: Vec<str> = []
+    for w in text.split(" ") {
+        if w.is_empty() { continue }
+        if w.contains("=") { fields.push(w.clone()) } else if fields.len() > 0 { fields[fields.len() - 1].push(" $w") } else { name = if name.is_empty() { w.clone() } else { "$name $w" } }
+    }
+    let shot = Shot { name: if name.is_empty() { "shot${count + 1}" } else { name }, sets: [], time: -1.0 }
+    for f in fields {
+        if f.starts_with("time=") {
+            shot.time = seconds_of(f[5..].clone())?
+        } else if f.starts_with("render.") || f.starts_with("animate.") {
+            fail Usage { message: "a shot can't change $f; use --set" }
+        } else {
+            let eq = f.find("=") ?? 0
+            shot.sets.push(if f[..eq].contains(".") { f.clone() } else { "camera.$f" })
+        }
+    }
+    move shot
+}
+
+/// `--time rest`: when all that falls has come to rest.
+const REST: str = "rest"
+
+/// The same, with that moment in seconds. A film may end while things still fall, but a picture of them at rest shouldn't, so `doc` loses its
+/// `duration`.
+priv fn settled(a: Args, mut doc: std.json.Value, dir: str) -> Args needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Usage, Issue, Invalid } {
+    let out = a.clone()
+    if position_of(a.moments, REST) is .None { return move out }
+    if is_montage(doc) { fail Usage { message: "--time rest is for one scene, and this is a film that is cut from several: use the file of the one you mean" } }
+    if child(child(doc, "render"), "duration").as_f64() is .Some(_) { doc = assign(doc, "render.duration=null")? }
+    let own = doc.clone()
+    for s in first_sets(a) { own = assign(own, s)? }
+    let l = Library { shelf: shelf() }
+    let script = open_script(own, dir, mut l)?
+    let .Some(f) = script.fall else { fail Usage { message: "nothing falls here, so nothing comes to rest: give things `physics`, or --time a number of seconds" } }
+    let end: f64 = 0.0
+    for w in f.all { end = std.f64.max(end, (w.first + w.way.len()).to_f64() / BEATS.to_f64()) }
+    let names: Vec<str> = []
+    let s = script.at(0.0)
+    // What fell out of the scene is gone for good, and that is told already.
+    for r in f.rests { if r.time is .None && r.lost == 0 { names.push(quote(s.objects[r.object].name)) } }
+    if names.len() > 0 { out.unrest = "${std.text.join(names, ", ")} still move${if names.len() == 1 { "s" } else { "" }} after ${number(std.f64.round(end * 10.0) / 10.0)}s, so this isn't at rest yet" }
+    for i in 0..out.moments.len() { if out.moments[i] == REST { out.moments[i] = number(end) } }
+    if out.moments.len() == 1 { out.time = .Some(end) }
+    move out
+}
+
+/// The same, with words of the voice as the times when they are said. Several moments are a strip.
+priv fn moments_heard(a: Args, doc: std.json.Value, dir: str) -> Args needs { std.sys.Fs } fails { Usage, Issue, Invalid } {
+    let out = a.clone()
+    if a.moments.is_empty() || a.time is .Some(_) { return move out }
+    let issues: Vec<Issue> = []
+    let worded = false
+    for x in a.moments { if x.starts_with("@") { worded = true } }
+    let voice: Option<Voice> = if worded { voice_of(doc, dir, mut issues) } else { .None }
+    if !issues.is_empty() { fail Invalid { issues: move issues } }
+    out.times.clear()
+    for x in a.moments {
+        if !x.starts_with("@") {
+            out.times.push(seconds_of(x)?)
+            continue
+        }
+        let .Some(v) = voice else { fail Usage { message: "--time $x is a word of the voice, and there is no `voice` here" } }
+        let said_at = v.when(x[1..].clone(), v.from_, false) catch { Issue { message, suggestion, .. } => fail Usage { message: "--time $x: ${Issue { path: "", message, suggestion }.text()}" } }
+        out.times.push(said_at - v.from_)
+    }
+    if out.times.len() == 1 { out.time = .Some(out.times[0]) }
+    move out
+}
+
+/// The same where there can be only one.
+priv fn of_one(a: Args, mut doc: std.json.Value, dir: str) -> Args needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Usage, Issue, Invalid } {
+    if a.moments.len() > 1 { fail Usage { message: "this looks at one moment, and --time has ${a.moments.len()}" } }
+    moments_heard(settled(a, mut doc, dir)?, doc, dir)?
+}
+
+priv fn seconds_of(text: str) -> f64 fails { Usage } {
+    let digits: str = if text.ends_with("s") { text[..text.len() - 1].clone() } else { text.clone() }
+    let t = std.num.parse_f64(digits) ?? -1.0
+    if !(t >= 0.0 && t <= 86400.0) { fail Usage { message: "expected a time in seconds, or `rest`, got ${quote(text)}" } }
+    t
+}
+
+const TAKES_VALUE: [str; 15] = ["--crop", "--closer", "--directions", "--clips", "--fps", "--on", "--without", "--only", "-o", "--set", "--samples", "--size", "--shot", "--time", "--strip"]
+
+priv fn read_args(argv: [str]) -> Args fails { Usage } {
+    let a = Args {}
+    let i: u64 = 0
+    while i < argv.len() {
+        let w = argv[i].clone()
+        i += 1
+        if w.starts_with("--") && w != "--later" && w != "--on" { a.options.push(w.clone()) }
+        if w == "--later" { a.later = true } else if w == "--afresh" { a.afresh = true } else if w == "--sheet" { a.sheet = true } else if w == "--normals" { a.normals = true } else if w == "--beside" { a.beside = true } else if w == "--draft" || w == "--solid" || w == "--quick" || w == "--fast" {
+            if a.quality != .Final { fail Usage { message: "pick one of --quick, --draft and --solid" } }
+            a.quality = if w == "--draft" { .Draft } else if w == "--quick" { .Quick } else if w == "--fast" { .Fast } else { .Solid }
+        } else if position_of(TAKES_VALUE, w) is .Some(_) {
+            if i >= argv.len() { fail Usage { message: "$w needs a value" } }
+            let v = argv[i].clone()
+            i += 1
+            if w != "-o" && w != "--on" { a.options.push(v.clone()) }
+            if w == "--crop" { a.crop = .Some(read_region(v)?) } else if w == "--closer" { a.closer = read_closer(v)? } else if w == "--directions" {
+                a.headings = read_headings(v)?
+            } else if w == "--fps" {
+                a.fps = std.num.parse_f64(v) ?? 0.0
+                if !(a.fps >= 0.1 && a.fps <= 120.0) { fail Usage { message: "--fps takes a number up to 120" } }
+            } else if w == "--clips" { for c in v.split(",") { if !c.trim().is_empty() { a.clips.push(c.trim().clone()) } } } else if w == "--on" { a.on = v } else if w == "--without" { for n in read_without(v)? { a.without.push(n.clone()) } } else if w == "--only" { a.only = v } else if w == "-o" { a.out = .Some(v) } else if w == "--set" { a.sets.push(v) } else if w == "--samples" { a.sets.push("render.samples=$v") } else if w == "--shot" {
+                let shot = read_shot(v, a.shots.len())?
+                for s in a.shots { if s.name == shot.name { fail Usage { message: "two shots are called ${quote(shot.name)}" } } }
+                a.shots.push(move shot)
+            } else if w == "--time" {
+                a.moments = [x.trim().clone() for x in v.split(",") if !x.trim().is_empty()]
+                for x in a.moments { if !x.starts_with("@") && x != REST { let _ = seconds_of(x)? } }
+                if a.moments.len() > 100 { fail Usage { message: "--time takes up to 100 moments" } }
+                if a.moments.len() == 1 && !a.moments[0].starts_with("@") && a.moments[0] != REST { a.time = .Some(seconds_of(a.moments[0])?) }
+            } else if w == "--strip" {
+                let n = std.num.parse_u32(v) ?? 0
+                if n < 2 || n > 100 { fail Usage { message: "--strip takes a number from 2 to 100" } }
+                a.strip = n.to_u64()
+            } else {
+                let parts: Vec<str> = [p.clone() for p in v.split("x")]
+                if parts.len() != 2 { fail Usage { message: "--size takes WIDTHxHEIGHT, such as 1920x1080" } }
+                a.sets.push("render.width=${parts[0]}")
+                a.sets.push("render.height=${parts[1]}")
+            }
+        } else if w.starts_with("-") && w != "-" {
+            fail Usage { message: "there is no option $w; see `kiln help`" }
+        } else { a.words.push(w) }
+    }
+    if a.closer != 1.0 && a.crop is .None { fail Usage { message: "--closer goes with --crop; to bring the camera closer, use --shot \"close zoom=3\"" } }
+    move a
+}
+
+priv fn seconds(from_: u64, to: u64) -> f64 { short((to - from_).to_f32() / 1.0e9) }
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str(text))? }
+
+priv fn folder_of(path: str) -> str {
+    let p = std.path.parent(path) ?? "."
+    if p.is_empty() { "." } else { p }
+}
+
+/// A scene that shows a model on a floor, playing its first clip.
+priv fn model_scene(path: str) -> str needs { std.sys.Fs } fails { BadMesh, std.sys.IoError } {
+    let l = Library {}
+    let m = l.models[l.open(path)?]
+    let name = std.text.join(words_of((std.path.file_name(path) ?? "model").replace(".glb", "")), "_")
+    if name.is_empty() { name = "model" }
+    let size = m.bounds().size()
+    let floor = std.f64.ceil((size.x + size.y + size.z).to_f64() * 5.0)
+    let clip = if m.clips.len() > 0 { ", \"clip\": ${quote(m.clips[0].name)}" } else { "" }
+    r##"{
+  "render": {"width": 960, "height": 540, "samples": 64},
+  "environment": {"color": "#cfd8e3", "top_color": "#7fa3d1", "strength": 0.6},
+  "materials": {"floor": {"color": "#b8b2a7", "roughness": 0.7}},
+  "meshes": {"@name": {"file": @file}},
+  "objects": [
+    {"name": "floor", "shape": "plane", "material": "floor", "scale": @floor},
+    {"name": "@name", "shape": "@name", "anchor": "bottom"@clip}
+  ],
+  "camera": {"from": [0.5, -1.6, 0.4]},
+  "lights": [{"type": "sun", "power": 3, "direction": [-0.5, 0.6, -1], "angle": 2}]
+}
+"##.replace("@name", name).replace("@file", quote(path)).replace("@floor", number(std.f64.max(floor, 0.001))).replace("@clip", clip)
+}
+
+/// An object without its ties to others, as JSON.
+priv fn by_itself(o: std.json.Value) -> str {
+    let fields: Vec<str> = []
+    for k in keys_of(o) {
+        if k == "on" || k == "on_from" || k == "on_until" || k == "physics" { continue }
+        if k != "bones" {
+            fields.push("${quote(k)}: ${child(o, k).encode()}")
+            continue
+        }
+        let bones: Vec<str> = []
+        for b in keys_of(child(o, k)) {
+            let moved = child(child(o, k), b)
+            let tied = child(moved, "reach").as_str() is .Some(_)
+            let left: Vec<str> = ["${quote(f)}: ${child(moved, f).encode()}" for f in keys_of(moved) if !(tied && (f == "reach" || f == "grip"))]
+            bones.push("${quote(b)}: {${std.text.join(left, ", ")}}")
+        }
+        fields.push("\"bones\": {${std.text.join(bones, ", ")}}")
+    }
+    "{${std.text.join(fields, ", ")}}"
+}
+
+/// Whether any key of a track is the name of something.
+priv fn names_others(keyed: std.json.Value) -> bool {
+    for k in keys_of(keyed) { if child(keyed, k).as_str() is .Some(_) || child(child(keyed, k), "value").as_str() is .Some(_) { return true } }
+    false
+}
+
+/// The scene without any objects but `name` and planes, seen by the default camera.
+priv fn only_object(doc: std.json.Value, name: str) -> std.json.Value fails { Issue } {
+    let objects = child(doc, "objects")
+    let kept: Vec<str> = []
+    let names: Vec<str> = []
+    let found = false
+    for i in 0..objects.len() {
+        let .Some(o) = objects.at_view(i) else { continue }
+        let n = text(o, .Null, "name")
+        if n == name { found = true }
+        if n == name || text(o, .Null, "shape") == "plane" { kept.push(by_itself(o)) }
+        names.push(n)
+    }
+    if !found { fail Issue { path: "--only $name", message: "there is no object called ${quote(name)}", suggestion: suggest(name, names) } }
+    let moves: Vec<str> = []
+    let animate = child(doc, "animate")
+    for k in keys_of(animate) {
+        let p = split_path(k)
+        if p.len() > 2 && p[0] == "objects" && (p[2] == "on" || p[p.len() - 1] == "reach" && names_others(child(animate, k))) { continue }
+        if p[0] != "camera" && (p[0] != "objects" || p.len() < 2 || p[1] == name) { moves.push("${quote(k)}: ${child(animate, k).encode()}") }
+    }
+    let out = assign(doc, "objects=[${std.text.join(kept, ", ")}]")?
+    if animate.is_object() { out = assign(out, "animate={${std.text.join(moves, ", ")}}")? }
+    if child(doc, "camera").is_object() { out = assign(out, "camera={\"frame\": [${quote(name)}]}")? }
+    move out
+}
+
+/// A scene document with this run's changes, and the folder its files are in.
+/// The text of the scene that the command line names, and the folder it counts from. Standard input has it only once.
+priv fn read_text(a: Args) -> (str, str) needs { std.sys.Fs, std.sys.Stdio } fails { Usage, BadMesh, std.sys.IoError } {
+    if a.words.len() < 2 { fail Usage { message: "which scene? Give a path, or - for standard input" } }
+    let path = a.words[1].clone()
+    if path.ends_with(".glb") { return (model_scene(path)?, ".") }
+    if path == "-" { return (std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(std.sys.Stdio.read_all_bytes(1 << 30)?)), ".") }
+    (std.text.from_utf8_lossy(std.sys.Fs.read(path)?), folder_of(path))
+}
+
+/// A scene with everything from --set and --only.
+priv fn doc_of(text: str, a: Args) -> std.json.Value fails { Issue } {
+    let doc = parse(text)?
+    for s in a.sets { doc = assign(doc, s)? }
+    if !a.only.is_empty() { doc = only_object(doc, a.only)? }
+    move doc
+}
+
+priv fn read_doc(a: Args) -> (std.json.Value, str) needs { std.sys.Fs, std.sys.Stdio } fails { Usage, Issue, BadMesh, std.sys.IoError } {
+    let (text, dir) = read_text(a)?
+    (doc_of(text, a)?, dir)
+}
+
+priv fn save(path: str, move pixels: Vec<u8>, film: [f32], w: u32, h: u32) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, image.Error } {
+    if path.ends_with(".pfm") { put_picture(path, to_pfm(film, w, h))? } else { put_picture(path, png_of(w, h, move pixels)?)? }
+}
+
+/// Writes a file that can be made again. `Fs.write` waits until the disk has it for good, twice, which takes longer than a small picture. Here too
+/// nobody ever sees half a file.
+priv fn put_picture(path: str, data: Vec<u8>) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    // Links and files with rights of their own are left to those who know how.
+    let plain = try { let s = std.sys.Fs.stat(path)?; s.kind is .File && s.mode & 0o777 == 0o644 } catch { std.sys.IoError { kind, .. } => kind is .NotFound }
+    if !plain { return std.sys.Fs.write(path, data)? }
+    let next = "$path.${std.sys.Clock.now()}.part"
+    let fd = std.sys.Fs.open(next, .CreateNew)?
+    let wrote = try { std.sys.Fs.write_all(fd, data)?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close(move fd)?
+    // The usual way says what is wrong.
+    if !wrote {
+        std.sys.Fs.remove(next)?
+        return std.sys.Fs.write(path, data)?
+    }
+    std.sys.Fs.rename(next, path)?
+}
+
+priv fn quality_name(q: Quality) -> str { match q { .Final => "final", .Quick => "quick", .Fast => "fast", .Draft => "draft", .Solid => "solid" } }
+
+priv fn camera_report(v: View) -> CameraReport { CameraReport { position: point(v.position), look_at: point(v.look_at), fov: short(v.fov), focus_distance: short(v.focus), tall: if v.tall > 0.0 { .Some(short(v.tall)) } else { .None } } }
+
+/// What the first `--shot` changes, if there is one.
+priv fn first_sets(a: Args) -> Vec<str> { if a.shots.len() > 0 { a.shots[0].sets.clone() } else { [] } }
+
+/// Refuses early what would otherwise fail after a long render.
+priv fn check_out(out: str, a: Args, films: bool) needs { std.sys.Fs } fails { Usage } {
+    let many = a.shots.len() > 1 || a.strip > 0 || a.sheet || a.moments.len() > 1
+    if !out.ends_with(".png") && !out.ends_with(".pfm") && !out.ends_with(".mp4") { fail Usage { message: "can't write $out; use a name that ends in .png, .pfm or .mp4" } }
+    if out.ends_with(".pfm") && (many || films || a.quality == .Solid) { fail Usage { message: ".pfm is for one picture with real light; use .png" } }
+    if films && many { fail Usage { message: "a film is one shot; drop --sheet, --strip and all but one --shot, or write a .png" } }
+    if a.moments.len() > 1 && (a.shots.len() > 1 || a.sheet || a.strip > 0) { fail Usage { message: "several moments make a sheet of one shot; drop --sheet, --strip and all but one --shot" } }
+    if films && !a.moments.is_empty() { fail Usage { message: "--time picks one moment, so write a .png" } }
+    if films && a.crop is .Some(_) { fail Usage { message: "--crop is for pictures; to see it move, write a .png and add --strip 8" } }
+    if a.strip > 0 && (a.shots.len() > 1 || a.sheet || !a.moments.is_empty()) { fail Usage { message: "--strip is one shot at several times; drop --sheet, --time and all but one --shot" } }
+    let folder = folder_of(out)
+    if !(std.sys.Fs.exists(folder) ?? false) { fail Usage { message: "can't write $out: there is no folder $folder" } }
+}
+
+/// A script for one shot, and its job at the given size.
+pub fn Stage.plan(mut st: Stage, doc: std.json.Value, dir: str, sets: [str], a: Args, columns: u32) -> Job needs { std.sys.Fs, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, std.sys.IoError } {
+    let own = doc.clone()
+    for s in sets { own = assign(own, s) catch { Issue { path, message, suggestion } => fail Issue { path: path.replace("--set", "--shot"), message, suggestion } } }
+    let script = open_script(own, dir, mut st.library)?
+    let r = script.at(0.0).render
+    let framing = if script.lies_flat() is .Some(f) { Option.Some(f) } else { st.framing(script, r.width.to_f32() / r.height.to_f32())? }
+    Job { script: move script, framing, width: std.num.max(r.width / columns, 1), height: std.num.max(r.height / columns, 1), quality: a.quality }
+}
+
+/// A film has one exposure throughout, or its brightness would pump.
+pub fn Stage.settle_exposure(mut st: Stage, mut j: Job, from_: f64, length: f64) needs { Gpu, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    if j.quality == .Solid || !j.script.at(0.0).render.auto_exposure || j.script.at(0.0).look.is_drawn() { return }
+    let quick = Job { script: j.script.twin(), framing: j.framing, width: std.num.max(j.width / 4, 1), height: std.num.max(j.height / 4, 1), quality: .Draft }
+    if j.script.fall is .Some(f) { quick.script.fall = .Some(f.twin()) }
+    let sum: f32 = 0.0
+    for i in 0u64..5 { sum += st.take(quick, from_ + length * i.to_f64() / 4.0)?.stops }
+    j.stops = .Some(sum / 5.0)
+}
+
+/// A film has the same few colours throughout, or they would flicker.
+pub fn Stage.settle_colors(mut st: Stage, mut j: Job, from_: f64, length: f64) needs { Gpu, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { GpuError, BadMesh, std.sys.IoError } {
+    let l = j.script.at(0.0).look
+    let .Best { many } = l.palette else { return }
+    if j.quality == .Solid { return }
+    let quality = j.quality
+    if !l.is_drawn() { j.quality = .Draft }
+    j.colors = .Some([])
+    let some: Vec<Vec<u8>> = []
+    for i in 0u64..5 {
+        let p = st.take(j, from_ + length * i.to_f64() / 5.0)?
+        some.push(move p.pixels)
+    }
+    j.quality = quality
+    j.colors = .Some(best_colors(some, many.to_u64()))
+}
+
+/// `frames/####.png` for frame 7 is `frames/0007.png`.
+priv fn numbered(out: str, n: u64) -> str {
+    let at = out.find("#") ?? 0
+    let end = at
+    while end < out.len() && out.byte(end) == '#' { end += 1 }
+    let digits = "$n"
+    while digits.len() < end - at { digits = "0$digits" }
+    "${out[..at]}$digits${out[end..]}"
+}
+
+/// What the commands that render share.
+pub struct Desk {
+    stage: Stage, doc: std.json.Value, dir: str, out: str, t0: u64
+    /// For the background Kiln: where to keep what is done so far, and whom to tell about it.
+    folder: str = ""
+    line: Option<Line> = .None
+    /// Whether others put frames of it into the folder too.
+    shared: bool = false
+    /// When it last sent a picture, and how long the last frames took.
+    shown: u64 = 0
+    paces: Vec<u64> = []
+    /// What part of the frames so far had to be made. The rest was there.
+    making: f64 = 1.0
+}
+
+/// Frames that are taken again after a break, as smoothing over time goes by the ones before.
+const RUN_UP: u64 = 6
+
+/// Whether it is time for another small picture.
+priv fn Desk.shows_now(d: Desk, last: bool) -> bool needs { std.sys.Clock } { d.shown == 0 || last || std.sys.Clock.now() > d.shown + 400_000_000 }
+
+/// Says how far it is, with a small picture every now and then if there is one.
+pub fn Desk.tell(mut d: Desk, p: [u8], w: u32, h: u32, done: u64, of: u64) needs { std.sys.Net, std.sys.Clock } {
+    let .Some(l) = d.line.take() else { return }
+    let l = move l
+    let now = std.sys.Clock.now()
+    let left = ""
+    if d.paces.len() > 0 {
+        // The one in the middle, as some had to wait for a person at work.
+        let all = d.paces.clone()
+        all.sort()
+        left = ", \"left\": ${((all[all.len() / 2] * (of - done)).to_f64() * d.making).to_u64() / 1_000_000_000}"
+    }
+    let small: Vec<u8> = []
+    if p.len() > 0 && d.shows_now(done == of) {
+        d.shown = now
+        small = thumbnail(p, w, h, 360)
+    }
+    l.send("{\"at\": $done, \"of\": $of$left}", small)
+    // Whoever is slow to listen doesn't slow the work down, but nobody wants to pile up pictures either.
+    if l.outbox.len() - l.sent > 4 << 20 { l.push_out() } else { l.flush() }
+    d.line = .Some(move l)
+}
+
+/// A small .png of a picture, no side longer than `most`.
+priv fn thumbnail(p: [u8], w: u32, h: u32, most: u32) -> Vec<u8> {
+    let k = std.num.max((std.num.max(w, h) + most - 1) / most, 1)
+    let (sw, sh) = (std.num.max(w / k, 1), std.num.max(h / k, 1))
+    let out: Vec<u8> = Vec.filled(sw.to_u64() * sh.to_u64() * 4, 255)
+    for y in 0..sh { for x in 0..sw {
+        let sum: [u32; 4] = [0, 0, 0, 0]
+        for j in 0..k { for i in 0..k {
+            let at = ((y * k + j) * w + x * k + i).to_u64() * 4
+            let a = p[at + 3].to_u32()
+            for c in 0u64..3 { sum[c] += p[at + c].to_u32() * a }
+            sum[3] += a
+        } }
+        let to = (y * sw + x).to_u64() * 4
+        for c in 0u64..3 { out[to + c] = (sum[c] / std.num.max(sum[3], 1)).to_u8() }
+        out[to + 3] = (sum[3] / (k * k)).to_u8()
+    } }
+    image.png_encode(image.Image { w: sw, h: sh, pixels: move out }) catch { _ => [] }
+}
+
+/// The file for the frames from number `i` on.
+priv fn Desk.part_of(d: Desk, i: u64) -> str { if d.folder.is_empty() { d.out.clone() } else { "${d.folder}/part-$i.${if d.out.ends_with(".mp4") { "mp4" } else { "png" }}" } }
+
+/// Puts a finished file in its place, in one go even if that is on another disk.
+priv fn move_to(from_: str, out: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ok = try {
+        std.sys.Fs.rename(from_, out)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if ok { return }
+    let _ = std.sys.Fs.copy_file(from_, "$out.part")?
+    std.sys.Fs.rename("$out.part", out)?
+    std.sys.Fs.remove(from_)?
+}
+
+/// Says how many of its frames are done, without a picture.
+priv fn Desk.report(mut d: Desk, done: u64, of: u64) needs { std.sys.Net } {
+    let .Some(l) = d.line.take() else { return }
+    let l = move l
+    l.say("{\"at\": $done, \"of\": $of}")
+    l.flush()
+    d.line = .Some(move l)
+}
+
+/// The pixels of a frame that another computer made, if it is here already.
+priv fn Desk.brought(d: Desk, i: u64, w: u32, h: u32) -> Vec<u8> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read("${d.folder}/frame-$i.png") catch { std.sys.IoError { .. } => return [] }
+    let pic = image.decode(data, image.Caps { max_pixels: 1 << 28 }) catch { _ => return [] }
+    let image.Image { w: wide, h: tall, pixels } = move pic
+    if wide == w && tall == h { pixels } else { [] }
+}
+
+/// How long to wait for someone to say which frames are next. Others may need the graphics card meanwhile, and going on
+/// later takes only a moment.
+const IDLE_NANOS: u64 = 10_000_000_000
+
+/// Makes the frames that another computer asks for, for as long as it does. They go into the folder that is meant for
+/// them, each as a .png with its number, and a line says so.
+priv fn asked_frames(mut d: Desk, a: Args, move due: Vec<u64>) needs { std.sys.Host, std.os.Libc, Gpu, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, GpuError, image.Error, std.sys.IoError } {
+    let reel = d.stage.reel(d.doc, d.dir, first_sets(a), a, 1)?
+    for k in 0..reel.cuts.len() { reel.cuts[k].job.coarse = 4 }
+    open_device(a.without)?
+    let frames = reel.frames
+    let into = folder_of(d.out)
+    let due = move due
+    let calm = std.sys.Clock.now()
+    loop {
+        let .Some(line) = d.line.take() else { return }
+        let l = move line
+        let _ = l.hear()
+        while l.next() is .Some(w) { if w.head.get_view("frames") is .Some(f) { due = numbers_in(f.to_owned()) } }
+        l.flush()
+        let now = std.sys.Clock.now()
+        let next: Option<u64> = if due.len() > 0 { .Some(due[0]) } else { .None }
+        if next is .None { wait_for(l, Line {}, 1000) }
+        let open = l.open
+        d.line = .Some(move l)
+        if !open || next is .None && now > calm + IDLE_NANOS { return }
+        let .Some(i) = next else { continue }
+        due = due[1..].to_vec()
+        if i >= frames { continue }
+        if !std.sys.Fs.exists("$into/$i.png")? {
+            let k = reel.at(i)
+            d.stage.settle(mut reel.cuts[k])?
+            reel.cuts[k].job.frame = .Some(i)
+            let c = reel.cuts[k]
+            let (wide, tall) = (c.job.width, c.job.height)
+            let p = d.stage.take(c.job, c.time(i, reel.fps))?
+            let like = reel.cuts[k].job.twin()
+            let _ = d.stage.overlay(mut reel, k, i.to_f64() / reel.fps, like, .None, mut p.pixels)?
+            save("${d.folder}/next.png", move p.pixels, [], wide, tall)?
+            std.sys.Fs.rename("${d.folder}/next.png", "$into/$i.png")?
+        }
+        calm = std.sys.Clock.now()
+        if d.line.take() is .Some(m) {
+            let m = move m
+            m.say("{\"line\": \"$i\"}")
+            m.flush()
+            d.line = .Some(move m)
+        }
+    }
+}
+
+/// How many frames of a film without rays are being made at any time.
+const IN_HAND: u64 = 3
+/// How many moments of such a film are read at once.
+const READ_AHEAD: u64 = 16
+
+/// Tracing stays in order, even with a denoiser that remembers the last frame.
+pub fn Stage.while_encoding(mut st: Stage, j: Job, time: f64, pixels: Vec<u8>) -> (Picture, Vec<u8>) needs { Gpu, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { GpuError, BadMesh, image.Error, std.sys.IoError } {
+    let (picture, encoded) = scope {
+        let writing = fork { image.png_encode(image.Image { w: j.width, h: j.height, pixels: pixels.clone() })? }
+        errdefer std.tasks.Task.cancel(move writing)
+        let p = st.take(j, time)?
+        (move p, std.tasks.Task.join(move writing))
+    }
+    match move encoded {
+        .Ok(data) => (move picture, move data)
+        .Err(e) => fail e
+    }
+}
+
+priv fn has_sound(r: Montage) -> bool {
+    for c in r.cuts { if !c.silent && child(c.job.script.doc, "sounds").len() > 0 { return true } }
+    r.over is .Some(_)
+}
+
+priv fn film(mut d: Desk, a: Args, person: bool) -> MovieReport needs { std.sys.Host, Gpu, Movie, Ears, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, GpuError, image.Error, std.sys.IoError } {
+    let sets = first_sets(a)
+    let reel = d.stage.reel(d.doc, d.dir, sets, a, 1)?
+    let movie = d.out.ends_with(".mp4")
+    let (wide, tall) = (reel.cuts[0].job.width, reel.cuts[0].job.height)
+    if reel.duration <= 0.0 { fail Usage { message: "nothing is animated: add keys to `animate`, or set `render.duration`" } }
+    if movie && (wide % 2 == 1 || tall % 2 == 1) { fail Usage { message: ".mp4 needs an even width and height, not ${wide}x$tall" } }
+    for k in 0..reel.cuts.len() {
+        reel.cuts[k].job.coarse = 4
+        reel.cuts[k].job.raw = false
+        // An .mp4 can't be see-through.
+        reel.cuts[k].job.solid = movie
+    }
+    // A sound that can't be read is better heard of before all the work.
+    let records = Records {}
+    let mix = if movie { d.stage.mix_all(reel, mut records)? } else { Mix {} }
+    open_device(a.without)?
+    d.stage.hasty = movie && Gpu.shortcuts() & TRIANGLES != 0 && position_of(a.without, "triangles") is .None
+    for c in reel.cuts { if a.quality != .Fast && !read_look(child(c.job.script.doc, "look")).is_plain_paint() { d.stage.hasty = false } }
+    let (fps, frames) = (reel.fps, reel.frames)
+    let err: [u8; 512] = [0; 512]
+    let watches: Vec<Watch> = [Watch {} for _ in reel.cuts]
+    let samples: u32 = 0
+    let denoiser = ""
+    // The last picture, and the moment it shows, as one drawing can stay for several frames.
+    let last: Vec<u8> = []
+    let shown: f64 = -1.0
+    let t1 = std.sys.Clock.now()
+    // In the background it is made second by second, so that no more than that is ever lost. Where stretches are kept, those are the seconds.
+    let kept = !d.folder.is_empty()
+    let stretch = if !kept { frames } else if movie { std.num.max(std.f64.round(fps).to_u64(), 1) } else { 1 }
+    let again = if movie && !d.shared { d.stage.again(reel, a, d.folder, denoiser_library(memory_folder())) } else { Again {} }
+    let first: u64 = 0
+    while kept && !again.on && first < frames && std.sys.Fs.exists(d.part_of(first))? { first = std.num.min(first + stretch, frames) }
+    if first > 0 && first < frames {
+        let k = reel.at(first)
+        d.stage.settle(mut reel.cuts[k])?
+        if reel.faded_in(k, first.to_f64() / fps) is .Some(_) && first > reel.cuts[k].first {
+            let like = reel.cuts[k].job.twin()
+            d.stage.run_out(mut reel, k, first, like)?
+            d.stage.forget()
+        }
+        for i in std.num.max(first - std.num.min(RUN_UP, first), reel.cuts[k].first)..first {
+            reel.cuts[k].job.frame = .Some(i)
+            if d.stage.take(reel.cuts[k].job, reel.cuts[k].time(i, fps))?.denoiser != "metalfx" { break }
+        }
+    }
+    // Up to where the film is there already, and whether that is just behind.
+    let (there_until, jumped) = (0u64, false)
+    let made: u64 = 0
+    // From now on others can be told which frames to make.
+    if d.shared { d.report(first, frames) }
+    let ahead: Option<Picture> = .None
+    // Those of a film without rays that are on their way, this one first.
+    let coming: Vec<Picture> = []
+    // Of shots that were cleared away, how their things stood at the start.
+    let over: Vec<Option<World>> = [.None for _ in reel.cuts]
+    // Which shot this is, and its job for what lies over it.
+    let like_of: Option<u64> = .None
+    let like = reel.cuts[0].job.twin()
+    for i in first..frames {
+        if i < there_until { continue }
+        let k = reel.at(i)
+        let now_on = i.to_f64() / fps
+        if again.starts(i) is .Some(n) {
+            d.stage.look_up(mut again, reel, n)?
+            again.put_by(i, samples, denoiser)
+            if again.all[n].slip is .Some(s) {
+                if !jumped && i > 0 && Movie.turn([], wide, tall, fps, mut err) != 0 { fail GpuError { message: message(err) } }
+                for t in s.told { watches[k].hear(t, (i + t.frame).to_f64() / fps) }
+                samples = std.num.max(samples, s.samples)
+                denoiser = s.denoiser.clone()
+                again.all[n].glow = if s.glow is .Some(g) { .Some(g.clone()) } else { .None }
+                there_until = i + s.frames
+                jumped = true
+                shown = -1.0
+                if kept { d.tell([], wide, tall, there_until, frames) }
+                continue
+            }
+            if jumped {
+                // The light around goes on as if all before had just been made.
+                reel.tail = .None
+                d.stage.forget()
+                let m = again.all[n - 1].cut
+                d.stage.run_up(mut reel, i, again.leans)?
+                if again.all[n - 1].glow is .Some(g) && (i > reel.cuts[k].first || reel.cuts[k].goes_on || reel.cuts[k].fade > 0.0) {
+                    d.stage.settle(mut reel.cuts[m])?
+                    reel.cuts[m].job.frame = .Some(i - 1)
+                    d.stage.rekindle(mut reel.cuts[m].job, g)?
+                }
+                jumped = false
+            }
+            if Movie.turn(std.bytes.of_str(again.all[n].file), wide, tall, fps, mut err) != 0 { fail GpuError { message: message(err) } }
+        }
+        made += 1
+        let brought = if d.shared { d.brought(i, wide, tall) } else { [] }
+        if brought.is_empty() && reel.faded_in(k, now_on) is .Some(_) && reel.below(k, i)? is .None {
+            let like = reel.cuts[k].job.twin()
+            d.stage.run_out(mut reel, k, i, like)?
+            if i > reel.cuts[k].first { d.stage.forget() }
+        } else if reel.tail is .Some(_) && reel.faded_in(k, now_on) is .None { reel.tail = .None }
+        if i == reel.cuts[k].first {
+            // Nothing of the picture before the cut is of any use for this one.
+            if !reel.cuts[k].goes_on { d.stage.forget() }
+            if k > 0 && !reel.cuts[k].goes_on && coming.is_empty() {
+                // What there is to say about the one before needs its things.
+                let last: Option<World> = if watches[k - 1].is_calm() { .None } else { .Some(d.stage.pose(reel.cuts[k - 1].job.script.at(0.0))?) }
+                if d.stage.clear_away(reel.cuts[k..], 200_000) { over[k - 1] = move last }
+            }
+            shown = -1.0
+        }
+        if like_of != .Some(k) && reel.titles.len() > 0 {
+            like = reel.cuts[k].job.twin()
+            like_of = .Some(k)
+        }
+        if brought.is_empty() && reel.titles.len() > 0 {
+            d.stage.stamps_ahead(mut reel, i, like)?
+        }
+        d.stage.settle(mut reel.cuts[k])?
+        let time = reel.cuts[k].time(i, fps)
+        if movie && !again.on && i % stretch == 0 && Movie.open(std.bytes.of_str(d.part_of(i)), wide, tall, fps, mut err) != 0 { fail GpuError { message: message(err) } }
+        let t2 = std.sys.Clock.now()
+        reel.cuts[k].job.frame = .Some(i)
+        // For one that was made elsewhere, a look without light still tells what is in it.
+        if brought.len() > 0 { reel.cuts[k].job.quality = .Solid }
+        let now = held(time, reel.cuts[k].job.script.drawings).0
+        let there: Option<u32> = .None
+        if now != shown || brought.len() > 0 {
+            if movie && !d.shared && (a.quality == .Fast || (a.quality != .Solid && read_look(child(reel.cuts[k].job.script.doc, "look")).is_plain_paint())) {
+                reel.cuts[k].job.soon = true
+                for n in i + coming.len()..std.num.min(i + IN_HAND, reel.cuts[k].first + reel.cuts[k].frames) {
+                    let then = reel.cuts[k].time(n, fps)
+                    if n > i && again.starts(n) is .Some(q) {
+                        d.stage.look_up(mut again, reel, q)?
+                        if again.all[q].slip is .Some(_) { break }
+                    }
+                    if n > i && (reel.faded_in(k, n.to_f64() / fps) is .Some(_) || held(then, reel.cuts[k].job.script.drawings).0 == held(reel.cuts[k].time(n - 1, fps), reel.cuts[k].job.script.drawings).0) { break }
+                    reel.cuts[k].job.frame = .Some(n)
+                    let times: Vec<f64> = [reel.cuts[k].time(q, fps) for q in n..std.num.min(n + READ_AHEAD, reel.cuts[k].first + reel.cuts[k].frames)]
+                    if reel.cuts[k].job.read_ahead(times) { d.stage.draw_ahead(reel.cuts[k].job.read) }
+                    coming.push(d.stage.take(reel.cuts[k].job, then)?)
+                }
+                reel.cuts[k].job.soon = false
+                if i + 1 == reel.cuts[k].first + reel.cuts[k].frames { reel.cuts[k].job.read = [] }
+            }
+            let p = if !coming.is_empty() { coming.remove(0) ?? fail GpuError { message: "no picture" } } else if ahead.take() is .Some(ready) { move ready } else { d.stage.take(reel.cuts[k].job, time)? }
+            // Unless someone needs its pixels, they go from the GPU to the encoder.
+            let stays = i + 1 < reel.cuts[k].first + reel.cuts[k].frames && held(reel.cuts[k].time(i + 1, fps), reel.cuts[k].job.script.drawings).0 == now
+            if movie && !stays && !(kept && d.shows_now(i + 1 == frames)) && reel.faded_in(k, now_on) is .None { there = p.meet(wide, tall)? }
+            if there is .None { p.arrive(reel.cuts[k].job)? }
+            let ignored: Vec<str> = []
+            let (objects, _) = objects_report(p.world, p.scene, p.small, p.first, mut ignored)
+            let part = again.part_at(i)
+            let told = watches[k].see(p.world, i.to_f64() / fps, objects, if part is .Some(q) { again.all[q].told.is_empty() } else { false })
+            if part is .Some(q) && (again.all[q].told.is_empty() || told.seen.len() + told.sinks.len() + told.misses.len() > 0) {
+                told.frame = i - again.all[q].first
+                again.all[q].told.push(move told)
+            }
+            if brought.len() > 0 { last = brought.clone() } else {
+                samples = std.num.max(samples, p.samples)
+                denoiser = p.denoiser.clone()
+                last = move p.pixels
+            }
+        }
+        shown = now
+        reel.cuts[k].job.quality = a.quality
+        // What lies over it changes by itself. One that was brought has all of that.
+        let whole_: Vec<u8> = []
+        if there is .Some(number) {
+            d.stage.overlay_there(mut reel, now_on, like, number)?
+        } else if brought.is_empty() && reel.is_overlaid(k, now_on) {
+            // One that nobody needs again can be drawn on.
+            let stays = i + 1 < reel.cuts[k].first + reel.cuts[k].frames && held(reel.cuts[k].time(i + 1, fps), reel.cuts[k].job.script.drawings).0 == now
+            if stays { whole_ = last.clone() } else {
+                whole_ = move last
+                last = []
+            }
+            let like = reel.cuts[k].job.twin()
+            let _ = d.stage.overlay(mut reel, k, now_on, like, reel.below(k, i)?, mut whole_)?
+        }
+        if there is .Some(number) {
+            if Movie.frame_from(number, mut err) != 0 { fail GpuError { message: message(err) } }
+        } else if movie {
+            if Movie.frame(if whole_.is_empty() { last } else { whole_ }, mut err) != 0 { fail GpuError { message: message(err) } }
+        } else {
+            let next = reel.cuts[k].time(i + 1, fps)
+            let path = if kept { "${d.folder}/next.png" } else { numbered(d.out, i) }
+            // Trace one frame ahead while compressing this one. Never guess what will come from elsewhere.
+            if !d.shared && i + 1 < reel.cuts[k].first + reel.cuts[k].frames && held(next, reel.cuts[k].job.script.drawings).0 != shown {
+                reel.cuts[k].job.frame = .Some(i + 1)
+                let (picture, data) = d.stage.while_encoding(reel.cuts[k].job, next, if whole_.is_empty() { last } else { whole_ })?
+                ahead = .Some(move picture)
+                std.sys.Fs.write(path, data)?
+            } else { save(path, if whole_.is_empty() { last.clone() } else { whole_.clone() }, [], wide, tall)? }
+            if kept { std.sys.Fs.rename(path, d.part_of(i))? }
+        }
+        if movie && !again.on && ((i + 1) % stretch == 0 || i + 1 == frames) && Movie.close(mut err) != 0 { fail GpuError { message: message(err) } }
+        if kept {
+            if brought.is_empty() { d.paces.push(std.sys.Clock.now() - t2) }
+            if d.paces.len() > 15 { d.paces = d.paces[1..].to_vec() }
+            again.put_by(i + 1, samples, denoiser)
+            d.making = made.to_f64() / (i + 1 - first).to_f64()
+            // One that went straight to the encoder has no pixels here.
+            if there is .Some(_) { d.tell([], wide, tall, i + 1, frames) } else { d.tell(if whole_.is_empty() { last } else { whole_ }, wide, tall, i + 1, frames) }
+        }
+        if person {
+            let left = (std.sys.Clock.now() - t1) / made * (frames - i - 1) / 1_000_000_000
+            std.sys.Stdio.eprintln("frame ${i + 1} of $frames, $left s left")
+        }
+    }
+    reel.land()?
+    let silent: str = if kept { "${d.folder}/whole.mp4" } else if again.on { "${d.out}.silent.mp4" } else { d.out.clone() }
+    if again.on {
+        if Movie.close(mut err) != 0 { fail GpuError { message: message(err) } }
+        again.finish(d.stage, reel, samples, denoiser)
+        let parts: Vec<str> = [s.file.clone() for s in again.all]
+        if Movie.join(std.bytes.of_str(std.text.join(parts, "\n")), std.bytes.of_str(silent), mut err) != 0 { fail GpuError { message: message(err) } }
+        again.sweep()
+        // Whoever waits for it sees how it ends, also if that was there already.
+        if kept && jumped {
+            let px: Vec<u8> = Vec.filled(wide.to_u64() * tall.to_u64() * 4, 255)
+            if Movie.glimpse(std.bytes.of_str(silent), (frames - 1).to_f64() / fps, wide, tall, mut px, mut err) == 0 { d.tell(px, wide, tall, frames, frames) }
+        }
+        if mix.plays.is_empty() { move_to(silent, d.out)? }
+    }
+    if kept && movie && !again.on {
+        let parts: Vec<str> = [d.part_of(i * stretch) for i in 0..(frames + stretch - 1) / stretch]
+        if Movie.join(std.bytes.of_str(std.text.join(parts, "\n")), std.bytes.of_str(silent), mut err) != 0 { fail GpuError { message: message(err) } }
+        if mix.plays.is_empty() { move_to(silent, d.out)? }
+    } else if kept && !movie { for i in 0..frames { move_to(d.part_of(i), numbered(d.out, i))? } }
+    let heard: Vec<str> = []
+    if mix.noises.len() > 0 {
+        let (x, turned) = mix.finished(records)
+        heard = mix.told(records, x, turned, reel.things()).said
+        if mix.plays.len() > 0 {
+            // Beside the film, for as long as it takes to put them together.
+            let (wav, both) = if kept { ("${d.folder}/sound.wav", "${d.folder}/both.mp4") } else { ("${d.out}.part.wav", "${d.out}.part") }
+            std.sys.Fs.write(wav, to_wav(fitted(move x, frames, fps)))?
+            defer std.sys.Fs.remove(wav) catch { std.sys.IoError { .. } => {} }
+            if Movie.sound(std.bytes.of_str(silent), std.bytes.of_str(wav), std.bytes.of_str(both), mut err) != 0 { fail GpuError { message: "the film is there, but not its sound: ${message(err)}" } }
+            move_to(both, d.out)?
+            if kept || again.on { std.sys.Fs.remove(silent)? }
+        }
+    }
+    let warnings: Vec<str> = []
+    device_warning(mut warnings)
+    if !movie && has_sound(reel) { warnings.push("pictures have no sound; `kiln listen SCENE -o sound.wav` makes it, just as long") }
+    if first > 0 { warnings.push("this film went on at ${number(first.to_f64() / fps)} s after a break, so what is said here is only about what came after that") }
+    let events: Vec<Event> = []
+    let clear = false
+    for k in 0..reel.cuts.len() {
+        let c = reel.cuts[k]
+        let s = c.job.script.at(0.0)
+        let own: Vec<str> = []
+        if !watches[k].is_calm() { watches[k].warnings(if over[k].take() is .Some(w) { move w } else { d.stage.pose(s)? }, mut own) }
+        c.job.script.fall_warnings(mut own)
+        for x in own { warnings.push(c.said(x)) }
+        for e in watches[k].events {
+            // Nor is everything news that a shot doesn't show to begin with.
+            if reel.cut && e.status == "off_screen" && e.time <= short((reel.cuts[k].first.to_f64() / fps).to_f32()) { continue }
+            let e = e.clone()
+            e.object = c.said(e.object)
+            events.push(move e)
+        }
+        clear = clear || s.render.transparent
+    }
+    d.stage.cut_warnings(reel, mut warnings)?
+    if movie && clear { warnings.push("an .mp4 can't be see-through, so the background is in it; frames/####.png can") }
+    if !reel.cut && !reel.cuts[0].job.script.moves { warnings.push("nothing is animated, so every frame is the same") }
+    let end = std.sys.Clock.now()
+    MovieReport {
+        ok: true, video: d.out.clone(), width: wide, height: tall, fps, frames, duration: short(reel.duration.to_f32()), shots: if reel.cut { reel.told() } else { [] }, titles: reel.titles_told(), quality: quality_name(a.quality), samples, denoiser: move denoiser, sound: move heard
+        warnings: move warnings, events: move events, kept: if again.on && again.spared(fps) > 0.0 { .Some(short(again.spared(fps).to_f32())) } else { .None }, seconds_per_frame: seconds(t1, end) / frames.to_f64(), seconds: seconds(d.t0, end)
+    }
+}
+
+/// Several pictures, as files of their own or side by side.
+priv fn several(mut d: Desk, a: Args, person: bool) -> ShotsReport needs { std.sys.Host, Gpu, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, GpuError, image.Error, std.sys.IoError } {
+    let shots: Vec<Shot> = [Shot { name: s.name.clone(), sets: s.sets.clone(), time: if s.time < 0.0 { a.time ?? 0.0 } else { s.time } } for s in a.shots]
+    // Moments of one shot, evenly or as they were asked for.
+    let strip = a.strip > 0 || a.times.len() > 1
+    let tiled = a.sheet || strip
+    let cut = is_montage(d.doc)
+    if a.times.len() > 1 {
+        let sets = first_sets(a)
+        shots.clear()
+        let (first, last) = (a.times[0], a.times[0])
+        for i in 0..a.times.len() {
+            let time = a.times[i]
+            first = std.f64.min(first, time)
+            last = std.f64.max(last, time)
+            shots.push(Shot { name: "${number(std.f64.round(time * 100.0) / 100.0)}s", sets: sets.clone(), time })
+        }
+        d.stage.wanted = .Some((first, last))
+    } else if cut && !strip { for i in 0..child(d.doc, "shots").len() { shots.push(Shot { name: "", sets: [], time: 0.0 }) } } else if a.strip > 0 {
+        let sets = first_sets(a)
+        let length = d.stage.reel(d.doc, d.dir, sets, a, 1)?.duration
+        if length <= 0.0 { fail Usage { message: "nothing is animated, so there is no strip to make" } }
+        shots.clear()
+        for i in 0..a.strip {
+            let time = length * i.to_f64() / (a.strip - 1).to_f64()
+            shots.push(Shot { name: "${number(std.f64.round(time * 100.0) / 100.0)}s", sets: sets.clone(), time })
+        }
+    } else if shots.len() == 0 {
+        let time = a.time ?? 0.0
+        shots.push(Shot { name: "camera", sets: [], time })
+        for side in ["front", "right", "top"] { shots.push(Shot { name: side.clone(), sets: ["camera.position=null", "camera.look_at=null", "camera.orbit=[0,0]", "camera.zoom=1", "camera.pan=[0,0]", "camera.roll=0", "camera.fov=25", "camera.from=$side"], time, fixed: true }) }
+    }
+    let columns: u32 = 1
+    while tiled && columns.to_u64() * columns.to_u64() < shots.len() { columns += 1 }
+    let sheet: Vec<u8> = []
+    let wide: u32 = 0
+    let tall: u32 = 0
+    let warnings: Vec<str> = []
+    let list: Vec<ShotReport> = []
+    let reel = d.stage.reel(d.doc, d.dir, shots[0].sets, a, columns)?
+    let which: Vec<u64> = []
+    let film_times: Vec<f64> = []
+    if cut {
+        // The last frame isn't at the end, but before it. A sheet has each shot as it is halfway.
+        for i in 0..shots.len() {
+            let (k, t) = if strip { reel.moment(shots[i].time) } else { (i, reel.cuts[i].from_ + reel.cuts[i].length * 0.5) }
+            let c = reel.cuts[k]
+            which.push(k)
+            film_times.push(if strip { shots[i].time } else { c.start + c.length * 0.5 })
+            shots[i] = Shot { name: if strip { "${shots[i].name} ${c.name}" } else { "${c.name} ${number(std.f64.round(reel.cuts[k].start * 100.0) / 100.0)}s" }, sets: [], time: t }
+        }
+        d.stage.cut_warnings(reel, mut warnings)?
+    }
+    let j = reel.cuts[if cut { which[0] } else { 0 }].job.twin()
+    open_device(a.without)?
+    device_warning(mut warnings)
+    // All pictures of a sheet have one size, so there they all show what the first one's crop has.
+    let part: Option<Crop> = .None
+    for i in 0..shots.len() {
+        let s = shots[i]
+        if cut {
+            // One exposure in each shot, as in the film.
+            d.stage.settle(mut reel.cuts[which[i]])?
+            j = reel.cuts[which[i]].job.twin()
+        } else if i > 0 && !strip { j = d.stage.plan(d.doc, d.dir, s.sets, a, columns)? }
+        if s.fixed { j.script.tracks = [k.clone() for k in j.script.tracks if k.path[0] != "camera"] }
+        // One exposure for the whole sheet, so that its pictures compare.
+        if i == 0 && tiled && !cut { d.stage.settle_exposure(mut j, 0.0, j.script.duration)? }
+        if i == 0 && strip && !cut { d.stage.settle_colors(mut j, 0.0, j.script.duration)? }
+        let stops = j.stops
+        if tiled && part is .Some(_) { j.crop = part } else {
+            let times: Vec<f64> = if strip && !cut { [x.time for x in shots] } else { [s.time] }
+            d.stage.crop(mut j, a, times)?
+            part = j.crop
+        }
+        let (w, h) = j.size()
+        let p = d.stage.take(j, s.time)?
+        if cut { let _ = d.stage.overlay(mut reel, which[i], film_times[i], j, .None, mut p.pixels)? }
+        j.stops = stops
+        let own: Vec<str> = []
+        // What the scene is like doesn't change from one picture of it to the next.
+        let new = i == 0 || cut && which[i] != which[i - 1]
+        if new { placement_warnings(p.world, p.scene, mut own) }
+        if new || s.sets.len() > 0 { j.script.fall_warnings(mut own) }
+        reach_warnings(p.world, mut own)
+        if new || s.sets.len() > 0 { d.stage.model_warnings(p.scene, mut own) }
+        let (objects, background) = objects_in(j, p, mut own)
+        let l = levels(p.pixels)
+        level_warnings(ImageReport { exposure: 0.0, mean: l.0, clipped: l.1, black: l.2, background }, p.scene, mut own)
+        if cut && reel.cuts[which[i]].black { own.clear() }
+        // A shot of a scene is there to leave out most of it.
+        if cut { own = [x.clone() for x in own if !x.contains(" is off screen ")] }
+        for x in own { warnings.push("${s.name}: $x") }
+        for k in 0..objects.len() { objects[k].bounds = .None }
+        let cell: Vec<u32> = []
+        let file: Option<str> = .None
+        if tiled {
+            if i == 0 {
+                wide = w * columns
+                tall = h * ((shots.len().to_u32() + columns - 1) / columns)
+                sheet = Vec.filled(wide.to_u64() * tall.to_u64() * 4, 255)
+            }
+            let x = (i.to_u32() % columns) * w
+            let y = (i.to_u32() / columns) * h
+            cell = [x, y, w, h]
+            let row = w.to_u64() * 4
+            for r in 0..h.to_u64() {
+                let at = ((y.to_u64() + r) * wide.to_u64() + x.to_u64()) * 4
+                for b in 0..row { sheet[at + b] = p.pixels[r * row + b] }
+                // A thin line keeps neighbours apart.
+                if x > 0 { for b in 0u64..3 { sheet[at + b] = 25 } }
+                if y > 0 && r == 0 { for b in 0..row { if b % 4 != 3 { sheet[at + b] = 25 } } }
+            }
+            label(mut sheet, wide.to_u64(), tall.to_u64(), x.to_u64(), y.to_u64(), s.name, std.num.clamp(h / 150, 2, 6).to_u64())
+        } else {
+            wide = w
+            tall = h
+            let path = "${d.out[..d.out.len() - 4]}-${s.name.replace(" ", "-").replace("/", "-")}.png"
+            save(path, p.pixels.clone(), p.film, wide, tall)?
+            file = .Some(path)
+        }
+        let shows_time = j.script.moves
+        list.push(ShotReport { name: s.name.clone(), time: if shows_time { .Some(short(s.time.to_f32())) } else { .None }, image: file, cell: move cell, camera: camera_report(p.view), crop: j.cropped(), objects: move objects })
+    }
+    let image: Option<str> = if tiled { .Some(d.out.clone()) } else { .None }
+    if tiled {
+        d.tell(sheet, wide, tall, 1, 1)
+        save(d.out, move sheet, [], wide, tall)?
+    }
+    if !a.unrest.is_empty() { warnings.push(a.unrest.clone()) }
+    ShotsReport { ok: true, image, width: wide, height: tall, quality: quality_name(a.quality), warnings: move warnings, shots: move list, seconds: seconds(d.t0, std.sys.Clock.now()) }
+}
+
+/// What a picture shows. Of a part, only what is in it, as the rest was left out on purpose.
+priv fn objects_in(j: Job, p: Picture, mut warnings: Vec<str>) -> (Vec<ObjectReport>, f64) needs { std.tasks.Tasks } {
+    if j.crop is .None { return objects_report(p.world, p.scene, p.small, p.first, mut warnings) }
+    let ignored: Vec<str> = []
+    let (all, background) = objects_report(p.world, p.scene, p.small, p.first, mut ignored)
+    ([o.clone() for o in all if o.screen.len() > 0], background)
+}
+
+priv fn one(mut d: Desk, a: Args) -> Report needs { std.sys.Host, Gpu, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, GpuError, image.Error, std.sys.IoError } {
+    let time = a.time ?? 0.0
+    let sets: Vec<str> = []
+    if a.shots.len() > 0 {
+        sets = a.shots[0].sets.clone()
+        if a.shots[0].time >= 0.0 { time = a.shots[0].time }
+    }
+    // Opening the GPU can take as long as loading a small scene. Count only the wait after loading as gpu_start.
+    let memory = memory_folder()
+    let film_time = time
+    let (j, reel, k, t1, ready) = scope {
+        let opening = fork { open_with_denoiser(memory, a.without)? }
+        errdefer std.tasks.Task.cancel(move opening)
+        d.stage.wanted = .Some((time, time))
+        let reel = d.stage.reel(d.doc, d.dir, sets, a, 1)?
+        let (k, t) = reel.moment(time)
+        time = t
+        let j = reel.cuts[k].job.twin()
+        if d.out.ends_with(".pfm") && !j.script.at(time).look.is_plain() { fail Usage { message: "a look goes on the finished picture, and .pfm is what the light was before that; use .png, or --set look=null" } }
+        let _ = d.stage.pose(j.script.at(time))?
+        (move j, move reel, k, std.sys.Clock.now(), std.tasks.Task.join(move opening))
+    }
+    if ready is .Err(e) { fail e }
+    let t2 = std.sys.Clock.now()
+    d.stage.crop(mut j, a, [time])?
+    let (width, height) = j.size()
+    let p = d.stage.take(j, time)?
+    let titles = if reel.cut { d.stage.overlay(mut reel, k, film_time, j, .None, mut p.pixels)? } else { [] }
+    let t3 = std.sys.Clock.now()
+    let level = levels(p.pixels)
+    save(d.out, p.pixels.clone(), p.film, width, height)?
+    d.tell(p.pixels, width, height, 1, 1)
+    let t4 = std.sys.Clock.now()
+    let warnings: Vec<str> = []
+    device_warning(mut warnings)
+    placement_warnings(p.world, p.scene, mut warnings)
+    reach_warnings(p.world, mut warnings)
+    d.stage.model_warnings(p.scene, mut warnings)
+    j.script.fall_warnings(mut warnings)
+    if !a.unrest.is_empty() { warnings.push(a.unrest.clone()) }
+    let (objects, background) = objects_in(j, p, mut warnings)
+    let l = ImageReport { exposure: short(p.stops), mean: short(level.0.to_f32()), clipped: short(level.1.to_f32()), black: short(level.2.to_f32()), background: short(background.to_f32()) }
+    level_warnings(l, p.scene, mut warnings)
+    Report {
+        ok: true, image: d.out.clone(), width, height, crop: j.cropped(), quality: quality_name(a.quality), samples: p.samples, noise: short(p.noise), warnings: move warnings
+        time: if j.script.moves { .Some(short(time.to_f32())) } else { .None }
+        camera: camera_report(p.view), levels: l, objects: move objects, titles: move titles, triangles: p.world.triangles, rays_per_second: (p.rays.to_f64() * 1.0e9 / p.nanos.to_f64()).to_u64()
+        seconds: Seconds { load: seconds(d.t0, t1), gpu_start: seconds(t1, t2), render: seconds(t2, t3), save: seconds(t3, t4), total: seconds(d.t0, std.sys.Clock.now()) }
+    }
+}
+
+priv fn cmd_render(a: Args, t0: u64, person: bool) needs { std.sys.Host, std.os.Libc, Gpu, Movie, Ears, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, GpuError, image.Error, std.sys.IoError } {
+    let out = if a.out is .Some(o) { o.clone() } else { "render.png" }
+    let films = out.ends_with(".mp4") || out.contains("#")
+    check_out(out, a, films)?
+    if a.later || !a.on.is_empty() { return render_later(a, out, films, person)? }
+    let (doc, dir) = read_doc(a)?
+    let a = moments_heard(settled(a, mut doc, dir)?, doc, dir)?
+    Gpu.ready()
+    let d = Desk { stage: Stage { library: Library { shelf: shelf() } }, doc: move doc, dir: move dir, out: move out, t0 }
+    let warnings: Vec<str> = []
+    if films {
+        let r = film(mut d, a, person)?
+        if !person { return say("${std.json.encode(r)}\n")? }
+        say("${r.video}: ${r.frames} frames, ${r.width}x${r.height}, ${r.seconds} s\n")?
+        warnings = r.warnings.clone()
+    } else if a.shots.len() > 1 || a.sheet || a.strip > 0 || a.times.len() > 1 {
+        let r = several(mut d, a, person)?
+        if !person { return say("${std.json.encode(r)}\n")? }
+        say("${r.shots.len()} shots, ${r.width}x${r.height}, ${r.seconds} s\n")?
+        warnings = r.warnings.clone()
+    } else {
+        let r = one(mut d, a)?
+        if !person { return say("${std.json.encode(r)}\n")? }
+        say("${r.image}: ${r.width}x${r.height}, ${r.samples} samples, noise ${r.noise}, ${r.seconds.total} s\n")?
+        warnings = r.warnings.clone()
+    }
+    for w in warnings { say("warning: $w\n")? }
+}
+
+@derive(std.Json)
+priv struct ClipReport { name: str, seconds: f64 }
+@derive(std.Json)
+priv struct BoneReport {
+    name: str
+    @std.Json(omit_empty: true)
+    parent: Option<str>
+    /// Its joint, with the model at rest.
+    at: Vec<f64>
+}
+@derive(std.Json)
+priv struct ModelReport {
+    ok: bool = true
+    file: str
+    /// Which way it looks, going by its left and right bones.
+    front: str
+    /// Along x, y and z.
+    size: Vec<f64>
+    bounds: BoundsReport
+    triangles: u64
+    materials: Vec<str>
+    clips: Vec<ClipReport>
+    @std.Json(omit_empty: true)
+    morphs: Vec<str>
+    /// What an object can show `only`, or be `without`.
+    pieces: Vec<str>
+    bones: Vec<BoneReport>
+    @std.Json(omit_empty: true)
+    ignored: Vec<str>
+}
+
+@derive(std.Json)
+priv struct PartReport {
+    name: str
+    /// How much of the surface it made, out of 1.
+    surface: f64
+}
+@derive(std.Json)
+priv struct RiggedBone {
+    name: str
+    @std.Json(omit_empty: true)
+    parent: Option<str>
+    at: Vec<f64>
+    /// Whether it bends the body. If not it is a hinge.
+    bends: bool
+    /// The point that `reach` and `on` go by, with the model at rest, and the bones that turn when it reaches.
+    end: Vec<f64>
+    @std.Json(omit_empty: true)
+    limb: Vec<str>
+    /// How much of the surface goes with it, out of 1, not counting the bones that hang from it.
+    moves: f64
+}
+@derive(std.Json)
+priv struct BuiltReport {
+    ok: bool = true
+    @std.Json(omit_empty: true)
+    warnings: Vec<str>
+    mesh: str
+    /// Along x, y and z.
+    size: Vec<f64>
+    bounds: BoundsReport
+    /// Cubic metres of material.
+    volume: f64
+    triangles: u64
+    materials: Vec<str>
+    parts: Vec<PartReport>
+    /// Which parts hang together. One entry means that everything does.
+    pieces: Vec<Vec<str>>
+    @std.Json(omit_empty: true)
+    bones: Vec<RiggedBone>
+    @std.Json(omit_empty: true)
+    clips: Vec<ClipReport>
+    @std.Json(omit_empty: true)
+    morphs: Vec<str>
+    /// Set `detail` to this to get the same again.
+    detail: f64
+}
+
+priv fn cmd_measure(a: Args) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, std.sys.IoError } {
+    let (l, k, doc, _) = open_mesh(a)?
+    let m = l.models[k]
+    if m.drawn is .Some(d) { return l.drawing_report(m, d, a.words[2], child(child(doc, "meshes"), a.words[2])) }
+    let .Some(b) = m.built else { return std.json.encode(describe(m)) }
+    let names = keys_of(child(doc, "materials"))
+    let warnings: Vec<str> = []
+    m.built_warnings(a.words[2], mut warnings)
+    let box = m.bounds()
+    std.json.encode(BuiltReport {
+        warnings: move warnings, mesh: a.words[2].clone(), size: point(box.size()), bounds: bounds_report(box), volume: precise(b.volume), triangles: m.triangles()
+        materials: [if p.material == NOTHING.to_u64() { "the object's" } else { names[p.material].clone() } for p in m.pieces], parts: [PartReport { name: p.0.clone(), surface: short(p.1.to_f32()) } for p in b.parts]
+        pieces: b.pieces.clone(), detail: precise(b.cell.to_f64() * 2.0), clips: [ClipReport { name: c.name.clone(), seconds: short(c.seconds) } for c in m.clips], morphs: m.morph_names()
+        bones: [RiggedBone {
+            name: m.bones[i].name.clone(), parent: if m.bones[i].parent.to_u64() == m.bones.len() - 1 { .None } else { .Some(m.bones[m.bones[i].parent.to_u64()].name.clone()) }
+            at: point(m.rest[i].translation), bends: m.bones[i].joint, moves: short(b.follows[i].to_f32())
+            end: point(m.rest[i].transform_point3(m.end(i))), limb: if m.limb(i, 0) is .Some(l) { [m.bones[c].name.clone() for c in l.chain] } else { [] }
+        } for i in 0..m.bones.len() - 1]
+    })
+}
+
+@derive(std.Json)
+priv struct ShapeReport {
+    name: str, shape: str
+    /// What it covers, across and up. Left out for one that can't be seen.
+    @std.Json(omit_empty: true)
+    from_: Vec<f64>
+    @std.Json(omit_empty: true)
+    to: Vec<f64>
+    /// The names that things in an .svg have. `only` and `without` pick from them, and a bone with such a name moves that thing.
+    @std.Json(omit_empty: true)
+    ids: Vec<str>
+}
+@derive(std.Json)
+priv struct DrawingReport {
+    ok: bool = true
+    @std.Json(omit_empty: true)
+    warnings: Vec<str>
+    mesh: str
+    /// Across and up.
+    size: Vec<f64>
+    bounds: BoundsReport
+    triangles: u64
+    shapes: Vec<ShapeReport>
+    @std.Json(omit_empty: true)
+    bones: Vec<BoneReport>
+    @std.Json(omit_empty: true)
+    clips: Vec<ClipReport>
+}
+
+priv fn Library.drawing_report(l: Library, m: Model, d: Drawn, name: str, def: std.json.Value) -> str {
+    let warnings: Vec<str> = []
+    m.built_warnings(name, mut warnings)
+    let none: Vec<Issue> = []
+    let inks = sketch(def, l.kit, l.photos, d.names, d.dir, read_sticks(def, "", mut none))
+    let list = shapes_of(def)
+    let shapes: Vec<ShapeReport> = []
+    for i in 0..list.len() {
+        let .Some(o) = list.at_view(i) else { continue }
+        let r = ShapeReport { name: text(o, .Null, "name"), shape: text(o, .Null, "shape"), from_: [], to: [], ids: [] }
+        for k in inks {
+            if k.shape != i { continue }
+            let (a, b) = box_of(k.lines)
+            r.from_ = if r.from_.len() == 0 { [a.x, a.y] } else { [std.f64.min(a.x, r.from_[0]), std.f64.min(a.y, r.from_[1])] }
+            r.to = if r.to.len() == 0 { [b.x, b.y] } else { [std.f64.max(b.x, r.to[0]), std.f64.max(b.y, r.to[1])] }
+        }
+        r.from_ = [short(x.to_f32()) for x in r.from_]
+        r.to = [short(x.to_f32()) for x in r.to]
+        if r.shape == "svg" { for g in l.kit.svgs { if g.path == svg_key(text(o, .Null, "file"), d.dir) { r.ids = g.ids.clone() } } }
+        shapes.push(move r)
+    }
+    let box = m.bounds()
+    std.json.encode(DrawingReport {
+        warnings: move warnings, mesh: name.clone(), size: [short(d.wide.to_f32()), short(d.tall.to_f32())], bounds: bounds_report(box), triangles: m.triangles(), shapes: move shapes
+        bones: [BoneReport { name: m.bones[i].name.clone(), parent: if m.bones[i].parent.to_u64() == m.bones.len() - 1 { .None } else { .Some(m.bones[m.bones[i].parent.to_u64()].name.clone()) }, at: point(m.rest[i].translation) } for i in 0..m.bones.len() - 1]
+        clips: [ClipReport { name: c.name.clone(), seconds: short(c.seconds) } for c in m.clips]
+    })
+}
+
+/// The mesh that the third word names, with the scene around it.
+priv fn open_mesh(a: Args) -> (Library, u64, std.json.Value, Scene) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, std.sys.IoError } {
+    let (doc, dir) = read_doc(a)?
+    let a = of_one(a, mut doc, dir)?
+    if a.shots.len() > 0 { for s in a.shots[0].sets { doc = assign(doc, s)? } }
+    let l = Library { shelf: shelf() }
+    let script = open_script(doc, dir, mut l)?
+    let names = keys_of(child(doc, "meshes"))
+    let .Some(i) = position_of(names, a.words[2]) else { fail Issue { path: "meshes", message: "there is no mesh called ${quote(a.words[2])}", suggestion: suggest(a.words[2], names) } }
+    let model = if is_made(child(child(doc, "meshes"), names[i])) { Option<u64>.Some(l.model_of(doc, script.root, names[i])) } else { script.models[i] }
+    let .Some(k) = model else { fail Usage { message: "${quote(a.words[2])} is an .obj file; this works on a .glb, on meshes made of parts and on drawings" } }
+    (move l, k, move doc, script.at(0.0))
+}
+
+/// Everything in the scene as one file.
+priv fn export_all(a: Args) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, std.sys.IoError } {
+    let .Some(out) = a.out else { fail Usage { message: "where to? Give a name: kiln export scene.json -o scene.glb" } }
+    if !out.ends_with(".glb") { fail Usage { message: "export writes .glb files, so use a name that ends in .glb" } }
+    if a.sheet || a.strip > 0 || a.shots.len() > 1 { fail Usage { message: "a .glb gets one camera; drop --sheet, --strip and all but one --shot" } }
+    let (doc, dir) = read_doc(a)?
+    let a = of_one(a, mut doc, dir)?
+    let sets: Vec<str> = []
+    let time = a.time
+    if a.shots.len() > 0 {
+        sets = a.shots[0].sets.clone()
+        if a.shots[0].time >= 0.0 { time = .Some(a.shots[0].time) }
+    }
+    let st = Stage {}
+    let j = st.plan(doc, dir, sets, a, 1)?
+    // How often it is drawn is a matter of the look.
+    j.script.drawings = 0.0
+    let s = j.script.at(0.0)
+    for o in s.objects {
+        let n = o.count[0] * o.count[1] * o.count[2]
+        if n > MOST_NODES_EACH { fail Usage { message: "${quote(o.name)} has $n copies, and a .glb writes every one of them out; more than $MOST_NODES_EACH is too much for other programs" } }
+    }
+    let fps = s.render.fps.to_f64()
+    let frames: u64 = if time is .None && j.script.moves && j.script.duration > 0.0 { std.num.max(std.f64.round(j.script.duration * fps).to_u64(), 1) } else { 0 }
+    let times: Vec<f64> = if frames == 0 { [time ?? 0.0] } else { [i.to_f64() / fps for i in 0..frames + 1] }
+    let lights = child(doc, "lights")
+    let light_names: Vec<str> = [if lights.at_view(i) is .Some(l) { text(l, .Null, "name") } else { "" } for i in 0..lights.len()]
+    let notes: Vec<str> = []
+    let data = st.write_scene(j, keys_of(child(doc, "materials")), light_names, times, mut notes)?
+    std.sys.Fs.write(out, data)?
+    std.json.encode(ExportedScene { notes: move notes, file: out.clone(), bytes: data.len(), objects: s.objects.len(), duration: if frames > 0 { .Some(short((frames.to_f64() / fps).to_f32())) } else { .None }, frames: if frames > 0 { .Some(frames + 1) } else { .None } })
+}
+
+@derive(std.Json)
+priv struct ExportedScene {
+    ok: bool = true
+    /// What came out different from the scene.
+    @std.Json(omit_empty: true)
+    notes: Vec<str>
+    file: str, bytes: u64, objects: u64
+    @std.Json(omit_empty: true)
+    duration: Option<f64>
+    /// How many moments the movement was read at.
+    @std.Json(omit_empty: true)
+    frames: Option<u64>
+}
+
+priv fn cmd_export(a: Args) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, std.sys.IoError } {
+    if a.words.len() == 2 { return export_all(a)? }
+    if a.words.len() != 3 { fail Usage { message: "export takes a scene, or a scene and a mesh: kiln export scene.json -o scene.glb, kiln export scene.json mug -o mug.glb" } }
+    let name = a.words[2].clone()
+    let out: str = if a.out is .Some(o) { o.clone() } else { "$name.glb" }
+    if !out.ends_with(".glb") { fail Usage { message: "export writes .glb files, so use a name that ends in .glb" } }
+    let (l, k, doc, s) = open_mesh(a)?
+    if !l.models[k].ours() { fail Usage { message: "${quote(name)} is a .glb file already" } }
+    if l.models[k].pieces.len() == 0 { fail Usage { message: "there is nothing in ${quote(name)} to export" } }
+    // Parts without a material wear the object's, so take that of the first one that has this shape.
+    let rest = NOTHING
+    for o in s.objects { if rest == NOTHING && o.shape is .File(f) && s.files[f].model is .Some(m) && m == k { rest = o.material } }
+    let data = write_glb(l.models[k], name, keys_of(child(doc, "materials")), s.materials, rest, l.photos, s.look.shading == UNSHADED)
+    std.sys.Fs.write(out, data)?
+    std.json.encode(Exported { file: out, bytes: data.len(), triangles: l.models[k].triangles() })
+}
+
+@derive(std.Json)
+priv struct Exported { ok: bool = true, file: str, bytes: u64, triangles: u64 }
+
+priv fn describe(m: Model) -> ModelReport {
+    let path = m.path.clone()
+    let b = m.bounds()
+    let joints = m.has_joints()
+    let bones: Vec<BoneReport> = []
+    for i in 0..m.bones.len() {
+        if joints && !m.bones[i].joint { continue }
+        let up = m.bones[i].parent
+        let parent: Option<str> = if up != NOTHING && (!joints || m.bones[up.to_u64()].joint) { .Some(m.bones[up.to_u64()].name.clone()) } else { .None }
+        bones.push(BoneReport { name: m.bones[i].name.clone(), parent, at: point(m.rest[i].translation) })
+    }
+    ModelReport {
+        front: ["-y", "+x", "+y", "-x"][m.facing].clone(), file: path.clone(), size: point(b.size()), bounds: bounds_report(b), triangles: m.triangles(), materials: m.material_names.clone()
+        clips: [ClipReport { name: c.name.clone(), seconds: short(c.seconds) } for c in m.clips], bones: move bones, morphs: m.morph_names(), pieces: m.piece_names(), ignored: m.ignored.clone()
+    }
+}
+
+@derive(std.Json)
+priv struct CutChecked {
+    ok: bool = true
+    @std.Json(omit_empty: true)
+    warnings: Vec<str>
+    width: u32, height: u32, fps: f64, duration: f64, frames: u64
+    shots: Vec<CutReport>
+    @std.Json(omit_empty: true)
+    titles: Vec<TitleReport>
+    @std.Json(omit_empty: true)
+    voice: Option<VoiceReport>
+}
+
+/// `kiln check`, for a film that is cut from scenes: when each shot is on, and what is wrong with their scenes and with the cuts.
+priv fn check_cuts(doc: std.json.Value, dir: str, a: Args) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, std.sys.IoError } {
+    let st = Stage {}
+    let r = st.reel(doc, dir, [], a, 1)?
+    let warnings: Vec<str> = []
+    st.cut_warnings(r, mut warnings)?
+    for k in 0..r.cuts.len() {
+        let c = r.cuts[k]
+        // What is wrong with a scene is said once, however often it is there.
+        let known = false
+        for b in r.cuts[..k] { if same_value(child(b.job.script.doc, "objects"), child(c.job.script.doc, "objects")) { known = true } }
+        if known || c.black { continue }
+        let s = c.job.script.at(c.from_)
+        let w = st.pose(s)?
+        let own: Vec<str> = []
+        placement_warnings(w, s, mut own)
+        reach_warnings(w, mut own)
+        st.model_warnings(s, mut own)
+        c.job.script.fall_warnings(mut own)
+        for x in own { warnings.push(c.said(x)) }
+    }
+    std.json.encode(CutChecked { warnings: move warnings, width: r.cuts[0].job.width, height: r.cuts[0].job.height, fps: r.fps, duration: short(r.duration.to_f32()), frames: r.frames, shots: r.told(), titles: r.titles_told(), voice: r.voice_told() })
+}
+
+priv fn cmd_check(a: Args) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, std.sys.IoError } {
+    let (doc, dir) = read_doc(a)?
+    let a = of_one(a, mut doc, dir)?
+    if is_montage(doc) { return check_cuts(doc, dir, a)? }
+    let st = Stage { library: Library { shelf: shelf() } }
+    let script = open_script(doc, dir, mut st.library)?
+    let s = script.at(a.time ?? 0.0)
+    let w = st.pose(s)?
+    let warnings: Vec<str> = []
+    placement_warnings(w, s, mut warnings)
+    reach_warnings(w, mut warnings)
+    st.model_warnings(s, mut warnings)
+    script.fall_warnings(mut warnings)
+    let moves = script.duration > 0.0
+    let physics: Option<PhysicsReport> = if script.fall is .Some(f) { .Some(f.told(st.pose(script.at(script.duration))?)) } else { .None }
+    let frames = std.num.max(std.f64.round(script.duration * s.render.fps.to_f64()).to_u64(), 1)
+    let movement: Option<MotionReport> = if script.moves && moves && a.time is .None { .Some(st.follow_motion(script, w, frames, mut warnings)?) } else { .None }
+    let none: Vec<Issue> = []
+    std.json.encode(Checked {
+        physics: move physics, movement: move movement, warnings: move warnings, triangles: w.triangles, bounds: bounds_report(w.subject([]))
+        duration: if moves { .Some(short(script.duration.to_f32())) } else { .None }
+        frames: if moves { .Some(frames) } else { .None }
+        voice: if voice_of(doc, dir, mut none) is .Some(v) { .Some(v.told(script.ties)) } else { .None }
+    })
+}
+
+priv fn cmd_inspect(a: Args) -> Inspected needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, Gpu, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, GpuError, std.sys.IoError } {
+    if a.words.len() != 4 { fail Usage { message: "inspect takes a scene and a pixel, or a mesh: kiln inspect scene.json 640 360, kiln inspect scene.json mug" } }
+    let x = std.num.parse_u32(a.words[2]) catch { _ => fail Usage { message: "${quote(a.words[2])} is not a pixel column" } }
+    let y = std.num.parse_u32(a.words[3]) catch { _ => fail Usage { message: "${quote(a.words[3])} is not a pixel row" } }
+    if a.shots.len() > 1 { fail Usage { message: "inspect looks at one shot" } }
+    let (doc, dir) = read_doc(a)?
+    let a = of_one(a, mut doc, dir)?
+    let st = Stage { library: Library { shelf: shelf() } }
+    let sets = first_sets(a)
+    let time = a.time ?? 0.0
+    st.wanted = .Some((time, time))
+    let reel = st.reel(doc, dir, sets, a, 1)?
+    let (k, then) = reel.moment(time)
+    let j = reel.cuts[k].job.twin()
+    if x >= j.width || y >= j.height { fail Usage { message: "the image is ${j.width}x${j.height}, so there is no pixel $x $y" } }
+    let (s, w, v) = st.moment(j, then)?
+    open_device(a.without)?
+    st.send(w)?
+    let p = w.params(s, v, j.width, j.height)
+    let f = look(p)?[y.to_u64() * p.width.to_u64() + x.to_u64()]
+    if f.object == NOTHING { return Inspected { x, y, object: .None, position: [], normal: [], distance: .None } }
+    let own = point(st.seen_on(s, f.object.to_u64(), f.p)?)
+    Inspected { shot: reel.cuts[k].name.clone(), on: if own == point(f.p) { [] } else { move own },  x, y, object: .Some(w.things[f.object.to_u64()].name.clone()), position: point(f.p), normal: point(f.n), distance: .Some(short(f.p.sub(p.cam_pos).length())) }
+}
+
+priv fn cmd_gpu(a: Args) -> DeviceReport needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, Gpu, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, GpuError, std.sys.IoError } {
+    if a.words.len() > 2 || a.shots.len() > 1 || a.sheet || a.strip > 0 { fail Usage { message: "gpu takes nothing, or a scene and what one picture takes" } }
+    if a.words.len() == 1 {
+        open_device(a.without)?
+        return device(a.without)
+    }
+    let (doc, dir) = read_doc(a)?
+    let a = of_one(a, mut doc, dir)?
+    let sets = first_sets(a)
+    open_device(a.without)?
+    let r = device(a.without)
+    let ways = r.ways()
+    // The first round builds the kernels too, so it doesn't count. After that the best one does.
+    for round in 0u64..4 {
+        for i in 0..ways.len() {
+            Gpu.take_shortcuts(ways[i].flags)
+            // Everything is sent anew, as that is a part of what gets compared. Reading files isn't.
+            let st = Stage {}
+            let j = st.plan(doc, dir, sets, a, 1)?
+            let _ = st.pose(j.script.at(a.time ?? 0.0))?
+            let t = std.sys.Clock.now()
+            let p = st.take(j, a.time ?? 0.0)?
+            if round > 0 { ways[i].nanos = std.num.min(ways[i].nanos, std.sys.Clock.now() - t) }
+            ways[i].pixels = p.pixels.clone()
+        }
+    }
+    r.compare(ways)
+    move r
+}
+
+@derive(std.Json)
+priv struct Shown { ok: bool = true, image: str, samples: u32, seconds: f64 }
+
+/// Shows a scene in a window, until someone closes it. The picture is made on another thread than the window's.
+priv fn cmd_window(a: Args, t0: u64) needs { std.sys.Host, std.os.Libc, Gpu, Window, Ears, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, GpuError, std.sys.IoError } {
+    if a.words.len() != 2 { fail Usage { message: "window takes one scene: kiln window scene.json" } }
+    if a.shots.len() > 1 || a.sheet || a.strip > 0 || a.quality != .Final && a.quality != .Fast { fail Usage { message: "a window shows one shot, with real light or --fast; drop --sheet, --strip, --draft, --solid and all but one --shot" } }
+    if a.out is .Some(o) && !o.ends_with(".png") { fail Usage { message: "can't write $o; use a name that ends in .png" } }
+    let (written, dir) = read_text(a)?
+    let doc = doc_of(written, a)?
+    let a = of_one(a, mut doc, dir)?
+    let plain = doc.clone()
+    for x in first_sets(a) { plain = assign(plain, x)? }
+    let st = Stage { library: Library { shelf: shelf() } }
+    let (j, film) = st.unroll(doc, dir, first_sets(a), a, a.out is .None)?
+    let path: Option<str> = if a.words[1] == "-" { .None } else { .Some(a.words[1].clone()) }
+    let sources = sources_of(path, doc, dir)
+    let time = a.time ?? (if a.shots.len() > 0 && a.shots[0].time >= 0.0 { a.shots[0].time } else { 0.0 })
+    let (w, h) = (j.width, j.height)
+    let s = show_job(move st, move j, move sources, if film is .Some(_) { 0.0 } else { time }, written, plain)?
+    if move film is .Some(r) {
+        s.plain = noted(plain, r.ties)
+        s.time = time
+        s.show_film(move r)
+    }
+    if a.words[1] != "-" && a.out is .None {
+        s.mine_at = mine_file(memory_folder(), a.words[1])
+        s.mine = read_mine(s.mine_at)
+    }
+    open_device(a.without)?
+    let name = if a.words[1] == "-" { "Scene" } else { std.path.file_name(a.words[1]) ?? a.words[1].clone() }
+    let samples = in_window(move s, .None, a, name, w, h)?
+    if a.out is .Some(o) { say("${std.json.encode(Shown { image: o.clone(), samples, seconds: seconds(t0, std.sys.Clock.now()) })}\n")? }
+}
+
+/// Opens the window, and comes back once it is closed. Gives how many samples the last picture had.
+priv fn in_window(move s: Showing, move home: Option<Home>, a: Args, name: str, w: u32, h: u32) -> u32 needs { std.sys.Host, std.os.Libc, Gpu, Window, Ears, std.tasks.Tasks } fails { GpuError } {
+    let err: [u8; 512] = [0; 512]
+    if Window.open(std.bytes.of_str(name), w, h, if a.out is .Some(_) { 1 } else { 0 }, mut err) != 0 { fail GpuError { message: message(err) } }
+    let home = move home
+    let s = move s
+    if a.quality == .Fast {
+        s.light = VIEW_FILM
+        Window.view(VIEW_FILM)
+    }
+    if home.take() is .Some(d) {
+        let d = move d
+        Window.furnish()
+        d.show_list(false)
+        d.show_cast(s)
+        d.sieve = denoiser_library(d.memory)
+        Window.denoiser(if d.sieve.is_empty() { 0 } else { 1 })
+        d.find_models()
+        if d.roster_is_old() {
+            let c = std.sys.command(d.me)
+            std.sys.arg(mut c, "models")
+            let _ = send_off(c, move .Null) catch { std.sys.IoError { .. } => 0 }
+        }
+        d.find_talk(mut s)
+        d.show_talk(s)
+        // What was left to the background last time.
+        if (std.sys.Fs.list(std.path.join(d.memory, "Jobs")) catch { std.sys.IoError { .. } => [] }).len() > 0 { d.office.eager = true }
+        home = .Some(move d)
+    }
+    let hand_over = std.sync.Channel.new<(Showing, Option<Home>)>(1)
+    hand_over.send(move (move s, move home))
+    let end = scope {
+        let task = fork { attend(hand_over, a)? }
+        Window.run()
+        std.tasks.Task.join(move task)
+    }
+    std.sync.Channel.release(move hand_over)
+    match move end {
+        .Ok(n) => n
+        .Err(e) => fail e
+    }
+}
+
+/// The folder of the app that this program is in, if it is in one.
+priv fn app_folder() -> Option<str> needs { std.sys.Process } {
+    let me = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return .None }
+    let at = me.find("/Contents/MacOS/") catch { std.NotFound { .. } => return .None }
+    .Some(me[..at].clone())
+}
+
+/// Where the scenes are that come with it: in the app on a Mac, and in `share` beside `bin` on Linux.
+priv fn examples_folder() -> str needs { std.sys.Process, std.sys.Env } {
+    if std.sys.Env.var("KILN_EXAMPLES") is .Some(f) { return f }
+    if app_folder() is .Some(f) { return std.path.join(f, "Contents/Resources/Examples") }
+    let me = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return "" }
+    if me.ends_with("/bin/kiln") { std.path.join(me[..me.len() - 9].clone(), "share/kiln/Examples") } else { "" }
+}
+
+/// The app: opens on empty space, or on the scene or model that is named.
+priv fn cmd_app(a: Args) needs { std.sys.Host, std.os.Libc, Gpu, Window, Ears, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, GpuError, std.sys.IoError } {
+    if a.words.len() > 2 { fail Usage { message: "app takes one scene at most: kiln app scene.json" } }
+    let mine = std.sys.Env.var("HOME") ?? "."
+    let d = Home {
+        scenes: std.sys.Env.var("KILN_SCENES") ?? std.path.join(mine, "Kiln"), memory: memory_folder()
+        examples: examples_folder(), path: ""
+        me: std.sys.Process.self_path()?, programs: [program_of(x.1) for x in AGENTS]
+    }
+    for f in ["Pictures", "Talks"] { std.sys.Fs.make_dir_all(std.path.join(d.memory, f))? }
+    let named = a.words.len() == 2
+    d.path = if named { std.sys.Fs.resolve(a.words[1])? } else { free_file(d.scenes, "Untitled") }
+    let (s, b) = d.load(d.path, if named { "" } else { BARE })?
+    b.quality = a.quality
+    open_device(a.without)?
+    let name = scene_name(d.path)
+    let _ = in_window(move s, .Some(move d), b, name, 1600, 1000)?
+}
+
+/// Reports what is wrong and picks the exit status.
+priv fn give_up(move issues: Vec<Issue>, status: u8, person: bool) -> u8 needs { std.sys.Stdio } {
+    if person { for i in issues { std.sys.Stdio.eprintln("error: ${i.text()}") } } else {
+        // The exit status still tells the story when nobody is reading.
+        try { say("${std.json.encode(Failure { errors: move issues })}\n")? } catch { std.sys.IoError { .. } => {} }
+    }
+    status
+}
+
+pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
+    let t0 = std.sys.Clock.now()
+    let person = std.sys.Stdio.is_tty(1)
+    provide { Gpu, Movie, Ears, Scissors, Window, std.tasks.PoolTasks } {
+        try {
+            let a = read_args(std.os.args())?
+            let cmd = if a.words.len() > 0 { a.words[0].clone() } else if app_folder() is .Some(_) { "app" } else { "help" }
+            if (a.crop is .Some(_) || a.beside) && cmd != "render" && cmd != "compare" && cmd != "work" || a.beside && cmd != "compare" { fail Usage { message: "--crop is for `kiln render` and `kiln compare`, and --beside for the latter" } }
+            if cmd != "sprites" && cmd != "work" && (a.headings.len() > 0 || a.clips.len() > 0 || a.fps > 0.0 || a.normals) { fail Usage { message: "--directions, --clips, --fps and --normals are for `kiln sprites`" } }
+            if cmd == "sprites" { cmd_sprites(a, t0, person)? } else if cmd == "render" { cmd_render(a, t0, person)? } else if cmd == "window" { cmd_window(a, t0)? } else if cmd == "app" { cmd_app(a)? } else if cmd == "check" { say("${cmd_check(a)?}\n")? } else if cmd == "compare" { cmd_compare(a, t0, person)? } else if cmd == "light" { cmd_light(a, person)? } else if cmd == "listen" { cmd_listen(a, person)? } else if cmd == "inspect" && a.words.len() == 2 && a.words[1].ends_with(".glb") { say("${std.json.encode(describe(read_glb(std.sys.Fs.read(a.words[1])?, a.words[1])?))}\n")? } else if cmd == "inspect" && a.words.len() == 2 && ready_made().get_view(a.words[1]) is .Some(m) { say("${m.encode()}\n")? } else if cmd == "inspect" && a.words.len() == 3 { say("${cmd_measure(a)?}\n")? } else if cmd == "export" { say("${cmd_export(a)?}\n")? } else if cmd == "inspect" { say("${std.json.encode(cmd_inspect(a)?)}\n")? } else if cmd == "gpu" { say("${std.json.encode(cmd_gpu(a)?)}\n")? } else if cmd == "mcp" { cmd_mcp(a)? } else if cmd == FOR_ANOTHER { cmd_mcp_do(a)? } else if cmd == "jobs" { cmd_jobs(a, person)? } else if cmd == "models" { cmd_models()? } else if cmd == "computers" { cmd_computers(a, person)? } else if cmd == "connect" { cmd_connect(a)? } else if cmd == "serve" { cmd_serve(a)? } else if cmd == "work" { cmd_work(a)? } else if cmd == "schema" { say(if a.words.len() == 1 { SCHEMA } else { schema_part(a.words[1])? })? } else if cmd == "skill" { cmd_skill(a, person)? } else if cmd == "denoiser" { cmd_denoiser(a, person)? } else if cmd == "example" { say(if a.words.len() < 2 { EXAMPLE } else if a.words[1] == "animation" { ANIMATION } else if a.words[1] == "model" { BUILDING } else if a.words[1] == "character" { FIGURE } else if a.words[1] == "face" { FACE } else if a.words[1] == "cutout" { CUTOUT } else if a.words[1] == "title" { TITLE } else if a.words[1] == "physics" { PHYSICS } else if a.words[1] == "sound" { SOUNDING } else if a.words[1] == "cuts" { CUTTING } else if a.words[1] == "surfaces" { surfaces_scene() } else if a.words[1].ends_with(".glb") { model_scene(a.words[1])? } else { fail Usage { message: "example takes nothing, \"animation\", \"model\", \"character\", \"face\", \"cutout\", \"title\", \"physics\", \"sound\", \"cuts\", \"surfaces\" or a .glb file, not ${quote(a.words[1])}" } })? } else if cmd == "help" { say(HELP)? } else {
+                fail Usage { message: "there is no command ${quote(cmd)}; see `kiln help`" }
+            }
+            0
+        } catch {
+            Usage { message } => give_up(move [Issue { path: "", message }], 2, person)
+            Issue { path, message, suggestion } => give_up(move [Issue { path, message, suggestion }], 2, person)
+            Invalid { issues } => give_up(move issues, 2, person)
+            BadMesh { path, message } => give_up(move [Issue { path, message }], 2, person)
+            GpuError { message } => give_up(move [Issue { path: "", message }], 1, person)
+            std.sys.IoError { kind, path } => give_up(move [Issue { path, message: match kind {
+                .NotFound => "no such file or directory"
+                k => "$k"
+            } }], if kind is .NotFound { 2 } else { 1 }, person)
+            image.Error.PixelLimit { w, h } => give_up(move [Issue { path: "render", message: "${w}x$h is too large for a .png" }], 2, person)
+            _ => give_up(move [Issue { path: "", message: "couldn't encode the image" }], 1, person)
+        }
+    }
+}

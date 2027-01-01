@@ -1,0 +1,685 @@
+/// Work on other computers. All that has to be there is a way in over SSH: Kiln takes itself along, and talks to its like
+/// over there just as it does here. The background Kiln of this computer sends one helper with every such job, who hands
+/// it in there, says here how it goes, and brings home what was made. Losing the connection costs nothing but time.
+namespace kiln
+
+@derive(std.Json)
+pub struct Computer {
+    name: str
+    /// As SSH takes it: a name from its settings, `me@host` or `ssh://me@host:2222`.
+    address: str
+}
+
+/// In place of a computer's name: this one and all others together.
+pub const ALL: str = "all"
+
+/// The computers that this one knows, and where the window sends its work. Nothing means here.
+@derive(std.Json)
+pub struct Computers {
+    computers: Vec<Computer> = []
+    @std.Json(omit_empty: true)
+    chosen: str = ""
+}
+
+priv fn list_file(memory: str) -> str { std.path.join(memory, "computers.json") }
+
+pub fn computers_in(memory: str) -> Computers needs { std.sys.Fs } {
+    try { std.json.decode(std.text.from_utf8_lossy(std.sys.Fs.read(list_file(memory))?))? } catch { _ => Computers {} }
+}
+
+pub fn Computers.keep(k: Computers, memory: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(memory)?
+    std.sys.Fs.write_atomic(list_file(memory), std.bytes.of_str(std.json.encode(k)))?
+}
+
+/// The one with this name.
+pub fn Computers.named(k: Computers, name: str) -> Computer fails { Usage } {
+    for c in k.computers { if c.name == name { return c.clone() } }
+    let names: Vec<str> = [c.name.clone() for c in k.computers]
+    fail Usage { message: if names.is_empty() { "there is no other computer yet; add one: kiln computers add NAME ADDRESS" } else { "there is no computer called ${quote(name)}, only ${std.text.join(names, ", ")}" } }
+}
+
+/// Whether work can go there.
+pub fn Computers.check(k: Computers, on: str) fails { Usage } { if on != ALL || k.computers.is_empty() { let _ = k.named(on)? } }
+
+/// What to call a computer if nobody says: its host, without who and where.
+pub fn host_in(address: str) -> str {
+    let a: str = if address.starts_with("ssh://") { address[6..].clone() } else { address.clone() }
+    if std.bytes.rfind_byte(std.bytes.of_str(a), '@') is .Some(i) { a = a[i + 1..].clone() }
+    for end in ["/", ":", ".local"] {
+        let i = a.find(end) ?? a.len()
+        if i > 0 { a = a[..i].clone() }
+    }
+    a
+}
+
+/// Adds a computer, or gives one another address.
+pub fn Computers.add(mut k: Computers, name: str, address: str) fails { Usage } {
+    let at = address.trim()
+    if at.is_empty() || at.starts_with("-") || at.contains(" ") { fail Usage { message: "an address looks like me@192.168.0.7, ssh://me@studio:2222, or a name from SSH's settings" } }
+    let called = if name.trim().is_empty() { host_in(at) } else { name.trim() }
+    if called.starts_with("-") || called.len() > 60 || called == ALL { fail Usage { message: "${quote(called)} can't be the name of a computer" } }
+    k.computers = [c.clone() for c in k.computers if c.name != called]
+    k.computers.push(Computer { name: called, address: at })
+}
+
+pub fn Computers.remove(mut k: Computers, name: str) {
+    k.computers = [c.clone() for c in k.computers if c.name != name]
+    if k.chosen == name || k.computers.is_empty() { k.chosen = "" }
+}
+
+// ---- Getting there.
+
+/// Why there is no connection. What doesn't pass by itself isn't worth trying again.
+pub struct Lost { why: str, lasting: bool }
+
+/// The kinds of computer that there may be a Kiln for: what `uname` says, and how the program is called that comes along.
+const KINDS: [(str, str); 3] = [("Linux x86_64", "kiln-linux-x86_64"), ("Linux aarch64", "kiln-linux-aarch64"), ("Darwin arm64", "kiln-mac-arm64")]
+
+/// Finds the program for each kind, beside this one or among what the app brings along. This one itself runs on its like.
+priv fn programs() -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let me = std.sys.Process.self_path()?
+    let c = std.sys.command("uname")
+    for x in ["-s", "-m"] { std.sys.arg(mut c, x) }
+    let own = std.sys.Process.run_status(c)?.stdout.trim()
+    let out: Vec<(str, str)> = []
+    for k in KINDS {
+        if k.0 == own {
+            out.push((k.0.clone(), me.clone()))
+            continue
+        }
+        for p in [std.path.join(folder_of(me), k.1), std.path.join(folder_of(me), "../Resources/${k.1}")] { if std.sys.Fs.exists(p)? {
+            out.push((k.0.clone(), p.clone()))
+            break
+        } }
+    }
+    move out
+}
+
+/// What the shell over there does. It says which kind of computer it is on if it lacks the program, gets it, and runs it.
+/// There are no single quotes in here, as all of it goes between two of them.
+const ERRAND: str = r##"
+umask 077
+kind="$(uname -s) $(uname -m)"
+name=
+case "$kind" in PROGRAMS *) ;; esac
+if [ -z "$name" ]; then echo "KILN none $kind"; exit 0; fi
+dir="${KILN_MEMORY:-$HOME/.local/share/kiln}/Programs"
+if [ ! -x "$dir/$name" ]; then
+  mkdir -p "$dir" || exit 1
+  echo "KILN lacks $kind"
+  read -r size || exit 1
+  head -c "$size" > "$dir/$name.$$"
+  [ "$(wc -c < "$dir/$name.$$")" -eq "$size" ] || exit 1
+  chmod 700 "$dir/$name.$$" && mv "$dir/$name.$$" "$dir/$name" || exit 1
+fi
+exec "$dir/$name" VERB
+"##
+
+/// Makes sense of what SSH complained about.
+pub fn Computer.complaint(c: Computer, said: str) -> Lost {
+    let last = ""
+    for l in said.lines() { if !l.trim().is_empty() { last = l.trim() } }
+    if said.contains("IDENTIFICATION HAS CHANGED") { return Lost { why: "${c.name} has another key than last time, so it may not be the same computer. If that is fine, remove the old key with ssh-keygen -R and its host name.", lasting: true } }
+    if said.contains("Host key verification failed") { return Lost { why: "This computer has never met ${c.name}. Run this once in a terminal: ssh ${c.address}", lasting: true } }
+    if said.contains("Permission denied") || said.contains("Too many authentication") { return Lost { why: "${c.name} doesn't let this computer in. It needs a key there: ssh-copy-id ${c.address}", lasting: true } }
+    for x in ["timed out", "No route", "refused", "resolve", "unreachable", "is down", "not responding", "closed by", "Connection reset", "Broken pipe"] { if said.contains(x) { return Lost { why: "${c.name} can't be reached.", lasting: false } } }
+    if last.is_empty() { Lost { why: "${c.name} hung up.", lasting: false } } else { Lost { why: "${c.name}: $last", lasting: true } }
+}
+
+/// Starts SSH with one end of a line as its input and output. With `asks` it may ask the person at the terminal.
+priv fn open_ssh(c: Computer, command: str, errors: str, asks: bool) -> Line needs { std.sys.Host, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let (ours, theirs) = std.os.unix_pair()?
+    let (raw, far) = (std.os.into_raw(move ours), std.os.into_raw(move theirs))
+    // This end has to go along to the new process.
+    let _ = std.os.Libc.fcntl(far, std.os.F_SETFD, 0)?
+    let sh = std.sys.command("/bin/sh")
+    for x in ["-c", "exec \"$$@\" <&$far >&$far $far>&-", "sh", std.sys.Env.var("KILN_SSH") ?? "ssh", "-T", "-x", "-a"] { std.sys.arg(mut sh, x) }
+    let settings: Vec<str> = ["ConnectTimeout=10", "ServerAliveInterval=5", "ServerAliveCountMax=3", "RemoteCommand=none", "ClearAllForwardings=yes", "LogLevel=ERROR"]
+    if !asks { settings.push("BatchMode=yes") }
+    for x in settings { for y in ["-o", x.clone()] { std.sys.arg(mut sh, y) } }
+    for x in ["--", c.address.clone(), "exec sh -c '$command'"] { std.sys.arg(mut sh, x) }
+    let started = try {
+        if asks {
+            let p = std.sys.spawn_io(sh, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .File { path: errors.clone() }, own_group: false, reset_sigpipe: true })?
+            let d = std.sys.IoChild.detach(move p)
+            match move d {
+                .Ok(_) => {}
+                .Err(e) => {
+                    let std.sys.IoDetachError { child: back, .. } = move e
+                    std.sys.IoChild.abort(move back)
+                }
+            }
+        } else { let _ = send_off(sh, move .File { path: errors.clone() })? }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let t = std.os.from_raw(far)
+    std.sys.Net.close_quiet(move t)
+    let l = Line { fd: raw, open: started }
+    let _ = l.is_mine()
+    move l
+}
+
+/// The next line of plain text that begins with "KILN", before the messages start. Whatever a login prints is passed over.
+priv fn Line.heading(mut l: Line, nanos: u64) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    let end = std.sys.Clock.now() + nanos
+    loop {
+        let any = l.hear()
+        let at: Option<u64> = .None
+        for i in 0..l.inbox.len() { if l.inbox.byte(i) == '\n' {
+            at = .Some(i)
+            break
+        } }
+        if at is .Some(i) {
+            let line = std.text.from_utf8_lossy(l.inbox.view_range(0, i).to_vec()).trim()
+            l.inbox.consume(i + 1)
+            if line.starts_with("KILN ") { return .Some(line[5..].clone()) }
+            continue
+        }
+        if any { continue }
+        if !l.open || l.inbox.len() > 1 << 20 || std.sys.Clock.now() > end { return .None }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// Runs Kiln over there with this word after its name, and gives the line to it. Takes the program along if it is missing.
+priv fn Computer.call(c: Computer, verb: str, errors: str, asks: bool) -> Result<Line, Lost> needs { std.sys.Host, std.os.Libc } {
+    try {
+        let all = programs()?
+        let cases: Vec<str> = []
+        for p in all { cases.push("\"${p.0}\") name=kiln-${digest_of(std.sys.Fs.read(p.1)?, 10)} ;;") }
+        let l = open_ssh(c, ERRAND.replace("PROGRAMS", std.text.join(cases, " ")).replace("VERB", verb), errors, asks)?
+        // A person who is asked needs time to answer.
+        let word = l.heading(if asks { 300_000_000_000 } else { 40_000_000_000 })
+        if word is .Some(w) && w.starts_with("lacks ") {
+            for p in all { if p.0 == w[6..] {
+                let program = std.sys.Fs.read(p.1)?
+                l.outbox.push_str("${program.len()}\n")
+                l.outbox.push_bytes(program)
+            } }
+            l.push_out()
+            word = l.heading(60_000_000_000)
+        }
+        let why = if word is .Some(w) {
+            if w == "here" { return .Ok(move l) }
+            if w.starts_with("none ") { Lost { why: "This Kiln has nothing along that runs on ${w[5..]}, which is what ${c.name} is.", lasting: true } } else { Lost { why: "${c.name}: $w", lasting: true } }
+        } else {
+            let said = try { std.text.from_utf8_lossy(std.sys.Fs.read(errors)?) } catch { std.sys.IoError { .. } => "" }
+            c.complaint(if said.trim().is_empty() && l.open { "timed out" } else { said })
+        }
+        l.close()
+        .Err(move why)
+    } catch { _ => .Err(Lost { why: "SSH can't be started on this computer.", lasting: true }) }
+}
+
+// ---- Being there.
+
+/// `kiln connect`: the other end of that. It passes everything on between SSH and the background Kiln of this computer.
+/// With `gpu` it only says what does the work here.
+priv fn cmd_connect(a: Args) needs { std.sys.Host, std.os.Libc, Gpu, std.tasks.Tasks } fails { Usage, Issue, Invalid, BadMesh, GpuError, std.sys.IoError } {
+    std.sys.Process.ignore_sigpipe()
+    if a.words.len() > 1 && a.words[1] == "gpu" {
+        say("KILN here\n")?
+        return say("${std.json.encode(cmd_gpu(Args { words: ["gpu"] })?)}\n")?
+    }
+    let l = reach(memory_folder()) catch {
+        Usage { message } => {
+            say("KILN $message\n")?
+            return
+        }
+        std.sys.IoError { path, .. } => {
+            say("KILN $path can't be written\n")?
+            return
+        }
+    }
+    let l = move l
+    defer l.close()
+    say("KILN here\n")?
+    l.pass_through() catch { std.os.Errno { .. } => {} }
+}
+
+/// How much waits here for the other side before nobody listens any more.
+const MOST_WAITING: u64 = 8 << 20
+
+/// Passes on what comes in to this line, and gives out what it says, until one of them ends.
+priv fn Line.pass_through(mut l: Line) needs { std.sys.Net, std.os.Libc } fails { std.os.Errno } {
+    let out = std.bytes.Bytes.new()
+    let buf: Vec<u8> = Vec.filled(1 << 18, 0)
+    for fd in [0i32, 1] { let _ = std.os.Libc.fcntl(fd, std.os.F_SETFL, std.os.O_NONBLOCK)? }
+    while l.open || out.len() > 0 {
+        // Neither side is listened to for longer than the other one takes it.
+        let p = std.os.poll_batch(if l.outbox.len() < MOST_WAITING { 0 } else { -1 }, std.os.POLLIN)
+        p.items[1] = std.os.PollFd { fd: if out.len() > 0 { 1 } else { -1 }, events: std.os.POLLOUT, revents: 0 }
+        let what: i16 = (if out.len() < MOST_WAITING { std.os.POLLIN } else { 0 }) | (if l.quiet() { 0 } else { std.os.POLLOUT })
+        p.items[2] = std.os.PollFd { fd: if l.open { l.fd } else { -1 }, events: what, revents: 0 }
+        let _ = std.os.Libc.poll(mut p, std.ffi.CNfds.from_u64(3), 60_000) catch { std.os.Errno { .. } => 0 }
+        if p.items[0].revents != 0 {
+            let n = std.os.Libc.read(0, mut buf) catch { std.os.Errno { .. } => -1 }
+            if n == 0 { return }
+            if n > 0 { l.outbox.push_bytes(buf[..n.to_u64()]) }
+        }
+        l.flush()
+        if p.items[2].revents != 0 && out.len() < MOST_WAITING { let _ = l.hear() }
+        if l.inbox.len() > 0 {
+            out.push_bytes(l.inbox.view_range(0, l.inbox.len()).to_vec())
+            l.inbox.clear()
+        }
+        if out.len() > 0 {
+            let n = std.os.Libc.write(1, out.view_range(0, std.num.min(out.len(), 1 << 18)).to_vec()) catch { std.os.Errno { .. } => 0 }
+            out.consume(n.to_u64())
+            if n == 0 && p.items[1].revents & (std.os.POLLERR | std.os.POLLHUP) != 0 { return }
+        }
+    }
+}
+
+// ---- Seeing to a job there.
+
+/// How much of a file is asked for at once.
+pub const PIECE: u64 = 4 << 20
+
+/// The same job as it is handed in there: it goes to a place of its own, and nobody there has to know whose scene it is.
+pub fn sent_recipe(recipe: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    for k in keys_of(recipe) {
+        if k == "on" || k == "scene" { continue }
+        let v = child(recipe, k)
+        parts.push("${quote(k)}: ${if k == "out" { quote(std.path.file_name(words_in(v)) ?? "film.mp4") } else { v.encode() }}")
+    }
+    "{${std.text.join(parts, ", ")}}"
+}
+
+/// The same film for one that makes single frames of it, whichever it is asked for.
+pub fn lent_recipe(recipe: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    for k in keys_of(recipe) {
+        if k == "on" || k == "scene" { continue }
+        let v = child(recipe, k)
+        parts.push("${quote(k)}: ${if k == "out" || k == "kind" { "\"frames\"" } else { v.encode() }}")
+    }
+    "{${std.text.join(parts, ", ")}}"
+}
+
+priv fn Line.wants(l: Line) -> i16 { std.os.POLLIN | (if l.quiet() { 0 } else { std.os.POLLOUT }) }
+
+/// Waits until one of the two has something to say, or can take more.
+priv fn wait_for(a: Line, b: Line, ms: i32) needs { std.os.Libc } {
+    let p = std.os.poll_batch(if a.open { a.fd } else { -1 }, a.wants())
+    p.items[1] = std.os.PollFd { fd: if b.open { b.fd } else { -1 }, events: b.wants(), revents: 0 }
+    let _ = std.os.Libc.poll(mut p, std.ffi.CNfds.from_u64(2), ms) catch { std.os.Errno { .. } => 0 }
+}
+
+/// A job that is done elsewhere, as its helper sees it.
+pub struct Errand {
+    to: Computer
+    memory: str
+    folder: str
+    recipe: str
+    out: str
+    /// What it is called there.
+    job: str = ""
+    known: Known = Known {}
+    /// Files that are still to be sent.
+    owed: Vec<str> = []
+    sending: bool = false
+    /// What was made and how large that is, and how many of these files are here.
+    made: Vec<(str, u64)> = []
+    have: u64 = 0
+    fetching: bool = false
+    /// For one that only has some frames made there: which it was asked for and which of them are ready, and what has
+    /// arrived of the first of those.
+    lends: bool = false
+    frames: Vec<u64> = []
+    ready: Vec<u64> = []
+    piece: Vec<u8> = []
+    /// Whether it asked for more, and since when and how many it brought.
+    asked: bool = false
+    since: u64 = 0
+    brought: u64 = 0
+}
+
+/// How an errand ended: what to say here, and how long the work took there.
+pub struct Ended { say: str, seconds: f64 = 0.0, made: bool = false }
+
+priv fn went_wrong(why: str) -> Ended { Ended { say: "\"failed\": ${quote(why)}" } }
+priv fn gave_up(why: str) -> Ended { Ended { say: "\"failed\": ${quote(why)}, \"stopped\": true" } }
+
+/// Says here how it goes there.
+priv fn Errand.pass_on(r: Errand, mut l: Line, note: str, picture: [u8]) {
+    if r.lends {
+        l.say("{\"lend\": ${quote(note)}}")
+        return
+    }
+    let c = r.known.card(r.job) ?? Card { id: "", kind: "", name: "" }
+    let left = if c.left is .Some(s) { ", \"left\": $s" } else { "" }
+    l.send("{\"at\": ${c.done}, \"of\": ${c.of}$left, \"note\": ${quote(note)}}", picture)
+}
+
+/// Where a file waits until all of it is here.
+priv fn Errand.basket(r: Errand, name: str) -> str { std.path.join(r.folder, "come-$name") }
+
+/// Asks for the next piece of what was made. Gives whether there is none left.
+priv fn Errand.fetch(mut r: Errand, mut far: Line) -> bool needs { std.sys.Fs } {
+    while r.have < r.made.len() {
+        let f = r.made[r.have].clone()
+        let here = source(r.basket(f.0)).len
+        if here < f.1 {
+            far.say("{\"get\": ${quote(r.job)}, \"file\": ${quote(f.0)}, \"from\": $here}")
+            return false
+        }
+        r.have += 1
+    }
+    true
+}
+
+/// All that it takes is there, so listen how it goes.
+priv fn Errand.settle(mut r: Errand, mut l: Line, mut far: Line) {
+    if r.lends {
+        r.known.heard = [(r.job.clone(), 0)]
+        r.pass_on(mut l, "", [])
+        if r.frames.len() > 0 { far.say("{\"do\": ${quote(r.job)}, \"frames\": ${numbers_said(r.frames)}}") }
+    }
+    far.say(r.known.watch(!r.lends))
+}
+
+/// Asks here for as many frames as keep the other one busy for a second and a half, so that it never waits for the
+/// network.
+pub fn Errand.appetite(r: Errand, now: u64) -> u64 {
+    let most: u64 = if r.brought < 2 || now <= r.since { 2 } else { std.num.clamp(1_500_000_000 * r.brought / (now - r.since) + 2, 2, 24) }
+    most - std.num.min(most, r.frames.len())
+}
+
+/// Asks there for the rest of the first frame that is ready.
+priv fn Errand.fetch_frame(mut r: Errand, mut far: Line) {
+    if r.ready.len() > 0 { far.say("{\"get\": ${quote(r.job)}, \"file\": \"${r.ready[0]}.png\", \"from\": ${r.piece.len()}}") }
+}
+
+/// The same as `heed`, for one that has frames made there, once it has got going.
+priv fn Errand.heed_lent(mut r: Errand, mut l: Line, mut far: Line, w: Word) -> Option<Ended> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let h = w.head
+    if child(h, "file").as_str() is .Some(name) {
+        if r.ready.is_empty() || name != "${r.ready[0]}.png" || whole_number(child(h, "from")) != r.piece.len() { return .None }
+        if w.body.is_empty() { return .Some(went_wrong("What was made is no longer on ${r.to.name}.")) }
+        r.piece.append_copy(w.body.clone())
+        if r.piece.len() < whole_number(child(h, "size")) {
+            r.fetch_frame(mut far)
+            return .None
+        }
+        let i = r.ready[0]
+        std.sys.Fs.write_atomic("${r.folder}/frame-$i.png", r.piece)?
+        l.say("{\"there\": $i}")
+        r.brought += 1
+        r.piece = []
+        r.ready = r.ready[1..].to_vec()
+        r.frames = [f for f in r.frames if f != i]
+        r.fetch_frame(mut far)
+        return .None
+    }
+    let .Some(lines) = r.known.learn(h) else { return .None }
+    let still = r.ready.is_empty()
+    for x in lines {
+        let i = std.num.parse_u64(x.1) ?? NOTHING.to_u64()
+        if has(r.frames, i) && !has(r.ready, i) { r.ready.push(i) }
+    }
+    if still { r.fetch_frame(mut far) }
+    let .Some(c) = r.known.card(r.job) else { return .Some(went_wrong("${r.to.name} no longer has this one.")) }
+    if c.state == "failed" { return .Some(went_wrong("${r.to.name}: ${c.why}")) }
+    // It rests while nobody asks for anything. Otherwise someone there wanted that.
+    if c.state == "stopped" && c.why != UNASKED { return .Some(went_wrong("It was stopped on ${r.to.name}.")) }
+    .None
+}
+
+/// Takes the frames that one is asked for, if that is what was said.
+pub fn Errand.accept(mut r: Errand, h: std.json.Value) -> bool {
+    let .Some(f) = h.get_view("frames") else { return false }
+    r.asked = false
+    r.frames.append_copy(numbers_in(f.to_owned()))
+    true
+}
+
+pub fn has(all: [u64], x: u64) -> bool {
+    for a in all { if a == x { return true } }
+    false
+}
+
+/// Does what it can with one thing that was said there. Gives something once it is over.
+pub fn Errand.heed(mut r: Errand, mut l: Line, mut far: Line, w: Word) -> Option<Ended> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let h = w.head
+    if h.get_view("hello") is .Some(_) {
+        if child(h, "understood").as_bool() != .Some(true) { return .Some(went_wrong("${r.to.name} is busy with another version of Kiln. Try again when that is done.")) }
+        far.say("{\"want\": ${r.recipe}}")
+        return .None
+    }
+    if child(h, "no").as_str() is .Some(why) { return .Some(went_wrong("${r.to.name}: $why")) }
+    if child(h, "picture").as_str() is .Some(j) {
+        if j == r.job && !r.fetching { r.pass_on(mut l, "", w.body) }
+        return .None
+    }
+    if r.lends && h.get_view("job") is .None { return r.heed_lent(mut l, mut far, w)? }
+    if h.get_view("files") is .Some(f) {
+        r.made = []
+        for i in 0..f.len() { if f.at_view(i) is .Some(x) { r.made.push((words_in(child(x.to_owned(), "name")), whole_number(child(x.to_owned(), "size")))) } }
+        // Only plain names, or something over there could write anywhere here.
+        for m in r.made { if m.0.is_empty() || m.0.contains("/") || m.0.starts_with(".") { return .Some(went_wrong("${r.to.name} sent something that isn't a file.")) } }
+        if r.made.is_empty() { return .Some(went_wrong("What was made is no longer on ${r.to.name}.")) }
+        r.have = 0
+        if r.fetch(mut far) { return .Some(r.bring_home()?) }
+        return .None
+    }
+    if child(h, "file").as_str() is .Some(name) {
+        let to = r.basket(name)
+        let here = source(to).len
+        if whole_number(child(h, "from")) == here && r.have < r.made.len() && r.made[r.have].0 == name {
+            if w.body.is_empty() { return .Some(went_wrong("What was made is no longer on ${r.to.name}.")) }
+            let f = std.sys.Fs.open(to, .Append)?
+            defer std.sys.Fs.close_quiet(move f)
+            std.sys.Fs.write_all(f, w.body)?
+        }
+        if r.fetch(mut far) { return .Some(r.bring_home()?) }
+        return .None
+    }
+    if h.get_view("job") is .Some(_) {
+        if !r.job.is_empty() { return .None }
+        r.job = words_in(child(h, "job"))
+        let lack = child(h, "lack")
+        for i in 0..lack.len() { if lack.at_view(i) is .Some(x) { r.owed.push(x.as_str() ?? "") } }
+        for n in r.owed { if !is_stored_name(n) { return .Some(went_wrong("${r.to.name} asked for something that isn't a part of this.")) } }
+        // From here on it goes on there whatever happens here.
+        if !r.lends { std.sys.Fs.write("${r.folder}/there", std.bytes.of_str(r.job))? }
+        if r.owed.is_empty() { r.settle(mut l, mut far) } else {
+            r.sending = true
+            r.pass_on(mut l, "Sending it to ${r.to.name}", [])
+        }
+        return .None
+    }
+    if r.known.learn(h) is .None { return .None }
+    let .Some(c) = r.known.card(r.job) else { return .Some(went_wrong("${r.to.name} no longer has this one.")) }
+    if c.state == "failed" { return .Some(went_wrong(c.why)) }
+    if c.state == "stopped" { return .Some(gave_up("It was stopped on ${r.to.name}.")) }
+    if c.state != "done" {
+        r.pass_on(mut l, if c.state == "waiting" { "Waiting for its turn on ${r.to.name}" } else if c.held { "Giving way on ${r.to.name}" } else { "" }, [])
+    } else if !r.fetching {
+        r.fetching = true
+        r.pass_on(mut l, "Coming back from ${r.to.name}", [])
+        far.say("{\"list\": ${quote(r.job)}}")
+    }
+    .None
+}
+
+/// All of it is here, so it goes where it belongs.
+priv fn Errand.bring_home(r: Errand) -> Ended needs { std.sys.Fs } fails { std.sys.IoError } {
+    let home = folder_of(r.out)
+    std.sys.Fs.make_dir_all(home)?
+    for m in r.made { move_to(r.basket(m.0), std.path.join(home, m.0))? }
+    let c = r.known.card(r.job) ?? Card { id: "", kind: "", name: "" }
+    // What it reports names files as they were called there.
+    Ended { say: "\"made\": ${quote(moved_report(c.report, home))}", seconds: c.seconds, made: true }
+}
+
+/// A report in which every file is in this folder.
+pub fn moved_report(report: str, home: str) -> str {
+    let v = parse(report) catch { Issue { .. } => return report.clone() }
+    let parts: Vec<str> = []
+    for k in keys_of(v) {
+        let x = child(v, k)
+        let said = if (k == "video" || k == "image") && x.as_str() is .Some(s) { quote(std.path.join(home, std.path.file_name(s) ?? s)) } else if k == "shots" && x.is_array() {
+            "[${std.text.join([if x.at_view(i) is .Some(y) { moved_report(y.encode(), home) } else { "null" } for i in 0..x.len()], ", ")}]"
+        } else { x.encode() }
+        parts.push("${quote(k)}: $said")
+    }
+    "{${std.text.join(parts, ", ")}}"
+}
+
+/// Has a job done on another computer, for as long as that takes. With a `place`, only a part of it is made there.
+priv fn run_away(mut l: Line, recipe: std.json.Value, out: str, memory: str, folder: str, place: str) -> Ended needs { std.sys.Host, std.os.Libc } {
+    let to = computers_in(memory).named(if place.is_empty() { words_in(child(recipe, "on")) } else { place }) catch { Usage { message } => return went_wrong(message) }
+    let r = Errand { to: move to, memory: memory.clone(), folder: folder.clone(), recipe: if place.is_empty() { sent_recipe(recipe) } else { lent_recipe(recipe) }, out: out.clone(), lends: !place.is_empty() }
+    // Nobody waits for one that only helps, so it can always try again.
+    let handed_in = r.lends || (std.sys.Fs.exists("$folder/there") ?? false)
+    let pause: u64 = 1
+    r.pass_on(mut l, "Connecting to ${r.to.name}", [])
+    l.push_out()
+    loop {
+        let got = r.to.call("connect", "$folder/ssh.txt", false)
+        let far: Line = match move got {
+            .Ok(x) => move x
+            .Err(e) => {
+                if e.lasting || !handed_in { return went_wrong(e.why) }
+                // It goes on over there, so there is time.
+                r.pass_on(mut l, "${r.to.name} is out of reach", [])
+                l.flush()
+                if r.rests(mut l, pause) is .Some(e) { return move e }
+                pause = std.num.min(pause * 2, 30)
+                continue
+            }
+        }
+        let far = move far
+        r.job = ""
+        r.owed = []
+        r.ready = []
+        r.piece = []
+        r.sending = false
+        r.fetching = false
+        far.say("{\"hello\": $WIRE}")
+        let end: Option<Ended> = r.see_to(mut l, mut far) catch { std.sys.IoError { path, .. } => .Some(went_wrong("$path can't be read or written")) }
+        if move end is .Some(e) {
+            // It isn't needed there any more.
+            if e.made {
+                far.say("{\"forget\": ${quote(r.job)}}")
+                far.push_out()
+                let _ = far.wait(1_000_000_000)
+            }
+            far.close()
+            return move e
+        }
+        far.close()
+        if !r.job.is_empty() {
+            handed_in = true
+            pause = 1
+        } else if !handed_in { return went_wrong("${r.to.name} hung up.") }
+    }
+}
+
+/// Nothing to do for so many seconds, unless it is to be stopped here.
+priv fn Errand.rests(mut r: Errand, mut l: Line, seconds: u64) -> Option<Ended> needs { std.sys.Net, std.sys.Clock } {
+    let end = std.sys.Clock.now() + seconds * 1_000_000_000
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= end { return .None }
+        let w = l.wait(end - now)
+        if !l.open { return .Some(went_wrong("")) }
+        let .Some(x) = w else { return .None }
+        if child(x.head, "stop").as_bool() == .Some(true) { return .Some(gave_up("It was out of reach, so it may go on there.")) }
+        let _ = r.accept(x.head)
+    }
+}
+
+/// Goes on for as long as both lines hold. Gives nothing if the one over there broke.
+priv fn Errand.see_to(mut r: Errand, mut l: Line, mut far: Line) -> Option<Ended> needs { std.sys.Host, std.os.Libc } fails { std.sys.IoError } {
+    while far.open {
+        far.flush()
+        l.flush()
+        if r.sending && far.quiet() {
+            let next: Option<str> = try { .Some(r.owed.pop()?) } catch { std.NotFound { .. } => .None }
+            if next is .Some(n) { far.send("{\"put\": ${quote(n)}}", std.sys.Fs.read("${r.folder}/$n") catch { std.sys.IoError { .. } => std.sys.Fs.read(std.path.join(r.memory, "Files/$n"))? }) } else {
+                r.sending = false
+                r.settle(mut l, mut far)
+            }
+            continue
+        }
+        let now = std.sys.Clock.now()
+        if r.lends && !r.job.is_empty() && !r.asked && r.appetite(now) > 0 {
+            if r.since == 0 { r.since = now }
+            r.asked = true
+            l.say("{\"take\": ${r.appetite(now)}}")
+            continue
+        }
+        wait_for(l, far, 60_000)
+        let _ = far.hear()
+        while far.next() is .Some(w) { if r.heed(mut l, mut far, w)? is .Some(e) { return .Some(move e) } }
+        let _ = l.hear()
+        // Without the background Kiln here nobody would hear of it. The next one asks again.
+        if !l.open { return .Some(went_wrong("")) }
+        while l.next() is .Some(w) {
+            if r.accept(w.head) {
+                if !r.job.is_empty() { far.say("{\"do\": ${quote(r.job)}, \"frames\": ${numbers_said(r.frames)}}") }
+            }
+            if child(w.head, "stop").as_bool() != .Some(true) { continue }
+            if !r.job.is_empty() {
+                far.say("{${quote(if child(w.head, "forget").as_bool() == .Some(true) { "forget" } else { "stop" })}: ${quote(r.job)}}")
+                far.push_out()
+                let end = std.sys.Clock.now() + 2_000_000_000
+                while std.sys.Clock.now() < end && far.open { if far.wait(500_000_000) is .Some(x) && child(x.head, "job").as_str() is .Some(_) { break } }
+            }
+            return .Some(gave_up(""))
+        }
+    }
+    .None
+}
+
+// ---- Asking for it.
+
+@derive(std.Json)
+priv struct ComputersReport { ok: bool = true, computers: Vec<Computer> }
+
+/// Goes there and asks what does the work, to see whether everything is as it should be.
+priv fn Computer.try_out(c: Computer, asks: bool) -> std.json.Value needs { std.sys.Host, std.os.Libc } fails { Issue } {
+    let errors = "/tmp/kiln-ssh-${std.sys.Process.pid()}"
+    defer std.sys.Fs.remove(errors) catch { std.sys.IoError { .. } => {} }
+    // The first time SSH may ask whether it is the right computer. After that it has to work without anyone.
+    let said = ""
+    for a in [true, false] {
+        if a && !asks { continue }
+        let got = c.call("connect gpu", errors, a)
+        let l: Line = match move got {
+            .Ok(x) => move x
+            .Err(e) => fail Issue { path: "", message: e.why.clone() }
+        }
+        let l = move l
+        while l.open { if !l.hear() { std.sys.Clock.sleep(std.time.millis(5)) } }
+        said = std.text.from_utf8_lossy(l.inbox.view_range(0, l.inbox.len()).to_vec()).trim()
+        l.close()
+    }
+    parse(said)?
+}
+
+/// `kiln computers`: which there are, and adding, trying and forgetting one.
+priv fn cmd_computers(a: Args, person: bool) needs { std.sys.Host, std.os.Libc } fails { Usage, Issue, std.sys.IoError } {
+    let memory = memory_folder()
+    let k = computers_in(memory)
+    let n = a.words.len()
+    let what = if n > 1 { a.words[1].clone() } else { "list" }
+    if what == "add" && (n == 3 || n == 4) || what == "check" && n == 3 {
+        if what == "add" { k.add(if n == 4 { a.words[2] } else { "" }, a.words[n - 1])? }
+        let c = if what == "add" { k.computers[k.computers.len() - 1].clone() } else { k.named(a.words[2])? }
+        let g = c.try_out(person && what == "add")?
+        if what == "add" { k.keep(memory)? }
+        if person { say("${c.name}: ${words_in(child(g, "name"))}\n")? } else { say("{\"ok\": true, \"name\": ${quote(c.name)}, \"address\": ${quote(c.address)}, \"there\": ${g.encode()}}\n")? }
+        return
+    }
+    if what == "remove" && n == 3 {
+        let _ = k.named(a.words[2])?
+        k.remove(a.words[2])
+        k.keep(memory)?
+    } else if what != "list" || n > 2 { fail Usage { message: "computers takes nothing, add NAME ADDRESS, check NAME or remove NAME" } }
+    if person { for c in k.computers { say("${c.name}  ${c.address}\n")? } } else { say("${std.json.encode(ComputersReport { computers: [c.clone() for c in k.computers] })}\n")? }
+}
