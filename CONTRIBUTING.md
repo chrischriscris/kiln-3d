@@ -8,8 +8,8 @@
 - Blood doesn't see changes in `native/`. After those, test the file in `src/` that uses it, such as `src/gpu.blood`.
 - After changing `native/kernel.slang` or `native/shared.h`, run `native/build_vulkan.sh`. It needs
   [slangc](https://github.com/shader-slang/slang/releases).
-- GitHub runs everything on each pull request, on Linux and on a Mac, and shares the tests among machines with
-  `./tests.sh PART PARTS`. Its Macs can't do some of `--fast`, so those tests only count on a real one.
+- GitHub runs everything on each pull request, on Linux and on a Mac, in three parts: `./tests.sh render`, `window`
+  and `program`. Its Macs can't do some of `--fast`, so those tests only count on a real one.
 
 ## Against other programs
 

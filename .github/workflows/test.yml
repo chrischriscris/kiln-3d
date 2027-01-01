@@ -18,87 +18,43 @@ env:
   BLOOD: 0.0.20
 
 jobs:
-  # Blood runs tests one after the other, so several machines share them. Each keeps what it compiled, and only `main` saves that,
-  # so that branches find it and don't push it out.
-  # Vulkan, on the processor: these machines have no graphics card.
-  linux:
-    name: linux ${{ matrix.part }}
-    runs-on: ubuntu-24.04
+  # Each of the three has some of the tests, and `program` also builds all of Kiln, with its window. Linux has Vulkan on the
+  # processor, for these machines have no graphics card, and the Mac has Metal. Only `main` saves what was compiled, so that
+  # branches find it and don't push it out.
+  test:
+    name: ${{ matrix.what }} on ${{ matrix.on }}
+    runs-on: ${{ matrix.on == 'mac' && 'xcode-27' || 'ubuntu-24.04' }}    # the label with macOS 27
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4, 5, 6, 7, 8]
+        what: [render, window, program]
+        on: [linux, mac]
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/apt
-        with:
-          packages: ffmpeg libvulkan-dev mesa-vulkan-drivers
-      - uses: ./.github/actions/blood
-        with:
-          job: test-${{ matrix.part }}
-      - run: ./tests.sh ${{ matrix.part }} 8 --timeout 300 --slowest 10
-      - if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
-        uses: actions/cache/save@v5
-        with:
-          path: |
-            .blood
-            ~/.cache/blood
-          key: blood-${{ env.BLOOD }}-${{ runner.os }}-test-${{ matrix.part }}-${{ github.sha }}
-
-  # Metal, on a virtual Mac. This label is the one with macOS 27.
-  mac:
-    name: mac ${{ matrix.part }}
-    runs-on: xcode-27
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [1, 2, 3, 4]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/blood
-        with:
-          job: test-${{ matrix.part }}
-      - run: ./tests.sh ${{ matrix.part }} 4 --timeout 300 --slowest 10
-      - if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
-        uses: actions/cache/save@v5
-        with:
-          path: |
-            .blood
-            ~/.cache/blood
-          key: blood-${{ env.BLOOD }}-${{ runner.os }}-test-${{ matrix.part }}-${{ github.sha }}
-
-  # The whole program, with its window.
-  build:
-    name: build on ${{ matrix.on }}
-    runs-on: ${{ matrix.on }}
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        on: [ubuntu-24.04, xcode-27]
-    steps:
-      - uses: actions/checkout@v7
-      - run: native/build_vulkan.sh --check
       - if: runner.os == 'Linux'
         uses: ./.github/actions/apt
         with:
-          packages: libvulkan-dev libgtk-4-dev libadwaita-1-dev
-      - if: runner.os == 'Linux'
-        run: sh linux/headers.sh
+          packages: ffmpeg libvulkan-dev mesa-vulkan-drivers ${{ matrix.what == 'program' && 'libgtk-4-dev libadwaita-1-dev' || '' }}
       - uses: ./.github/actions/blood
         with:
-          job: build
-      - run: blood build --opt 1 -o kiln
-      - run: ./kiln example > scene.json && ./kiln check scene.json
+          job: ${{ matrix.what }}
+      - run: ./tests.sh ${{ matrix.what }} --timeout 300 --slowest 10
+      - if: ${{ !cancelled() && matrix.what == 'program' }}
+        name: build
+        run: |
+          native/build_vulkan.sh --check
+          if [ "$RUNNER_OS" = Linux ]; then sh linux/headers.sh; fi
+          blood build --opt 1 -o kiln
+          ./kiln example > scene.json
+          ./kiln check scene.json
       - if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
         uses: actions/cache/save@v5
         with:
           path: |
             .blood
             ~/.cache/blood
-          key: blood-${{ env.BLOOD }}-${{ runner.os }}-build-${{ github.sha }}
+          key: blood-${{ env.BLOOD }}-${{ runner.os }}-${{ matrix.what }}-${{ github.sha }}
 
   kit:
     runs-on: ubuntu-24.04
