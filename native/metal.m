@@ -99,6 +99,8 @@ int32_t kiln_gpu_needs(uint32_t what) {
 }
 
 static int32_t open_now(uint8_t *err, size_t cap) {
+    static bool opened;
+    if (opened) return 0;
     @autoreleasepool {
         // Asking for the default one goes by way of the window server, which takes 20 ms. Few Macs have more than one.
         NSArray<id<MTLDevice>> *all = MTLCopyAllDevices();
@@ -110,6 +112,7 @@ static int32_t open_now(uint8_t *err, size_t cap) {
         if (!lib) return fail(err, cap, e.localizedDescription.UTF8String);
         library = lib;
         if (!build(0, INTEGRATE, PIPES, pipes)) return fail(err, cap, "the GPU program didn't compile");
+        opened = true;
         return 0;
     }
 }

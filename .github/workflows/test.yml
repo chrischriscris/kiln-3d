@@ -55,6 +55,11 @@ jobs:
             .blood
             ~/.cache/blood
           key: blood-${{ env.BLOOD }}-${{ runner.os }}-${{ matrix.what }}-${{ github.sha }}
+      - if: ${{ !cancelled() && github.ref == 'refs/heads/main' && runner.os == 'Linux' }}
+        uses: actions/cache/save@v5
+        with:
+          path: ~/.cache/mesa_shader_cache
+          key: shaders-${{ env.PROCESSOR }}-${{ matrix.what }}-${{ github.sha }}
 
   kit:
     runs-on: ubuntu-24.04

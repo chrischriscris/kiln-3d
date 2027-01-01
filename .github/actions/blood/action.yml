@@ -16,6 +16,17 @@ runs:
         restore-keys: |
           blood-${{ env.BLOOD }}-${{ runner.os }}-${{ inputs.job }}-
           blood-${{ env.BLOOD }}-${{ runner.os }}-
+    # What Vulkan compiled is for one kind of processor, and another may not have all it uses. These machines have several kinds.
+    - if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        echo "PROCESSOR=$(sed -n 's/^model name[^:]*: *//p' /proc/cpuinfo | head -1 | tr -c 'A-Za-z0-9\n' '-')" >> "$GITHUB_ENV"
+    - if: runner.os == 'Linux'
+      uses: actions/cache/restore@v5
+      with:
+        path: ~/.cache/mesa_shader_cache
+        key: shaders-${{ env.PROCESSOR }}-${{ inputs.job }}-${{ github.sha }}
+        restore-keys: shaders-${{ env.PROCESSOR }}-${{ inputs.job }}-
     - shell: bash
       run: |
         case $RUNNER_OS in
