@@ -1,0 +1,36 @@
+name: daily
+
+# The tests that `test.yml` leaves out on the Mac.
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD: 0.0.20
+
+jobs:
+  test:
+    name: ${{ matrix.what }} on mac
+    runs-on: xcode-27
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [window, program]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/blood
+        with:
+          job: ${{ matrix.what }}
+      - run: ./tests.sh ${{ matrix.what }} --timeout 300 --slowest 10
+      - if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            .blood
+            ~/.cache/blood
+          key: blood-${{ env.BLOOD }}-${{ runner.os }}-${{ matrix.what }}-${{ github.run_id }}

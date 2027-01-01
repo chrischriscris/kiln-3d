@@ -18,8 +18,8 @@ env:
   BLOOD: 0.0.20
 
 jobs:
-  # Each of the three has some of the tests, and `program` also builds all of Kiln, with its window. Linux has Vulkan on the
-  # processor, for these machines have no graphics card, and the Mac has Metal. Only `main` saves what was compiled, so that
+  # Linux runs all tests, with Vulkan on the processor, for these machines have no graphics card. The Mac runs those about pictures,
+  # with Metal, and `daily.yml` has the rest of them, as its machines are slow and few. Only `main` saves what was compiled, so that
   # branches find it and don't push it out.
   test:
     name: ${{ matrix.what }} on ${{ matrix.on }}
@@ -28,19 +28,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: [render, window, program]
-        on: [linux, mac]
+        include:
+          - {on: linux, what: render, tests: render}
+          - {on: linux, what: window, tests: window}
+          - {on: linux, what: program, tests: program fast, build: true}
+          - {on: mac, what: render, tests: render}
+          - {on: mac, what: fast, tests: fast}
+          - {on: mac, what: build, build: true}
     steps:
       - uses: actions/checkout@v7
       - if: runner.os == 'Linux'
         uses: ./.github/actions/apt
         with:
-          packages: ffmpeg libvulkan-dev mesa-vulkan-drivers ${{ matrix.what == 'program' && 'libgtk-4-dev libadwaita-1-dev' || '' }}
+          packages: ffmpeg libvulkan-dev mesa-vulkan-drivers ${{ matrix.build && 'libgtk-4-dev libadwaita-1-dev' || '' }}
       - uses: ./.github/actions/blood
         with:
           job: ${{ matrix.what }}
-      - run: ./tests.sh ${{ matrix.what }} --timeout 300 --slowest 10
-      - if: ${{ !cancelled() && matrix.what == 'program' }}
+      - if: matrix.tests
+        run: ./tests.sh ${{ matrix.tests }} --timeout 300 --slowest 10
+      - if: ${{ !cancelled() && matrix.build }}
         name: build
         run: |
           native/build_vulkan.sh --check

@@ -1,20 +1,25 @@
 #!/bin/sh
-# Runs some of the tests, as GitHub does: `./tests.sh render` has those about pictures, `./tests.sh window` those about working by
-# hand, and `./tests.sh program` all others. Whatever else it is given goes to Blood, which runs one test after the other. So this
-# runs two Bloods, which is as many as help.
+# Runs some of the tests, as GitHub does: `./tests.sh window` has those about working by hand, `render` those about pictures, `fast`
+# those about `--fast`, photos and denoising, and `program` all others. More than one of these can be named. Whatever comes after
+# them goes to Blood, which runs one test after the other. So this runs two Bloods, which is as many as help.
 cd "$(dirname "$0")" || exit
-render=" denoiser gpu light look photo quick softer surfaces "
-window=" apart cutting ears hands home mate moves overlay panels posing six teammate touch window "
+asked=" "
+while [ $# -gt 0 ]; do
+    case $1 in render|fast|window|program) asked="$asked$1 " ;; *) break ;; esac
+    shift
+done
+if [ "$asked" = " " ]; then echo "usage: ./tests.sh render|fast|window|program... [what blood test takes]" >&2; exit 2; fi
 files=
 for f in src/*_tests.blood; do
-    name=${f#src/} about=program
-    name=" ${name%_tests.blood} "
-    case $render in *"$name"*) about=render ;; esac
-    case $window in *"$name"*) about=window ;; esac
-    if [ "$about" = "$1" ]; then files="$files $f"; fi
+    name=${f#src/}
+    case ${name%_tests.blood} in
+        gpu|light|look|surfaces) about=render ;;
+        denoiser|photo|quick|softer) about=fast ;;
+        apart|cutting|ears|hands|home|mate|moves|overlay|panels|posing|six|teammate|touch|window) about=window ;;
+        *) about=program ;;
+    esac
+    case $asked in *" $about "*) files="$files $f" ;; esac
 done
-if [ -z "$files" ]; then echo "usage: ./tests.sh render|window|program [what blood test takes]" >&2; exit 2; fi
-shift
 out=$(mktemp -d)
 trap 'rm -r "$out"' EXIT
 sed -nE 's/^test "(([^"\\]|\\.)*)".*/\1/p' $files | sed 's/\\"/"/g' > "$out/names"
@@ -23,7 +28,7 @@ sed -nE 's/^test "(([^"\\]|\\.)*)".*/\1/p' $files | sed 's/\\"/"/g' > "$out/name
 # The number that `h` begins with is one that divides the time evenly for now.
 LC_ALL=C awk -v out="$out/" '
     BEGIN { for (i = 32; i < 127; i++) code[sprintf("%c", i)] = i }
-    { h = 5743; for (i = 1; i <= length($0); i++) h = (h * 31 + code[substr($0, i, 1)]) % 1000003; print "-k=" $0 > (out "half" h % 2) }' "$out/names"
+    { h = 9513; for (i = 1; i <= length($0); i++) h = (h * 31 + code[substr($0, i, 1)]) % 1000003; print "-k=" $0 > (out "half" h % 2) }' "$out/names"
 # Each has a store of its own, as Blood refuses what one asks when the other asks something else in the same one.
 half() {
     IFS='
